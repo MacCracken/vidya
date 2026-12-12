@@ -8,6 +8,9 @@
 # For non-obvious internal traps see gotchas.cyml.
 # For full backstory + retrospective context see retros/.
 #
+# 14 entries at 6.7.19 (DERIVED; +a_fork_and_report_driver_needs_a_channel_both_processes_hold_v6719 — sha1's and the ws
+# close frame's per-call scratch, thread_win's parameter block and the find-then-judge handshake went INTO
+# an_allocator_aware_path_is_only_as_arena_clean_as_its_deepest_callee; still 13 at 6.7.17 and 6.7.18).
 # 13 entries at 6.7.16 (DERIVED; 6.7.16 added none — the read cap as a file-size budget and a move of whole fns went
 # INTO byte_identity_through_a_driver_refactor_needs_the_blocks_own_positions_v6715).
 # 13 entries at 6.7.15 (DERIVED; +byte_identity_through_a_driver_refactor_needs_the_blocks_own_positions_v6715).
@@ -607,6 +610,31 @@ Gate: `tests/tcyr/crossos/tls_native_pem_key_once.tcyr`, 204 assertions on x86_6
 cass — growth rows for every key form, refusal rows (both label/body mismatches), same-length and
 refilled-buffer rows, 8 racing loaders and the capacity row. The 6.6.15 lib fails 24 of them on
 every host. User-facing: language/stdlib_modules.cyml `tls_module_contract_v6614`.
+
+**6.7.19 — THREE MORE PER-CALL ALLOCATIONS IN THE STDLIB, AND A PER-REQUEST ONE (the net and iotls
+lanes).** `sha1()` kept 768 B per call for a 60-byte message — a padded copy of the message plus a
+640-byte schedule (704 B for 55 bytes or fewer) — and every WebSocket upgrade paid it through
+`ws_server_handshake`, the deepest callee of a path that otherwise looked bounded;
+`ws_server_send_close` kept 8 B per close (128 B for a 123-byte reason) in a copy of code + reason;
+lib/thread_win.cyr took `alloc(48)` per thread start for CreateThread's six arguments and never
+freed it. The shape: hash / encode / frame scratch goes on the stack, sized by a named const that
+lib_buffers_sized_by_const.sh pins (`_SHA1_TAIL` 128, `_WSS_CONCAT_MAX`, `_WSS_RESP_MAX`); whole
+input blocks are hashed where they lie; a frame is written from its parts (`_wss_send_frame2`: the
+header, then each part), never assembled into one buffer; and a parameter block the callee reads
+before it runs can be a stack local (the 0xF007 CreateThread reroute loads all six into registers
+and stack arguments before CreateThread runs — iotls L-6r2). The test: `alloc_used()` unchanged
+across three calls, plus an allocates-nothing row in stdlib_alloc_refusal_sentinels.sh (RED
+"allocated MORE" on the old code).
+
+**Find, then judge, over copies keeps what it refuses (CYRIUS-2026-0051).** `ws_server_handshake`
+copied four request headers to the global heap (`sandhi_server_find_header`) BEFORE judging any of
+them, so a refused request still kept every byte: 60,064 B for a 60 KB Upgrade — a peer with no
+credentials grew the heap without limit, one request at a time. Judge SPANS in place (sandhi's
+`_hsv_header_span`, the reader under find_header, so the judged value equals what the copy held, cut
+at an embedded NUL as the copy was) and allocate only what outlives the call — taken BEFORE any
+irreversible side effect such as sending the 101, so a refused allocation leaves nothing half-done
+on the wire. A refused upgrade keeps 0 B now, an accepted one its 24-byte handle. CHANGELOG [6.7.19]
+(the net lane; the iotls lane, L-6r2).
 """
 
 [[entries]]
@@ -774,3 +802,32 @@ apply. On the 6.7.16 head parse_fn.cyr has ~15 KB of headroom: the next large ad
 (6.7.18 split the parser into folders, each piece moved unchanged: parse_fn.cyr is src/frontend/parse/fn/*, parse_fn_def.cyr
 parse/fn/def.cyr — the headroom row now reads each piece.)
 CHANGELOG [6.7.16] FB-6, SS-48, § Integration — the waves.
+
+[[entries]]
+name = "a_fork_and_report_driver_needs_a_channel_both_processes_hold_v6719"
+description = "6.7.19's tidy lane (fuzz/fz_driver.cyr): a driver that runs cases in a forked child and reads back which case it was on, and the digest, needs a channel BOTH processes hold, and must record the run's END. On cx `cyr_mmap` answers -1 for every mapping, MAP_SHARED included, and the fallback `alloc(16)` page is private after the fork — so every cx run printed `digest 0` and named a failing case `case -1`; on every target a child that exited 0 mid-run looked like a complete run."
+category = "cyrius"
+tags = ["v6.7.19", "fuzz", "fz_driver", "fork", "shared page", "MAP_SHARED", "record file", "O_EXCL", "cx", "cxvm", "agnos", "waitpid", "digest", "testing"]
+---
+THE MECHANISM. fuzz/fz_driver.cyr runs the cases in a forked child, which records the case it is on and the running
+digest where the parent reads them. On cx `cyr_mmap` answers -1 for every mapping, MAP_SHARED included; the fallback
+`alloc(16)` page is PRIVATE after the fork, so the parent read its own pre-fork values.
+
+THE TRAPS. Every cx run printed `digest 0` (so `--poison=ab` could not differ) and a failing case was named `case -1`.
+On EVERY target a child that exited 0 mid-run looked like a complete run (`<n> cases, digest 0`, exit 0). And an
+unchecked read-back or record write blamed a case nobody ran.
+
+THE SHAPE.
+- Fork only when the record reaches the parent: a shared page, or a record file. cxvm serves fork, wait4 and file I/O
+  but no pipe; the record file is exclusive (`O_EXCL|O_NOFOLLOW`), 0600, under `$TMPDIR`, unlinked at once.
+- Otherwise run in-process. In-process alone cannot name a case that exits or faults — cyrius has no exit hook, and a
+  fault is not catchable — which is why the fork stays wherever a channel exists.
+- Record the END: the record reads case n only after the last case, so an early exit 0 is a named failure.
+- Check every record write and the read-back.
+
+THE TEST: tests/gates/toolchain/fuzz_driver_record_without_shared_page.sh, 14 rows — the digest on cxvm equals native's;
+exiting, faulting and exit-0 cases are named; a short read-back names no case; no record file is left. The agnos half:
+agnos's `sys_waitpid` takes the pid alone, so `_fz_wait` has an agnos arm and decodes the status with the target peer's
+WIFSIGNALED / WTERMSIG / WEXITSTATUS (field_notes/language/platform_abi.cyml
+cx_pointer_wrappers_outside_cxvms_translated_set_v6712 and agnos_two_sided_abi_mirror, 6.7.19). sandhi's own copy of the
+driver is filed for 6.7.20. Related: a_test_that_may_hang_must_fail_not_hang. CHANGELOG [6.7.19] (the tidy lane).

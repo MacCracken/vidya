@@ -29,6 +29,21 @@
 # tls_module_contract_v6614 (CONFORMANCE: the 1.2 server's ClientHello, D32 — PL-9, and both servers' extension walk,
 # D81 – D83 — PP-7 – PP-9; the CTL's 16-byte entries under both readings, PL-10; ProtectedRoots flag 1 measured, D27;
 # CYRIUS-2026-0037 recorded). 27 entries (unchanged, DERIVED).
+# 6.7.19 (2026-12-11): +5 entries — memcpy_memmove_memset_v6719 (`memmove`, D2; the 8-byte chunks and aarch64's
+# shift-merge, a4 / memfix F-1; the 12 libc names `object;` hides), bump_realloc_grows_the_top_block_v6719 (memfix F-2),
+# alloc_scopes_and_fork_safe_v6719 (`alloc_push` / `alloc_pop`, D7; `_alloc_unscoped`; growable arenas; `fork_safe`; the
+# bounded poison sweep), stdlib_state_survives_alloc_reset_v6719 (getenv's block, the args blob, thread-local blocks, a
+# live thread's memory, regex's memo — private mappings, or on cx / agnos the heap and a reset count) and
+# ws_net_socket_contract_v6719 (control frames both ways, a7 / a11; `ws_recv_frame_timeout`; the handshake's heap,
+# CYRIUS-2026-0051; `ws_server_handshake_a`; EINTR; one socket request at most 1 GiB). Updated: file_locking (the write
+# set loops; one I/O request at most 1 GiB; getenv's empty value and Windows' UTF-8 environment, a13; Windows argv
+# quoting, a12), thread_local_slot_allocator (the CAS claim; Windows blocks off the heap),
+# file_read_whole_errno_contract_v6612 (the 6.7.19 sizing), tls_module_contract_v6614 (EINTR; the path search budget,
+# CYRIUS-2026-0052), args_init_contract_v6712 (the mapping; cx, a8; argv past argc, a10), uefi_secure_boot_enrollment
+# (sign-efi's EDK2 hash), niyama_regex (its memos on the reset heap, filed for 6.7.20). 32 entries (DERIVED), a
+# curated subset of lib/'s 107 *.cyr at 6.7.19; the twelve folds as vendored at 6.7.19: sakshi 2.7.0, sigil 3.14.5,
+# bayan 1.11.3, sankoch 2.10.1, niyama 1.2.1, ganita 1.5.0, patra 1.17.1, yukti 2.5.0, vani 1.3.1, mabda 4.5.3, yantra
+# 1.3.0, sandhi 1.14.8 (cyrius docs/ecosystem.md is the gated table).
 # 24 entries (re-derived at the 6.6.20 closeout: it read 22 after 6.6.19 added the x86-macOS
 # threads entry, and 6.6.20 adds boxed) — a CURATED subset of the lib/*.cyr modules (not the full
 # surface). 6.6.20 (2026-10-06): +1 entry boxed_runtime_tag_box_v662 — lib/boxed.cyr, the storable
@@ -241,8 +256,10 @@ category = "cyrius"
 ---
 CRASH-SAFE WRITE SET (v6.4.57) — reach for this before `file_write_all`
 whenever you are rewriting a file a user cares about. `file_write_all`
-is O_TRUNC plus ONE non-looping write: a short write leaves the file
-truncated, and a crash mid-write loses the original.
+is O_TRUNC and then a write loop (since 6.6.6 a short write is an
+error, never a partial success; this line said "ONE non-looping write"
+until 6.7.19): a failure leaves the file truncated, and a crash
+mid-write loses the original.
 
 fn file_write_atomic(path, buf, len)
     Writes a unique SIBLING temp, LOOPS the write until every byte
@@ -580,10 +597,65 @@ lib/io.cyr's ENVIRONMENT BLOCK (6.7.16, TL-11): `env_block(lenp)` answers the
 cached environment block `getenv` reads — NUL-terminated `NAME=value` entries,
 /proc/self/environ read to EOF on Linux, the entry-stack envp on macOS — and
 stores its length at `lenp` (which may be 0); it answers 0, storing 0, with no
-environment and on Windows and agnos (getenv asks per name there). The block is
+environment and on Windows and agnos (getenv asks per name there; on Windows
+through GetEnvironmentVariableW, as UTF-8, since 6.7.19). The block is
 SHARED, process-lifetime and read-only: read it, never write it. A program
 forwarding its environment to a child builds the envp from it, as lib/process.cyr's
 `exec_cmd` does since 6.7.16 (TL-11r) and cyrius-lsp does for its children.
+Since 6.7.19 (iotls L-1) the block is a PRIVATE MAPPING and survives
+`alloc_reset()`. Through 6.7.18 it was heap: a reset zeroed it and handed it
+on, so getenv read every name as unset and, once the program allocated again,
+answered the next owner's bytes (the filed repro's `HOME`: `/home/real`,
+`(unset)`, `/from-a-request-body`). On cx (no mapping) it stays heap and is read
+again after a reset, so `env_block` answers a NEW block there: take its pointer
+again after a reset. What getenv RETURNS is a heap copy on every target — the
+reset's, like any pointer the program holds (stdlib_state_survives_alloc_reset_v6719).
+
+GETENV'S ANSWERS (6.7.19, the wenv lane). 0 means not set (or the copy could not
+be allocated); a set and EMPTY variable answers "": `v == 0` is unset,
+`load8(v) == 0` is empty, on every target. Through 6.7.18 Windows answered 0 for
+an empty value AND for any value of 4,096 bytes or more; it now asks the size
+first and reads the value whole. On Windows (a13, an agent default) getenv asks
+GetEnvironmentVariableW on each call (the reroute 0xF050; the code-page
+GetEnvironmentVariableA, 0xF015, before) and returns UTF-8: a well-formed UTF-8
+value a cyrius parent set comes back byte for byte; a byte that begins no UTF-8
+sequence comes back as its Latin-1 character's UTF-8 (0x97 → C2 97); an unpaired
+surrogate another program set comes back in its 3-byte form (ED A0 80 for
+U+D800), not U+FFFD. Windows keeps no copy, so a variable the process set since
+is seen. Drop a Windows-only size probe (`syscall(0xF015, name, 0, 0)`).
+
+WINDOWS CHILDREN (6.7.19, a12 / a13 — agent defaults). A Windows child gets ONE
+command line and splits it itself (CommandLineToArgvW's rules). Since 6.7.19
+every argv-vec verb — the `exec_*` vec verbs and their `_str` forms, `run` /
+`run_capture` / `spawn`, `async_spawn_process` / `async_run_process` — quotes
+each element by those rules (`_win_argv_wline`, lib/syscalls_windows.cyr), so an
+element is ONE argument, as `execve` passes it elsewhere; they were space-joined
+unquoted (`"a b"` reached the child as two arguments, `""` as none). A
+pre-quoted element (`"\"a b\""`) now arrives WITH its quotes: drop the quotes
+you added for Windows. Refused by name, nothing run (-1 / `Err(1)`): a program
+path (element 0) holding `"`, a line past 32,767 characters, a line the heap
+cannot hold. The command line and the environment block `exec_env` /
+`exec_env_str` / `async_spawn_process` / `async_run_process` write carry UTF-8
+as its characters (well-formed sequences decoded, a surrogate pair past U+FFFF,
+any other byte its Latin-1 unit): `café` arrives as `café`, not `cafÃ©`. A value
+that must carry arbitrary bytes to a Windows child is encoded by the parent
+(hex, base64). The `cmd /s /c` verbs (`exec_cmd`) are shell lines: cmd.exe does
+not read `\"`, so hand cmd a line through `exec_cmd`, never a vec element
+holding a `"`.
+
+ONE I/O REQUEST IS AT MOST 1 GiB (6.7.19, iotls L-7 / L-8). The "all" helpers
+— `file_write_all(_r)`, `file_write_atomic`, `file_replace_atomic`,
+`file_append_locked`, `file_read_all(_r)`, the `file_read_whole*` family — and
+the capture readers / regression pumps ask for at most 1 GiB a request
+(`_io_rw_chunk`) and move any length on every target. One read(2) / write(2) is
+not portable past INT_MAX: Linux answers short at 0x7ffff000; Darwin REFUSES a
+request over INT_MAX (-EINVAL, nothing moved), so on macOS those helpers failed
+outright on a buffer over 2 GiB - 1; Windows' ReadFile / WriteFile take a
+DWORD, so a request of 4 GiB or more was cut mod 2^32 (an exact 4 GiB read
+asked for 0 bytes and read as end of file). The raw `file_read` / `file_write`
+/ `sys_read` / `sys_write` stay ONE request: a loop of your own caps its
+requests too. Row: tests/tcyr/crossos/io_rw_over_int_max.tcyr. The sockets'
+side: ws_net_socket_contract_v6719.
 
 [[entries]]
 name = "csv_module"
@@ -1068,13 +1140,25 @@ CANONICAL FLOW:
 Same shape across engines: niyama_<engine>_{compile,match,search,
 search_at}.
 
-LINEAGE: niyama upstream remains the canonical home for engine
-bug-fixes and v1.x bug-fix patches. Post-fold extensions land in
-cyrius's vendored lib/niyama.cyr per the original ADR plan.
-Future cyrius cycles propagate niyama bug-fix patches by
-re-running `cyrius distlib` against an updated niyama checkout
-and copying the resulting dist/niyama.cyr into lib/niyama.cyr
-byte-identical (same procedure used at v5.9.0 fold).
+⚠ ALLOC_RESET (open; filed 2026-12-11, placed at cyrius 6.7.20). The
+matchers keep their memos (bre's `_bre_m_*` thread lists and tables,
+re2's `_re2_m_*`) for the life of the process on the heap
+`alloc_reset()` rewinds — niyama through 1.2.1, the version cyrius
+6.7.19 folds. A search after `alloc_reset()` (or `reset_via(
+default_alloc())`) writes its thread lists into whatever the program
+allocated there next: the search's answer stays right, the program's
+memory does not. lib/regex.cyr had the same shape and is fixed in
+6.7.19 (stdlib_state_survives_alloc_reset_v6719); niyama is fixed at
+its source and re-vendored. cyrius
+docs/development/issues/2026-12-11-niyama-matcher-memos-do-not-survive-alloc-reset.md.
+
+LINEAGE: niyama upstream is the canonical home for every engine fix.
+A fix is made at niyama's source, released as a niyama patch, and
+vendored into lib/niyama.cyr byte-identical from the tag's
+dist/niyama.cyr (`cyrius distlib` at the tag) — a fold is never
+patched in lib/ (a lib/-only fix evaporates at the next re-vendor).
+This paragraph said post-fold extensions land in the vendored copy
+(the v5.9.0 ADR plan) until 6.7.19; the fold rule replaced that.
 """
 
 [[entries]]
@@ -1366,6 +1450,19 @@ This is the ENROLLMENT half; the PE-signing half already shipped in
 sigil (see memory pin project_uefi_signing_shipped_in_sigil).
 CHANGELOG 6.4.48 / sigil 3.11.1.
 
+⚠ THE SIGNING HALF WAS WRONG THROUGH cyrius 6.7.18. Authenticode signs
+a digest of the SpcIndirectDataContent; EDK2, osslsigncode and Windows
+hash its CONTENTS, while sigil up to 3.14.0 hashed the whole TLV (tag
+and length included) — so EDK2 firmware refused every image `cyrius
+sign-efi` signed. It failed closed (a broken signer, not a
+vulnerability). sigil 3.14.1's AUTH-1 hashes the contents; cyrius
+6.7.19 vendors sigil 3.14.5, so an image signed with 6.7.18's
+`cyrsign-efi` is to be signed again. scripts/sign-efi-gate.sh's
+independent oracle now hashes as EDK2 does (short and 0x81 / 0x82
+long-form lengths; its fixture is a well-formed PE, since sigil
+3.14.1's AUTH-6 refuses a section table outside the image).
+CHANGELOG [6.7.19] (Security; the integration's `276485a59`).
+
 [[entries]]
 name = "thread_local_slot_allocator"
 description = "lib/thread_local.cyr — `thread_local_alloc()` (v6.4.65) hands out a unique per-thread slot index. STOP hardcoding slot numbers: two libraries that both picked slot 3 silently clobbered each other's state, which is exactly how sigil's crypto bank collided with patra's SQL scratch."
@@ -1400,16 +1497,42 @@ THE ALLOCATOR (v6.4.65):
   `TLOCAL_MAX_SLOTS` went 16 → 128; the Windows per-thread
   `TlsSetValue` block grew 128 → 1024 B to match.
 
-  ⚠ ON WINDOWS THAT BLOCK IS HEAP, allocated on the thread's FIRST
-  thread-local use (a Linux worker's block comes with the thread via
-  CLONE_SETTLS; macOS and agnos use a process-global block). So
-  `alloc_used()` for the same work differs by exactly 1024 between the
-  main thread and a fresh worker — and a first crypto call IS a first
-  thread-local use (sigil's `cbank()`). 6.6.14's
-  `tls_first_use_threads.tcyr` compared a bundle load measured on main
-  with a worker's: 1159168 vs 1160192 B on cass, every repetition, and
-  green everywhere else. Measure a per-thread cost on a thread in the
-  same state as the one under test.
+  A CLAIM IS A CAS SINCE 6.7.19 (iotls L-4). `thread_local_alloc()`
+  is callable from any thread at any time: two claims at once get two
+  slots, and the 113th library claim (past slot 127) answers -1.
+  Through 6.7.18 a claim was an unlocked read-then-bump under a "main
+  thread, before any worker" contract a library could not always keep
+  (sandhi claims lazily from a pooled server's workers, sigil on its
+  first crypto use): measured, ~3,400 – 8,100 duplicate hand-outs in
+  100 rounds of four racing workers on each host. The once-gate in the
+  example above is still how a library claims ONE slot; if workers may
+  race to it, the gate itself must be a CAS too (sandhi's
+  `_sandhi_req_arena_slot_claim` is the shape).
+
+  THE SLOT BLOCKS SURVIVE `alloc_reset()` SINCE 6.7.19 (iotls L-3, L-6).
+  Linux's `thread_local_init` block (4 KB, `%fs` / `TPIDR_EL0`) is a
+  private mapping; a Windows thread's 1 KB `TlsSetValue` block is carved
+  from a never-freed 64 KB private slab (`_tlocal_slab`, 63 blocks a
+  mapping); a Linux worker's handle and TLS block share its stack
+  mapping (`thread_join`'s one munmap releases all three), and the
+  other targets' worker blocks come from the slab. Through 6.7.18 they were
+  `alloc()` memory: a reset handed the block to the program while the
+  register still named it, so a slot read the program's next allocation
+  and a store to it (sigil's Poly1305 state) wrote into the program's
+  memory. macOS, agnos and cx keep the main thread's slots in a static
+  array. Windows `thread_local_init` answers 0 when it cannot get a
+  block (it answered 1, L-5). stdlib_state_survives_alloc_reset_v6719.
+
+  ⚠ HISTORY (6.6.14 – 6.7.18): ON WINDOWS THAT BLOCK WAS HEAP, allocated
+  on the thread's FIRST thread-local use, so `alloc_used()` for the same
+  work differed by exactly 1024 between the main thread and a fresh
+  worker — and a first crypto call was a first thread-local use (sigil's
+  `cbank()`, retired with the crypto lanes in sigil 3.14.0, which cyrius
+  6.7.19 folds). 6.6.14's `tls_first_use_threads.tcyr` compared a bundle
+  load measured on main with a worker's: 1159168 vs 1160192 B on cass,
+  every repetition, and green everywhere else. Since 6.7.19 the block is
+  off the heap and the two agree. The lesson stands: measure a
+  per-thread cost on a thread in the same state as the one under test.
 
 RULE FOR LIBRARY AUTHORS: never write a slot-index literal. Allocate at
 first use behind a once-gate. If you are reading someone's `= 8` or
@@ -1432,7 +1555,7 @@ via the `vr01_` glob.
 name = "file_read_whole_errno_contract_v6612"
 description = "`file_read_whole(path, &n)` (lib/io.cyr) returns a NUL-terminated buffer with the byte count in `n`, or 0 with `n` = a NEGATIVE errno. Since cycc 6.6.12 the unbounded form keeps the errno (it overwrote it with 0, so a missing file, a directory and a refused allocation all read as `n == 0`); `file_read_whole_max` always did. Test the BUFFER for 0 — an empty file is a non-zero buffer with n = 0"
 category = "cyrius"
-tags = ["stdlib", "io", "file_read_whole", "errno", "error-handling", "v6.6.12"]
+tags = ["stdlib", "io", "file_read_whole", "errno", "error-handling", "heap", "lseek", "realloc", "v6.6.12", "v6.7.19"]
 ---
 THE CONTRACT (lib/io.cyr), one for all three forms:
 
@@ -1473,9 +1596,41 @@ a non-zero buffer with length 0, "could not read" reported as "empty"); 6.6.7 ch
 allocation and clamped growth to `max` (a file of 1 GiB or more SIGSEGV'd the reader: the
 doubling asked alloc for 2^31 + 1, got 0 and copied through NULL).
 
+HOW MUCH HEAP A READ TAKES (6.7.19, iotls L-9 / L-9r, memfix F-2). Through 6.7.18 every form
+started at 4 KiB and doubled, keeping every buffer it outgrew: 2–4× the file's size of heap,
+never given back (a 2^24-byte file took 67,104,880 B). Now:
+  - THE FIRST BUFFER IS THE SIZE THE OPEN FD REPORTS + 1 (lseek on the fd: SEEK_CUR, SEEK_END,
+    then back to the SAVED position — on macOS /dev/fd/N and /dev/stdin share the caller's
+    offset — never a stat), so a regular file is read into one buffer of its size (2^24 B:
+    16,777,224). The size is a capacity HINT, never the length: the read to end of file is the
+    length, so a file that changes size mid-read costs a growth, never a wrong answer.
+  - A full buffer, or none yet, reads ONE byte into a local before it grows: end of file there
+    allocates nothing, and nothing is allocated before the first byte (an ext4 directory
+    answers SEEK_END with 2^63 - 1: it allocates 0 and fails -EISDIR). An empty file read with
+    no buffer takes 1 byte for the NUL (was 4097).
+  - A SOURCE WITH NO SIZE (a pipe, a tty, /proc's seq files) still doubles from 4 KiB. On the
+    bump heap (`default_alloc()`, `bump_allocator()`) the buffer grows IN PLACE while it is the
+    top block and fits the heap's current chunk (Linux 256 MiB grain, macOS 256 MiB reserve,
+    Windows 16 MiB reserve), so the read takes its final capacity — under 2n + 8, and n + 8 when
+    n is 4096 × 2^k (a pipe of 2^24 + 1: 33,554,440 B, was 67,104,880). Past the chunk, or with
+    an `alloc_push` scope open, a growth copies (bump_realloc_grows_the_top_block_v6719).
+  - Through any other Allocator `file_read_whole_a` allocates the larger buffer, copies and
+    hands the outgrown one to `free_via` (never `realloc_via`: a stub realloc is never called,
+    and `poison_allocator()` quarantines the outgrown buffer); it frees what it took on a failure
+    too (-EFBIG, a read error, a refused growth).
+  - `file_read_whole_into(path, rb, max, &n)` writes back a `cap` of size + 1 for a fresh
+    `{ 0, 0 }`, at least DOUBLE the old cap for a reused buffer the file outgrew (L-9r: a config
+    re-read through one buffer while it grows costs log-many growths, not one per read), and
+    cap 0 with a 1-byte buffer for an empty file. Read `ptr` and `cap` from `rb` after the call;
+    never assume a power of two.
+  - Each read request is at most 1 GiB (file_locking § ONE I/O REQUEST).
+
 GATES: tests/tcyr/crossos/file_read_whole_bounded.tcyr (a missing file: 0 and `n < 0`) and
 tests/gates/toolchain/manifest_read_whole_file.sh axes 5 and 6 (a directory, and /dev/zero
-under `ulimit -v`); restoring the overwrite reddens all three.
+under `ulimit -v`); restoring the overwrite reddens all three. The sizing: tests/tcyr/crossos/
+io_read_whole_heap.tcyr and tests/gates/memory/read_whole_heap.sh (the filed repro verbatim).
+Field note: field_notes/language/platform_abi.cyml (lseek(SEEK_END) is a capacity hint, never a
+length or a type test). CHANGELOG [6.7.19] L-9, L-9r, F-2, F-2r.
 
 [[entries]]
 name = "dir_list_contract_v6711"
@@ -1514,7 +1669,7 @@ stdlib lane).
 name = "tls_module_contract_v6614"
 description = "lib/tls.cyr — the `tls_*` verbs over two backends: the native stack (TLS 1.2/1.3, client AND server, over sigil; the default) and libssl through fdlopen (opt-out). As of cyrius 6.6.14: libssl is MAIN-THREAD ONLY and refuses off it (`TLS_ERR_WRONG_THREAD`, -23); a native mTLS server verifies the client's chain to its OWN roots in TLS 1.2 and 1.3; a TLS write never raises SIGPIPE; native TLS runs over Winsock with a real deadline; Windows roots come from the CurrentUser ROOT store; no SNI for an IP literal; a failed connection stays failed on both backends. As of 6.6.15: native ECDHE on x25519 / P-256 / P-384 in both versions and both roles (`tls_native_set_groups`, HelloRetryRequest both ways, the 1.2 server's group and certificate-curve choice), every ephemeral key and shared secret zeroed at its last use (the ECDHE key zeroisation gap), and sigil 3.13.9's constant-time `ecdh_p256_*` / `ecdh_p384_*` and constant-time ECDSA signing (CYRIUS-2026-0023). As of 6.6.16: a CA's extendedKeyUsage binds the whole chain (CYRIUS-2026-0026); a TLS 1.3 Ed25519 signature must be exactly 64 bytes; libssl's session-cache mode really sets (SSL_CTX_ctrl); a failed libssl handshake stays failed; libssl-only verbs never touch a native ctx; an accepted socket is blocking on every target; a PEM private key (a server's, or a native client's own) is decoded once per process per distinct key text, not on every accept; plain-socket writes never raise SIGPIPE (CYRIUS-2026-0025). The authority is cyrius docs/development/lib-tls-contract.md"
 category = "cyrius"
-tags = ["stdlib", "tls", "tls_native", "libssl", "mtls", "trust-store", "sigpipe", "windows", "threads", "deadline", "ecdhe", "ecdh", "p-256", "p-384", "hrr", "zeroisation", "sigil", "pem", "eku", "session-cache", "v6.6.13", "v6.6.14", "v6.6.15", "v6.6.16", "v6.7.16", "CYRIUS-2026-0037"]
+tags = ["stdlib", "tls", "tls_native", "libssl", "mtls", "trust-store", "sigpipe", "windows", "threads", "deadline", "ecdhe", "ecdh", "p-256", "p-384", "hrr", "zeroisation", "sigil", "pem", "eku", "session-cache", "eintr", "path-budget", "v6.6.13", "v6.6.14", "v6.6.15", "v6.6.16", "v6.7.16", "v6.7.19", "CYRIUS-2026-0037", "CYRIUS-2026-0052"]
 ---
 The contract is cyrius `docs/development/lib-tls-contract.md`; this entry is what a consumer
 must know without reading it. Backend: native by default; libssl with `-D CYRIUS_TLS_LIBSSL`
@@ -1563,6 +1718,29 @@ write under a deadline ends at the deadline; the first socket send in a process 
 #109 probe (cached). Only a kernel before 1.57.13 still overshoots, by one ~8 s `#48` stall (gotchas
 `agnos_is_an_x86_host_that_is_not_linux_and_the_predefines_do_not_say_so`, item 4). Verified on the
 fake kernel only.
+EINTR (6.7.19, net N-7). With NO deadline, a native read / write a signal interrupted (-EINTR) is
+made again on Linux and macOS; with a deadline the read waits again (`_tn_wait`). Through 6.7.18 a
+stop / continue (job control, a debugger) or a handler without SA_RESTART failed the ctx for good
+with `TLS_ERR_IO`: Linux never restarts a socket call that SO_RCVTIMEO / SO_SNDTIMEO bounds, even
+for a stop / continue with no handler (Darwin restarts read / write across a stop / continue, not
+across a handler without SA_RESTART). Windows and agnos raise no EINTR, so a -4 there is never
+retried (`_tn_eintr`, a net-lane default). A custom transport's -4 is still its own answer
+(`TLS_ERR_IO`). Row: tests/tcyr/crossos/tls_native_io_eintr.tcyr.
+
+PATH SEARCH BUDGET (6.7.19, CYRIUS-2026-0052, P3 — net N-6). The native path builder runs on
+certificates the PEER chose, all before it is authenticated; through 6.7.18 a greedy walk over 16
+issuer-matching candidates at 17 depths ran ~300 signatures and up to ~3,000 nameConstraints checks
+for ONE Certificate message: 5.7 – 24 s of CPU on a Raspberry Pi. One search now spends at most 64
+P-256 verifies of signature work — weighted, because a signature COUNT is not a work bound: P-256
+and Ed25519 1, P-384 3, RSA ⌈n_len² × 8 × e_len / 2^22⌉ (RSA-2048 e = 65537: 1, RSA-4096: 2, RSA-4096
+with a 128-bit exponent, which sigil accepts: 8) — and 2^20 nameConstraints units (16 checks at
+sigil's `X509_NC_CHECK_MAX`; the builder's own number, so a later raise of sigil's per-check cap does
+not raise the total). A step is charged BEFORE it runs, so a failing signature pays for the check it
+never reaches; past either cap the search ends `TLS_ERR_CERT_INVALID`, in both roles (a server
+verifying a client chain too). A (CA, child) pair `_x509_verify_link` already checked is not checked
+again (a CA-flagged leaf still is). No real chain (at most 4 deep, a few candidates a depth) comes
+near the caps; the adversarial chains take 1.6 – 2.8 s on the Pi after. `_TN_CHAIN_SIG_MAX` /
+`_TN_CHAIN_NC_MAX`, lib/tls_native_hs12.cyr.
 
 SERVER IDENTITY (the client side). The host is classified once, for both backends
 (`lib/tls_hostid.cyr`). An IP literal matches iPAddress SANs only. A DNS name matches dNSName
@@ -1888,22 +2066,43 @@ macOS, Windows or agnos. CHANGELOG [6.6.19] (Threads / async).
 
 [[entries]]
 name = "args_init_contract_v6712"
-description = "lib/args.cyr `args_init` (6.7.12, D7): returns the bytes read (Linux, Windows), 0 on success on macOS / agnos, and a NEGATIVE errno on failure — test `< 0`, never `== 0`. Linux reads /proc/self/cmdline to EOF (it read one 2 MiB buffer and `argc()` silently described a prefix)."
+description = "lib/args.cyr `args_init` (6.7.12, D7): returns the bytes read (Linux, Windows), 0 on success on macOS / agnos, and a NEGATIVE errno on failure — test `< 0`, never `== 0`. Linux reads /proc/self/cmdline to EOF (it read one 2 MiB buffer and `argc()` silently described a prefix). Since 6.7.19 the blob is a private mapping that survives `alloc_reset()`, `argv(n)` is 0 for every n not below `argc()` on every target (a10), and a cx guest has no arguments (a8)."
 category = "cyrius"
-tags = ["v6.7.12", "args", "args_init", "argc", "argv", "errno", "proc", "cmdline", "ARG_MAX", "D7"]
+tags = ["v6.7.12", "v6.7.19", "args", "args_init", "argc", "argv", "errno", "proc", "cmdline", "ARG_MAX", "D7", "cx", "alloc_reset", "a8", "a10"]
 ---
 RETURNS. The bytes read on Linux and Windows; 0 on success on macOS / agnos (argv is read from the entry stack); a
 NEGATIVE errno on failure (D7, the user, 2026-10-15). Linux gives the open's / read's errno, or -12 (ENOMEM); Windows
 gives -5 when `GetCommandLineW` fails and -12 for `CommandLineToArgvW` / an allocation. So test `< 0`, never `== 0` —
-0 is macOS's SUCCESS value.
+0 is macOS's SUCCESS value. cx (6.7.19, a8 — an agent default): 0, with nothing to read — cxvm hands a guest no
+arguments (`cyrius run prog.cyx` refuses them), so `argc()` is 0 and `argv(n)` 0 for every n. Through 6.7.18
+lib/args.cyr had no cx arm, and cycc_cx refused any program calling the three ("undefined function(s) called (cx
+backend): args_init, argv").
 
 LINUX READS TO EOF. `/proc/self/cmdline` is read to its end, doubling a 2 MiB first buffer. Through 6.7.11 it was ONE
 read of a fixed 2 MiB buffer, and `argc()` silently described a 2,097,152-byte prefix of a longer command line (Linux
 ARG_MAX is RLIMIT_STACK / 4, capped at 6 MiB, so an unprivileged `ulimit -s` makes such lines possible). A failure
 publishes NOTHING, so `argc()` never describes a prefix.
 
-Field note: field_notes/language/platform_abi.cyml linux_arg_max_is_not_a_constant_2_mib_v6712. Style sibling:
-file_read_whole_errno_contract_v6612. CHANGELOG [6.7.12] LIB-14, LIB-14r.
+THE BLOB IS A MAPPING (6.7.19, iotls L-2). The buffers `argc()` / `argv(n)` read — Linux's /proc read and its growth
+buffers, Windows' CommandLineToArgvW UTF-8 — are private mappings (`_args_map`: mmap_anon, VirtualAlloc on PE, still
+bounded by ALLOC_MAX), each outgrown one unmapped. So the blob survives `alloc_reset()` (through 6.7.18 a reset left
+`argc()` counting zeroed bytes and `argv(1)` reading the heap's next owner), and `args_init` no longer takes 2 MiB of
+`alloc_used()` on Linux. macOS and agnos read the entry stack and have no blob. lib/args.cyr's Linux arm and
+lib/args_win.cyr include lib/mmap.cyr: a program's own `mmap_anon` (or `cyr_mmap`, …) of another parameter count stops
+compiling, and one of the same count replaces the stdlib's for every caller (stdlib_state_survives_alloc_reset_v6719).
+
+PAST THE LAST ARGUMENT (6.7.19, a10 — an agent default). `argv(n)` is 0 for every n negative or not below `argc()`, on
+every target, so `while (argv(i) != 0)` counts `argc()`. Through 6.7.18 Linux and Windows answered `argv(argc())` with
+a pointer to "" (one past the blob; only `argv(argc() + 1)` was 0) and an empty blob's `argv(0)` with the blob, so that
+walk counted one more there; macOS and agnos answered 0 (cx had no arm until a8, above). An argument is answered only
+once its own NUL is found. The SENDING side on Windows (how an exec / spawn verb quotes each element, a12) is
+file_locking § WINDOWS CHILDREN. Field note: field_notes/language/platform_abi.cyml
+argv_is_0_past_the_last_argument_on_every_target_v6719.
+
+Rows: tests/tcyr/crossos/args_survive_alloc_reset.tcyr (cx's C1 among them), argv_past_last_argument.tcyr,
+tests/tcyr/stdlib/args_read_to_eof.tcyr. Field note: field_notes/language/platform_abi.cyml
+linux_arg_max_is_not_a_constant_2_mib_v6712. Style sibling: file_read_whole_errno_contract_v6612. CHANGELOG [6.7.12]
+LIB-14, LIB-14r; [6.7.19] L-2, T-3, G-3.
 
 [[entries]]
 name = "epoll_event_readers_v6712"
@@ -1939,3 +2138,274 @@ writer is `epoll_event_set` since 6.7.14 (above). Field notes: field_notes/langu
 x86_64_epoll_event_is_packed_and_the_stride_is_the_layout_v6712; field_notes/compiler/gotchas.cyml
 a_const_two_peers_share_turns_a_paste_every_peer_harness_into_a_compile_error_v6712. CHANGELOG [6.7.12] LIB-5;
 [6.7.14] LIB-4.
+
+[[entries]]
+name = "memcpy_memmove_memset_v6719"
+description = "lib/string.cyr's copy / fill contract at cyrius 6.7.19: `memmove(dst, src, n)` is new and correct for ANY overlap (D2); `memcpy` promises nothing for overlapping ranges (it keeps the old forward byte loop's bytes); all three move aligned 8-byte chunks between 1- / 2- / 4-byte steps (a4), and on aarch64 no access is unaligned — a copy whose src and dst differ mod 8 merges aligned source words by shifts — so they run before the MMU is on. `memmove` is a public stdlib name, and one of the 12 libc names `object;` / `shared;` hide"
+category = "cyrius"
+tags = ["stdlib", "string", "memcpy", "memmove", "memset", "overlap", "alignment", "aarch64", "bare-metal", "mmio", "STV_HIDDEN", "D2", "a4", "v6.7.19"]
+---
+THE CONTRACT (lib/string.cyr). Each returns dst, and n <= 0 touches nothing:
+
+    memcpy(dst, src, n)     # the ranges must NOT overlap
+    memmove(dst, src, n)    # 6.7.19 (D2, the user): correct for ANY overlap — from the end when dst lies inside
+                            #   (src, src + n), from the start otherwise
+    memset(dst, val, n)     # the low byte of val
+
+`memcpy` IS NOT `memmove`. An overlapping memcpy was never promised; it still leaves the old forward byte loop's bytes
+(a chunked forward copy equals a forward byte loop unless 0 < dst - src < 8, so memcpy skips its chunks for dst 1 – 7
+bytes above src — without that guard 287 of 1,617 overlap cases, n 0..48 and distance -16..16, differed from 6.7.18's
+bytes). Use memmove for any overlap. A hand-rolled backward loop `i = n; while (i > 0) { i = i - 1; store8(d + i,
+load8(s + i)); }` IS `memmove(d, s, n)`, and slower: shifting right by one byte, memmove measured 3.5 – 4.9× faster at
+64 B and 7.4 – 8.3× at 4 KiB on ach (x86_64), 2.8 – 3.0× at 64 B and about 7× at 4 KiB on pi (aarch64, through the
+merge below).
+
+THE SHAPE (6.7.19, a4 — an agent default inside D2). Under 8 bytes all three are a byte loop. From 8 bytes: a 1-, a 2-
+and a 4-byte step (each only if needed) to an 8-aligned dst, aligned 8-byte chunks, then a 4-, a 2- and a 1-byte
+step. Every store is aligned to its width, and every load too when src and dst are equal mod 8. Pure cyrius, no asm
+(the old x86 `rep movsb` block was emitted unchanged by the aarch64 backend and misaligned every instruction after it).
+
+AARCH64 MAKES NO UNALIGNED ACCESS (6.7.19, memfix F-1). A copy of 8 bytes or more whose src and dst differ mod 8 goes
+through `_mem_fwd_mis` / `_mem_bwd_mis`: bytes to an 8-aligned dst, each chunk built from the two aligned source words
+it straddles, `(lo >> 8k) | (hi << (64 - 8k))` (cyrius's `>>` is LOGICAL; `>>>` would smear the sign bit into the
+chunk), then bytes. The merge reads whole aligned source words — up to 7 bytes beside the range, never another page.
+So memcpy, memmove and memset run on an aarch64 image with the MMU off (every data access Device-nGnRnE, where an
+unaligned one faults) and on a Device mapping. x86 (ELF, PE, Mach-O) and cx never fault on alignment and keep the
+unaligned chunks (faster there; their code is byte-identical to the pre-F-1 shape). No release shipped the fault: it
+lived between the memmove lane's chunks and F-1 (a `kernel;` image stopped in `memcpy(b + 1, b + 516, 40)`), and
+6.7.18's memcpy was a byte loop. What stays the caller's: an MMIO register window that needs one access width per
+register, or has read side effects, keeps its own `load32` / `store32` — the copies pick access widths by ADDRESS.
+
+YOUR OWN `memmove`. It is a public stdlib name since 6.7.19: a program's own `memmove` meets the stdlib's with the
+duplicate-fn warning and the LAST definition wins (one defined before the string.cyr include loses); under `--strict`
+(D6) a second file's public `memmove` is an error naming both files. Delete it, rename it, or make it `private` to its
+file.
+
+`object;` / `shared;` OUTPUTS. The stdlib fns whose names libc also defines are emitted STV_HIDDEN (since 6.6.2, the
+samvada incident): 12 since 6.7.19 — memchr, memcpy, memmove, memset, strchr, strlen, strstr, atoi, getenv, getpid,
+getppid, gettid. The match is by NAME, so a program's own fn of one of those names is hidden too (tooling
+`object_directive`).
+
+Rows: tests/gates/platform/mem_chunks_bare_metal_aarch64.sh (a qemu-system-aarch64 `kernel;` image: memset at every dst
+offset, disjoint / forward / backward copies at every dst - src mod 8), tests/tcyr/crossos/string_mem_chunks.tcyr (runs
+the merge helpers directly, so x86 checks their bytes too), tests/gates/codegen/object_hides_libc_names.sh axis 5 (the
+libc-name list re-derived from lib/ and the host's libc). Field notes: field_notes/language/semantics_runtime.cyml
+memmove_is_the_overlap_copy_and_memcpy_never_was_v6719, platform_abi.cyml
+the_mem_copies_on_bare_metal_aarch64_and_in_object_outputs_v6719. CHANGELOG [6.7.19] (the memmove lane; memfix F-1,
+F-1r).
+
+[[entries]]
+name = "bump_realloc_grows_the_top_block_v6719"
+description = "Since cyrius 6.7.19 (memfix F-2) `realloc_via(default_alloc() | bump_allocator(), p, old, new)` returns `p` ITSELF when p is the newest block (its end is the bump pointer) and the heap's current chunk has room: bytes kept, every byte past `old` reads 0, `alloc_used()` counts only the rounded growth. Anything else allocates, copies and leaves the old block until `alloc_reset()`. No built-in realloc releases the block it moved away from"
+category = "cyrius"
+tags = ["stdlib", "alloc", "realloc_via", "bump", "in-place", "poison", "alloc_push", "file_read_whole", "v6.7.19"]
+---
+THE CONTRACT (lib/alloc.cyr, `_bump_realloc` through a per-backend `_alloc_top_resize`, under the alloc lock):
+
+    var q = realloc_via(default_alloc(), p, old, new);   # or bump_allocator()
+
+  - IN PLACE: when p is the TOP block (the newest allocation — its end is the bump pointer) and the current chunk has
+    room, q == p. The bytes stay; every byte past `old` reads 0 (the old block's slack is zeroed, as a fresh copy
+    reads); `alloc_used()` moves by the rounded growth only. Linux, agnos, macOS and Windows are bounded by the current
+    chunk or reserve (Linux 256 MiB grain, macOS 256 MiB reserve, Windows 16 MiB reserve — past it every block is its
+    own VirtualAlloc and never the top); cx grows to the guest break, moving it as alloc() does.
+  - A NEW BLOCK + a copy of min(old, new) bytes otherwise: a block not on top, a shrink or same-size call, a growth past
+    the chunk's end, a request over ALLOC_MAX, and any call while an `alloc_push` scope routes alloc() (the block
+    moves into the scope — alloc_scopes_and_fork_safe_v6719). The old block stays until `alloc_reset()`.
+  - Through 6.7.18 every call was "alloc new + copy + leak old".
+
+So a doubling buffer that stays the top block (allocate NOTHING between its growths) costs its final size, not the sum
+of every size it passed through: `file_read_whole*` of a pipe or /proc grows this way since 6.7.19
+(file_read_whole_errno_contract_v6612). A doubling pipe read on Linux crosses the first 256 MiB chunk at ~128 MiB and
+strands one buffer there.
+
+UNDER `CYRIUS_POISON` (Linux, macOS, Windows, where alloc() arms its blocks) only a live alloc() block whose recorded
+request is `old` and whose redzones are intact grows in place: the old trailing redzone becomes user bytes (zero), a
+new one is armed past `new`, the header records the new request. A block whose redzone was already written is reported
+and COPIED, so the report keeps its evidence. agnos and cx do not arm alloc(), so the plain path runs there.
+
+⚠ NEVER READ THE OLD POINTER AS A SNAPSHOT after a growing realloc: on the bump heap it may BE the new block. And no
+built-in realloc (bump, arena, test, poison) releases the block it moved away from (the guide, 6.7.19): under
+`poison_allocator()` the outgrown block stays listed LIVE, so a write through the old pointer is not a poison report.
+When the pointer MOVED, `free_via` the old one yourself if you want it quarantined — never when it did not move.
+
+Rows: tests/tcyr/crossos/bump_realloc_in_place.tcyr (its A row expects the arena block cx / agnos arm from the global
+heap under the flag, F-2r2), io_read_whole_heap.tcyr's pipe rows. CHANGELOG [6.7.19] F-2, F-2r, F-2r2 (the memfix lane;
+the 2026-10-28 file-read-whole issue's fix 1).
+
+[[entries]]
+name = "alloc_scopes_and_fork_safe_v6719"
+description = "lib/alloc.cyr / lib/alloc_scope.cyr / lib/freelist.cyr at cyrius 6.7.19: `alloc_push(al)` / `alloc_pop()` / `alloc_scope_used()` route every `alloc()` — library code and `default_alloc()` containers included — to an Allocator, refused once a thread has started (D7); `_alloc_unscoped(n)` takes the global heap for state that must outlive any scope; a GROW arena re-uses the first chunk with room and appends geometric chunks; `fork_safe()` holds every allocator lock across a fork; the poison sweep is bounded by its lists' counts"
+category = "cyrius"
+tags = ["stdlib", "alloc", "alloc_push", "alloc_pop", "alloc_scope_used", "_alloc_unscoped", "scopes", "arena", "growable", "fork", "fork_safe", "threads", "poison", "D7", "v6.7.19"]
+---
+ALLOCATION SCOPES (6.7.19; the thread rule is D7, the user, 2026-12-11):
+
+    alloc_push(al)      # 0, or -1 (nothing redirected) when al is 0, 16 scopes are open, or a thread has started
+    alloc_pop()         # 0, or -1 with none open — pop only a push that returned 0
+    alloc_scope_used()  # bytes the innermost scope served since its push (each request rounded up to 8, as
+                        #   alloc_used() counts; a nested scope's bytes are its own; 0 with none open)
+
+Every `alloc()` between them is served by `al` — library code that calls alloc(), and every container growing through
+`default_alloc()` — so a step loop contains what the libraries it calls allocate (one arena per step, reset per step)
+with no library taking an Allocator. Scopes nest 16 deep. `alloc_reset()` still means the global heap, and
+`alloc_used()` does not count scoped bytes. The scope allocator's own alloc() calls (an arena's next chunk,
+`bump_allocator`, `test_allocator`) reach the global heap — the scope is cleared across the vtable call, or a growing
+arena would recurse until the stack overflows. The state is the peer lib/alloc_scope.cyr, which lib/alloc.cyr and each
+per-target backend include. THREADS (D7): the scope is ONE process-wide word, so once the program has started a thread
+`alloc_push` is refused, and a scope already open when the first thread starts stops routing for every thread, main
+included (one-way: joining every thread does not re-enable it). On cx / agnos (no concurrent threads) scopes always
+route.
+
+What a scope CAPTURES — everything allocated while it is open:
+  - a container made OUTSIDE the scope and grown inside it gets its new buffer from the scope, and dangles after the
+    scope's reset (pinned by tests/tcyr/memory/alloc_scope.tcyr); so does an arena made outside that chains a chunk
+    inside;
+  - a block `realloc_via(default_alloc(), ..)` grows inside a scope moves into it (no in-place growth there);
+  - a library memo built lazily on its FIRST call is the scope's if that call is inside one. The stdlib's own
+    process-lifetime state does not land there: getenv's block, the args blob, the thread-local blocks and regex's
+    memo are private mappings, and where a target has no mapping (cx: the environment block and the regex memo; agnos:
+    the regex memo) they take `_alloc_unscoped`. That last part is the docs reconciliation's fix (`2e27d3eee`): on cx a
+    first getenv inside an `arena_allocator` scope, then the scope's reset, left `getenv("HOME")` answering 0, and a
+    regex search wrote over the scope's next owner (tests/tcyr/crossos/lazy_state_outlives_alloc_scope.tcyr, 15 rows).
+`_alloc_unscoped(n)` is alloc(n) from the global heap whatever scope is open (plain alloc() once threads exist). Use
+the same for a memo of your own that must outlive a scope. The poison core lists its blocks from it too (a
+`poison_alloc` block, an arena take, the not-armed path): only an arena's SPILL follows the scope. To poison a scope,
+push `poison_allocator_over(..)` and reset through the wrapper.
+
+GROWABLE ARENAS (6.7.19, A-1). When a GROW arena's chunk is full, the FIRST chunk ahead with room serves the request (a
+smaller one is skipped for that cycle only); when none has room, a chunk is APPENDED at the tail, sized `initial`
+doubled until the request fits (from 16 when `initial` is 0; exactly the request where a doubling would pass
+ALLOC_MAX; retried once at the request when alloc() refuses the doubled size). A rising need adds one chunk per power of
+two, so `arena_reset`'s "converges on its high-water mark" holds for a ramp too. Through 6.7.18 a too-small next chunk
+got a fresh exact-size chunk linked after it, kept for the life of the process: a request a little larger than any
+before added a chunk each time (the filed ramp kept 24,121,984 B; now 262,160), a leak a client could drive on any
+server that rewinds a request arena. `initial` is the grain of every later chunk, not the size of each, so
+`arena_capacity_total` / `arena_remaining` can read up to about twice an oversized request (900000 B on a 65536 arena:
+965,536 → 1,114,112). `arena_new` / `arena_new_growable` / `arena_allocator` return 0 for a NEGATIVE capacity (A-2;
+they built an arena whose end was read from the next heap block); `arena_new(0)` is a valid arena that serves nothing.
+Check the constructor for 0. The arena lifecycle: features.cyml `arena_lifecycle_v51114`.
+
+FORK FROM A THREADED PROGRAM (6.7.19, A-3). fork copies only the calling thread, so a lock another thread held stays
+held in the child, and the child's first allocation spun for ever (bote: 13 of 24 children hung). `fork_safe()`
+(lib/freelist.cyr) takes EVERY allocator lock — `_fl_lock`, the poison core's `_poison_lock`, then `_alloc_lock` —
+across `sys_fork()` and releases them on both sides; it returns what sys_fork returns (-1 on Windows, the locks
+released); without threads it is a plain sys_fork. By hand: `fl_fork_prepare()` / `fl_fork_release()`, or without
+freelist.cyr `alloc_fork_prepare()` / `alloc_fork_release()` — ONE pair, never both (the spinlocks are not recursive).
+A child that only execve's without allocating needs nothing (lib/process.cyr's children build their argv on the stack).
+
+THE POISON SWEEP IS BOUNDED (6.7.19, A-4 / A-5). `poison_sweep()` stops each walk at its list's count: a list that does
+not end (a block linked twice — a double free, a re-issued address) prints `poison: sweep stopped after N block(s): the
+<bump|fl> list does not end`, counts in `poison_violations()`, adds 1 to the sweep's result and exits 86 when trapping;
+through 6.7.18 the sweep hung (at the 1,024th poisoned allocation, inside that allocation). In poison mode `fl_alloc`
+refuses a block still live on the fl list (`poison: double free — fl block <addr> (<req> bytes)`, then pops again).
+Under `CYRIUS_POISON` cx's and agnos's `alloc_reset()` forget the poison lists too. The rest of the poison seam:
+tooling.cyml `fuzz_poison_allocator_seam_exit_86_and_ab_v6618`. Field note: field_notes/language/semantics_runtime.cyml
+alloc_push_routes_every_allocation_while_open_v6719. CHANGELOG [6.7.19] (the alloc lane, A-1 – A-10).
+
+[[entries]]
+name = "stdlib_state_survives_alloc_reset_v6719"
+description = "Since cyrius 6.7.19 the stdlib's own process-lifetime state survives `alloc_reset()`: getenv's environment block, the args blob, the thread-local slot blocks, a live thread's own memory and lib/regex.cyr's matcher memo are private mappings (or a never-freed slab, or the thread's stack mapping). cx and agnos have no mapping: there the memo stays heap and is taken again when the allocator's reset count moved. Every pointer the PROGRAM holds — a getenv copy included — is still the reset's"
+category = "cyrius"
+tags = ["stdlib", "alloc_reset", "getenv", "env_block", "args", "thread_local", "thread", "regex", "mmap", "cx", "agnos", "_alloc_unscoped", "v6.7.19"]
+---
+THE CLASS. `alloc_reset()` zeroes the bump heap and hands its memory to the next allocation while a memo's global still
+names it: the memo reads zeroes, then the program's bytes, and a memo the library WRITES (thread lists, a slot block, a
+done word the kernel or a thread sets) writes into the program's memory, silently. v6.5.7 fixed the first instance
+(the memoized default allocator). 6.7.19 (the iotls lane) met five more in the stdlib, each reproduced on real hosts:
+
+    STATE (6.7.19)                         NOW                                          ON cx / agnos
+    getenv / env_block's block (L-1)       a private mapping (`_env_map`)               cx: heap, read again after a
+                                                                                        reset (`_cx_heap_resets`)
+    argc / argv's blob (L-2)               a private mapping (`_args_map`), Linux and   no blob (agnos: the entry
+                                           Windows; macOS reads the entry stack         stack; cx: no arguments, a8)
+    thread-local slot blocks (L-3)         Linux: a mapping; Windows: `_tlocal_slab`    a static array (main thread)
+    a live thread's memory (L-6, L-6r2)    Linux: the stack mapping holds the handle    —
+                                           and TLS block; elsewhere `_tlocal_slab`
+    lib/regex.cyr's matcher memo (L-1r)    three private mappings (~1.4 MB at the       heap, taken again when the
+                                           default REGEX_MAX_INSTRS), first match       reset count moved
+                                                                                        (`_cx_heap_resets`,
+                                                                                        `_agnos_heap_resets`)
+
+Each mapping is still bounded by ALLOC_MAX (so `ALLOC_MAX = 0` still refuses it and a later call retries). cx's
+cyr_mmap refuses (cxvm would hand back a host address) and agnos's answers -1, so a mapping-based fix needs a heap arm
+on BOTH, and that arm compares the allocator's reset count when the memo is read. On cx / agnos the heap arm takes
+`_alloc_unscoped` (alloc_scopes_and_fork_safe_v6719), so a first call inside an `alloc_push` scope does not land the
+memo in the scope.
+
+WHAT IS STILL THE RESET'S: every pointer the program holds. A `getenv` value is a heap COPY on every target and dies
+with the reset; a thread handle on Linux is unmapped by its `thread_join` (so a post-join `thread_is_done(t)` or a
+second join faults — "valid only before thread_join" is enforced by the MMU there). `thread_create` takes nothing from
+the heap on any target, and `thread_local_alloc()` is a CAS (thread_local_slot_allocator).
+
+⚠ NEW INCLUDES BRING NAMES. lib/io.cyr, lib/args.cyr (Linux), lib/args_win.cyr, lib/thread_local.cyr and lib/regex.cyr
+include lib/mmap.cyr since 6.7.19: a program's own `cyr_mmap`, `cyr_munmap`, `cyr_mprotect`, `mmap_file_ro`,
+`mmap_file_rw` or `mmap_anon` with another parameter count stops compiling ("disagrees about arity"), and one with the
+same count — or a conflicting `MAP_ANONYMOUS` — replaces the stdlib's for every caller (measured: getenv then answered
+0). Prefix your helpers; under `--strict` (D6) the same-signature case is an error naming both files.
+
+THE SAME CLASS IN FOLDS (open, filed for 6.7.20): niyama's matcher memos (niyama_regex) and, by reading, yantra's
+session registry. KEEP YOUR OWN MEMO in static storage, a private mapping (`mmap_anon`), the thread's own stack
+mapping or a never-freed slab; where no mapping exists, on the heap with the allocator's reset count compared.
+
+Rows: tests/tcyr/crossos/getenv_survives_alloc_reset.tcyr, args_survive_alloc_reset.tcyr,
+thread_local_survives_alloc_reset.tcyr, regex_survives_alloc_reset.tcyr, lazy_state_outlives_alloc_scope.tcyr;
+tests/gates/codegen/cx_crossos_rows_run.sh (the cx legs); agnos_peer_fake_kernel.sh axis 15. CHANGELOG [6.7.19] L-1,
+L-1r, L-2, L-3, L-4, L-6, L-6r2; the integration's `2e27d3eee`. Field note (the class, for a program's own memo):
+field_notes/language/semantics_runtime.cyml a_process_lifetime_memo_must_be_off_the_heap_alloc_reset_rewinds_v6719.
+
+[[entries]]
+name = "ws_net_socket_contract_v6719"
+description = "lib/ws.cyr / lib/ws_server.cyr / lib/net.cyr at cyrius 6.7.19: a WebSocket control frame is at most 125 bytes and never fragmented, BOTH ways — a longer one is refused on send (-EINVAL, a7) and fails the connection on receive (a11); `ws_recv_frame_timeout` bounds a wait and leaves the connection OPEN (an SO_RCVTIMEO expiry under `ws_recv_frame` still CLOSES it); `ws_server_handshake` judges headers in place and keeps only its 24-byte handle (CYRIUS-2026-0051), `ws_server_handshake_a` puts it on an Allocator; `net_connect_nb*` waits again after -EINTR; one socket request asks for at most 1 GiB"
+category = "cyrius"
+tags = ["stdlib", "ws", "websocket", "ws_server", "control-frame", "rfc6455", "ws_recv_frame_timeout", "ws_server_handshake_a", "sha1", "net", "net_connect_nb", "eintr", "sockets", "CYRIUS-2026-0051", "a7", "a11", "v6.7.19"]
+---
+CONTROL FRAMES, BOTH WAYS (RFC 6455 §5.5). A CLOSE / PING / PONG — and the reserved opcodes 0xB – 0xF — carries at most
+125 bytes and is never fragmented. A close reason holds at most 123 (its 2-byte code shares the payload).
+  - SENDING (a7, an agent default). One rule (`_ws_control_too_long`, on the opcode as it goes on the wire, `opcode &
+    0x0F`, so 0x18 counts) in both writers: `ws_server_send_close` (a reason over 123), `ws_server_send_pong`,
+    `ws_server_send_frame` with a control opcode, and the client's `_ws_send_frame` refuse a longer payload with -22
+    (EINVAL) before a byte is written, the state unchanged. Through 6.7.18 a 200-byte reason went out as `88 7E 00 CA` +
+    202 bytes and a conforming peer failed the connection with 1002. `ws_server_send_frame` / `_binary` / `_pong` with a
+    NEGATIVE length are -22 too (they wrote a 2-byte header, `81 FF`, that desynchronised the stream, and returned 0).
+    Put longer data in a TEXT / BINARY frame and check for -22.
+  - RECEIVING (a11, an agent default). A control frame over 125 bytes or with FIN clear fails the connection, checked
+    as soon as its length is decoded, its mask and payload never read, nothing answered (no pong, no close, no 1002):
+    `ws_recv_frame` returns 0 with `len_out` 0 and the state CLOSED; `ws_recv_frame_timeout` gives `WS_RECV_CLOSED`;
+    `ws_server_recv_frame` returns -1 (the stream is mid-frame: close the connection); `ws_server_recv` returns 0 (it
+    already refused the 125-byte case since 6.7.18, CYRIUS-2026-0043, and now no longer answers a fragmented PING or
+    CLOSE). Code that expected an oversized or fragmented ping back sees the connection end instead.
+
+A BOUNDED WAIT (6.7.19, N-5). `ws_recv_frame_timeout(ws, ms, &op, &len, &status)` waits at most `ms` for the next frame
+to BEGIN. `status` is a `WsRecvStatus`: `WS_RECV_OK` (the frame, as ws_recv_frame gives it), `WS_RECV_TIMEOUT` (nothing
+read, still OPEN — the next call reads the frame that arrives later), `WS_RECV_CLOSED`, `WS_RECV_ERROR` (the wait itself
+failed, state unchanged; agnos has no poll: -38). `ms` 0 is one look; < 0 or above 10^12 is no limit; the wait re-arms
+after -EINTR on a monotonic clock. ⚠ An `SO_RCVTIMEO` expiry under plain `ws_recv_frame` still CLOSES the connection
+(on Windows the socket is indeterminate after one): the next frame is lost and every send refused. A plain
+`fd_wait_ready(ws_fd(ws), 0, ms)` is no substitute — it misses the bytes `ws_connect` kept past the 101.
+
+THE SERVER HANDSHAKE'S HEAP (6.7.19, CYRIUS-2026-0051, P2 — net N-1 / N-3 / N-4). `ws_server_handshake(cfd, req_buf,
+req_len)` copied Upgrade, Connection, Sec-WebSocket-Version and Sec-WebSocket-Key onto the never-freeing heap BEFORE
+judging them: 60,064 B kept per REFUSED 60 KB upgrade, 61,600 B per accepted one — a client with no credentials grew a
+server's heap without limit. Now the four headers are judged IN PLACE (sandhi's `_hsv_header_span`, the reader under
+find_header, so nothing accepted before is refused); the key / GUID concatenation, the digest, the accept value and the
+129-byte 101 are stack buffers; `sha1(data, len, digest_out)` allocates nothing (it kept 768 B per call) and is -1 for a
+negative len; `ws_server_send_close` allocates nothing. A refused upgrade keeps 0 B, an accepted one its 24-byte handle,
+taken BEFORE the 101 is sent (a refused handle sends nothing; the 101 used to go out with a 0 return). NEW:
+`ws_server_handshake_a(a, cfd, req_buf, req_len)` / `ws_server_new_a(a, fd)` put the handle on the caller's Allocator
+(an arena reset per connection); the plain forms are those on `default_alloc()`.
+
+NET (6.7.19, N-7 / N-8; L-7r). `net_connect_nb` / `net_connect_nb6` / `net_connect_sa_nb` wait again for what is LEFT
+after -EINTR or an early wake (poll(2) is never restarted after a handler, SA_RESTART or not, so a connect still on its
+way read as `_NET_CONN_NB_ERR`); `timeout_ms` < 0 or above 10^12 is no limit, and one above INT_MAX is no longer cut to
+its low 32 bits (2^32 + 300 waited 300 ms; Windows' WSAPoll the same). lib/net.cyr includes lib/chrono.cyr. `sock_send`
+/ `sock_recv` / their `_a` forms and `async_send` / `async_recv` / `async_relay_once` ask for at most 1 GiB a call: a
+longer length answers a short count on every target (Windows' WSABUF.len is 32 bits; a non-blocking send of INT_MAX
+bytes is WSAENOBUFS on real Windows); `sock_send_all` moves any length. EINTR in native TLS: tls_module_contract_v6614.
+
+Rows: tests/tcyr/crossos/ws_control_frame_limit.tcyr, ws_recv_frame_timeout.tcyr,
+ws_server_handshake_heap.tcyr, net_connect_nb_eintr.tcyr; tests/gates/memory/stdlib_alloc_refusal_sentinels.sh (sha1 /
+the handshake allocate nothing). Field notes: field_notes/language/stdlib_format.cyml
+websocket_control_frames_and_what_ends_the_connection_v6719, platform_abi.cyml
+eintr_signal_handlers_and_pending_connects_per_target_v6719. CHANGELOG [6.7.19] (the net lane N-1 – N-8; tidy T-1, T-2;
+wsproc W-1).

@@ -33,6 +33,9 @@
 # a_corrupt_patra_value_reads_patra_err_page_not_an_empty_ok_v6715 (patra 1.16.6: a negative length refused at the
 # write and read as -1 / PATRA_ERR_PAGE, D34, D35). 9 entries (DERIVED at 6.7.16 with the line-anchored grep;
 # cymlcheck.py still reports the example's 2).
+# v6.7.19 (2026-12-12): +1 entry — websocket_control_frames_and_what_ends_the_connection_v6719 (a7, a11; SO_RCVTIMEO
+# under ws_recv_frame). Updated: sandhi_service_layer_dep (sandhi 1.14.8, D8: json_get_string unescapes, json_get_raw).
+# 10 entries (DERIVED at 6.7.19 with the line-anchored grep; cymlcheck still reports the example's 2).
 
 [[entries]]
 name = "str_data_not_nul_terminated"
@@ -281,7 +284,7 @@ matches `---` at column 0.
 
 [[entries]]
 name = "sandhi_service_layer_dep"
-description = "sandhi (सन्धि — junction) is the cyrius service-boundary stdlib: HTTP client/server, TLS, service discovery. Ships with the toolchain (vendored at 1.10.8 since cyrius 6.6.19; the live fold version is in dependencies.cyml `existing_deps_registry`) — declare as `\"sandhi\"` in `[deps] stdlib = [...]`"
+description = "sandhi (सन्धि — junction) is the cyrius service-boundary stdlib: HTTP client/server, TLS, service discovery. Ships with the toolchain (vendored at 1.14.8 at cyrius 6.7.19, 1.10.8 at 6.6.19; the live fold version is in dependencies.cyml `existing_deps_registry`) — declare as `\"sandhi\"` in `[deps] stdlib = [...]`"
 category = "cyrius"
 ---
 WHAT IT IS:
@@ -365,6 +368,18 @@ vendored include, swap the `http_*` callers to `sandhi_server_*`
 (the constants `HTTP_OK` / `HTTP_NOT_FOUND` / etc. are re-exposed
 by sandhi for source-compat), and add `"sandhi"` to the stdlib
 list.
+
+SANDHI 1.14.8 (cyrius 6.7.19; the user's D8) —
+`sandhi_json_get_string(_a)` RETURNS A JSON STRING UNESCAPED. It
+answered the raw token through 1.14.7: `\n`, `\"`, `\\`, `\/`,
+`\b` `\f` `\r` `\t` and `\uXXXX` (surrogate pairs included, to
+UTF-8) are decoded now; a JSON `null` gives 0; a number / bool /
+object / array keeps its token text. Code that unescaped the
+result itself now decodes twice: drop it, or call the new
+`sandhi_json_get_raw(_a)`, which returns the old raw token.
+`sandhi_json_get_int(_a)` reads `true` as 1, and `false` and
+`null` as 0. Check a string result for 0 (a `null`) before
+`strlen`.
 
 [[entries]]
 name = "distlib_deps_sidecar_is_a_machine_check_not_a_readme"
@@ -545,3 +560,35 @@ the length and ignored the read's return now gets an UNTOUCHED buffer of that si
 Databases patra wrote are unaffected — only a corrupt or crafted file reads differently, on every target.
 language/stdlib_modules.cyml patra_stdlib_module. CHANGELOG [6.7.15] LF-2, LF-3, LF-7 (patra 1.16.5); [6.7.16] W0-5
 (patra 1.16.6).
+
+[[entries]]
+name = "websocket_control_frames_and_what_ends_the_connection_v6719"
+description = "A WebSocket control frame (close, ping, pong) carries at most 125 bytes and is never fragmented, both ways. Since 6.7.19 the stdlib senders refuse a longer one with -EINVAL (-22) and write nothing (a7), and the readers fail the connection on a received one that breaks either rule (a11) — in `ws_recv_frame`, `ws_server_recv_frame` and `ws_server_recv`. And `SO_RCVTIMEO` under `ws_recv_frame` CLOSES the WebSocket: bound a wait with `ws_recv_frame_timeout`, which reads nothing and stays OPEN."
+category = "cyrius"
+tags = ["v6.7.19", "websocket", "ws", "control frame", "close", "ping", "pong", "125 bytes", "RFC 6455", "EINVAL", "ws_recv_frame", "ws_recv_frame_timeout", "ws_server_recv_frame", "ws_server_recv", "ws_server_send_close", "SO_RCVTIMEO", "WS_RECV_TIMEOUT", "a7", "a11"]
+---
+SENDING (the tidy lane; a7). A close / ping / pong frame carries at most 125 bytes; a close reason holds at most 123,
+because the 2-byte code shares the payload. Since 6.7.19 the stdlib senders refuse a longer one with -EINVAL (-22) and
+write nothing — `ws_server_send_close`, `ws_server_send_pong`, `ws_server_send_frame` with a control opcode (or a
+reserved one), and the client's writer. Put longer data in a TEXT / BINARY frame, and check for -22.
+`ws_server_send_frame` / `_binary` / `_pong` with a NEGATIVE length are -22 too: through 6.7.18 they wrote a 2-byte
+header (`81 FF`) that desynchronised the stream, and returned 0.
+
+RECEIVING (the wsproc lane; a11, RFC 6455 §5.5). A control frame RECEIVED over 125 bytes, or fragmented (FIN = 0), fails
+the connection: the client's `ws_recv_frame` returns 0 with the state CLOSED, `ws_server_recv_frame` returns -1 (close
+the connection: the stream is mid-frame), and `ws_server_recv` returns 0 (for an oversized one since 6.7.18,
+CYRIUS-2026-0043; it no longer answers a fragmented PING or CLOSE since 6.7.19).
+Code that expected an oversized or fragmented ping back from `ws_recv_frame` sees the connection end instead.
+
+A TIMEOUT UNDER `ws_recv_frame` CLOSES THE WEBSOCKET (the net lane). With `SO_RCVTIMEO` set, the expiry (-EAGAIN) is a
+read error, even before a frame's first byte: the connection goes CLOSED, the next frame is lost and every send is
+refused. On Windows the socket is indeterminate after one, so this is the only portable answer, and `ws_recv_frame`
+keeps it. Bound a wait with `ws_recv_frame_timeout(ws, ms, &op, &len, &status)`: `WS_RECV_TIMEOUT` reads nothing and
+stays OPEN. A plain `fd_wait_ready(ws_fd(ws), 0, ms)` is not a substitute — it misses the bytes `ws_connect` kept past
+the 101 (ws+32).
+
+THE HANDSHAKE'S MEMORY (CYRIUS-2026-0051): since 6.7.19 a refused upgrade keeps 0 B on the heap and an accepted one its
+24-byte handle (through 6.7.18 every request header was copied before it was judged — field_notes/compiler/patterns.cyml
+an_allocator_aware_path_is_only_as_arena_clean_as_its_deepest_callee, 6.7.19). The stdlib contract, with the net
+lane's socket rules: language/stdlib_modules.cyml ws_net_socket_contract_v6719. CHANGELOG [6.7.19] a7, a11 (the tidy,
+wsproc and net lanes).
