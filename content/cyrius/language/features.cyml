@@ -305,6 +305,11 @@
 # the empty struct refused; a duplicate field name, filed), the SIMD entries (f64v_simd_primitives,
 # f32v4_packed_single_simd, integer_vector_simd, f64v256_ymm_packed_double, f32v8_avx2_256bit_simd: `n` exact; `iv_dp8`
 # exact — a5, SSE4.1 on x86; simd_has_avx2 / simd_has_fma check the OS ymm state). 115 entries (DERIVED at 6.7.19).
+# v6.7.21 (2026-12-15 — repair release 3; D1 – D8, a1 – a44): no new entry. Updated: sizeof_operator (OFFSETOF — D7,
+# a38; sizeof(T) 4 at f32), struct_field_widths, generics_monomorphization_v639_v6310 + closures_v637_v638 (T = f32 —
+# D8, a7; GI-1; FE-10), stack_enum_unboxed_payload_variants_v6555 + tagged_unions_v58x (D6, a19),
+# default_and_named_arguments_v677 (a18), derive_str_fields, dyn_v678 (FE-1), pie_codegen (a39), efi_main_entry_
+# convention (a31), the coroutine reactor (deadline parks). 115 entries (unchanged).
 
 [[entries]]
 name = "byte_array_literal"
@@ -413,8 +418,12 @@ GOTCHA (resolved at v5.11.53): MR-form `mov r/m64, r64`
 extend dst to r14/r15 needs REX.B; v5.11.52's first cut set
 REX.R instead — gnoboot saw `mov rsi, r9` decoded bytes
 instead of `mov r14, rcx`. v5.11.53 hotfix corrected the REX
-prefix `0x4C → 0x49` in `src/main.cyr:1273` save emit.
-Restore (line ~1369) was correct as-is.
+prefix `0x4C → 0x49` in the entry save emit. The save is
+`_x86_landing`'s and the trampoline `_x86_efi_main_call`, both in
+src/backend/x86/emit.cyr and shared by src/main.cyr and
+src/main_win.cyr, so since 6.7.21 (a31) `cycc.exe`'s UEFI image saves
+the two arguments and calls `efi_main` too (through 6.7.20 it did
+neither).
 
 CROSS-REF: see field_notes/kernel.cyml for the full UEFI
 Application emit arc (v5.11.47-.49 + .52-.53).
@@ -511,7 +520,7 @@ source uses no type annotations.
 
 [[entries]]
 name = "sizeof_operator"
-description = "sizeof(Type) compile-time constant — every type name, matched whole (6.6.16)"
+description = "sizeof(Type) compile-time constant — every type name, matched whole (6.6.16); `offsetof(T, f)` beside it since 6.7.21 (the user's D7): a field path's byte offset, a compile-time integer wherever sizeof is, contextual (not a reserved word)"
 category = "cyrius"
 ---
 SYNTAX:
@@ -582,6 +591,26 @@ IMPLEMENTATION (6.6.16):
 6.7.17 — `sizeof(*T)` IS 8 (the user's D94): any pointer type — `sizeof(*i64)`, `**T`, `*Pt`, `*Box<i64>`, `*fn( .. )`,
 a bare `*fn` — in an expression, a const context and `#assert` (it was "expected identifier, got '*'"). An `#assert`
 whose operand is `sizeof(*T)` or 6.6.17's `sizeof(T<..>)` no longer writes its message into the binary.
+6.7.21 (D8): `sizeof(T)` at an f32 instance is 4 (an f32 argument ran the i64 instance, 8): `sizeof(T) == 4` is how a
+generic body tells the two float instances apart (a7; core.cyml `overview` LANGUAGE FEATURES has the idiom).
+
+OFFSETOF (6.7.21 — the user's D7; CHANGELOG [6.7.21], lane offsetof):
+    struct Bone { id; parent; length: f32; mass: f32; pos: V3; rot: Q4; }   # V3 / Q4: f32 fields
+    const RY = offsetof(Bone, rot.y);           # 40; offsetof(Bone, rot.w) + 4 == sizeof(Bone) == 52
+    enum E { A = offsetof(Bone, pos), B }        # 24, 25
+  - The byte offset of a field path through INLINE struct fields, in the packed layout every access uses, taken
+    wherever sizeof is (an expression, a `const`, an enum value, an array size, a `case` label, `#assert`, a default,
+    a `const fn`); T is read as sizeof reads it. Refused by name: a hop through a `*T` / `Str` / `Vec` field ("… is a
+    pointer - a path steps only through inline struct fields …"), a scalar / tuple / dyn hop, an unknown field, a
+    non-struct or unknown T; a bare statement is 6.7.16's D11 "value … is discarded".
+  - CONTEXTUAL, NOT RESERVED (like `loop` / `kernel`): the builtin only as `offsetof ( NAME ,` / `( NAME <` with
+    NAME no value in scope, so a program's own `fn offsetof(a, b)` keeps compiling (measured beside the builtin).
+  - In a generic, `offsetof` of a type parameter (or through a T-typed field) makes the base a stub: `g<Bone>()`
+    reads 40, `g<i64>()` is refused with a note naming it.
+  - `&x.f` stays refused (6.7.13's D3 (b)); its advice names `&o + offsetof(S, f)`, or `var a = p; a + offsetof(S,
+    f)` for a `p: *S` (`p + n` steps records). Two text-only warnings ship with it: a struct `*T` ± a non-zero
+    integer stored into a `*U` of another struct or size, at 6.7.13's D18 (a) sites only (a38), and `&p ± n` of a
+    typed pointer. Gates: tests/gates/diagnostics/field_offset_advice.sh, tests/tcyr/crossos/offsetof.tcyr.
 
 [[entries]]
 name = "unions"
@@ -710,8 +739,9 @@ SEMANTICS:
     re-check `load64(p + 8)` for a second field, a literal size, a wire / file format
     written with `sizeof`, and an 8-byte load at a narrow field's offset (`load64(&s + off)`
     now reads the next fields too). `&x.f` itself is NOT an expression: it is refused by name
-    since 6.7.13 (D3 (b), ST-8) — write `load64(&s + off)` at the field's offset, or reach the
-    field through a `*T` (`var p: *S = &s; p.f`). PACKED MEANS UNALIGNED: a `u32` / `f32` after a `u8` sits at offset 1. A
+    since 6.7.13 (D3 (b), ST-8) — since 6.7.21 write `&s + offsetof(S, f)` (sizeof_operator's
+    OFFSETOF), or reach the field through a `*T` (`var p: *S = &s; p.f`). PACKED MEANS UNALIGNED: a `u32` / `f32`
+    after a `u8` sits at offset 1. A
     plain field read or write is fine on every target; an atomic or a futex word needs its
     natural alignment — declare it first or pad explicitly (`_pad: u8; _pad2: u16;`). A
     struct redefined with another narrow KIND of the same width (`i8` vs `u8`, `i32` vs
@@ -1288,7 +1318,7 @@ IMPLEMENTATION:
 
 [[entries]]
 name = "derive_str_fields"
-description = "#derive(Serialize) — auto-generate JSON serializer/deserializer for structs (i8..i64, u8/u16/u32, f64, f32, bool, Str, cstring, Vec<T>, nested; f64 v6.3.40; u8..u32 / f32 / cstring fields and a Str decode that unescapes everything into a fresh copy since 6.7.10; u64 unsupported) A nested derived struct field decodes in the scanner too since 6.7.11; a scalar field holding an object / array is walked whole since 6.7.13. Since 6.7.19 the scanner and the pairs form agree on every field kind (a missing `Vec` key an empty vec, a bare `null` Str 0, a non-string in a Str / cstring its text as written, `Vec<#derive struct>` in both), an unterminated key is refused at every depth, `Vec<int>` / `Vec<f64>` take only a bare array, a refused allocation returns 0, and the codecs build at the 256-field cap of any kind on every target (x86 refused past per-kind counts through 6.7.18)."
+description = "#derive(Serialize) — auto-generate JSON serializer/deserializer for structs (i8..i64, u8/u16/u32, f64, f32, bool, Str, cstring, Vec<T>, nested; f64 v6.3.40; u8..u32 / f32 / cstring fields and a Str decode that unescapes everything into a fresh copy since 6.7.10; u64 unsupported) A nested derived struct field decodes in the scanner too since 6.7.11; a scalar field holding an object / array is walked whole since 6.7.13. Since 6.7.19 the scanner and the pairs form agree on every field kind (a missing `Vec` key an empty vec, a bare `null` Str 0, a non-string in a Str / cstring its text as written, `Vec<#derive struct>` in both), an unterminated key is refused at every depth, `Vec<int>` / `Vec<f64>` take only a bare array, a refused allocation returns 0, and the codecs build at the 256-field cap of any kind on every target (x86 refused past per-kind counts through 6.7.18). Since 6.7.21 every derived struct / enum also gets the non-exiting writer `T_to_json_a` / `E_to_json_a` (a8), `T_from_json(0)` is 0 (a20), an enum field (any number of variants) and a `Vec<E>` are written and read by variant name wherever the enum is derived (a29, a33, a41), and both decoders refuse a duplicate key (a21), every object bayan 1.11.5 refuses (a30) and a document nested past 128 levels (a32, CYRIUS-2026-0057)."
 category = "cyrius"
 ---
 `#derive(Serialize)` before a struct auto-generates
@@ -1388,13 +1418,15 @@ Str DECODE FIX (decision 9):
     read `u0001b`) and the pairs form kept every escape raw AND returned a BORROW into the
     parsed document — code that relied on either changes.
   - public in lib/str.cyr: str_builder_add_json_str(sb, s), str_builder_add_json_cstr(sb, p)
-    (`null` for NULL), str_json_unescape(p, n) (a fresh Str), str_json_unescape_cstr(p, n)
+    (`null` for NULL; their `_a` forms since 6.7.21, -1 on a refused grow), str_json_unescape(p, n) (a fresh Str),
+    str_json_unescape_cstr(p, n)
     (a fresh C string), over the n bytes between a JSON string's quotes.
   6.7.11 (ST-21) — NESTED STRUCTS IN THE SCANNER: a field typed with a Serialize / Deserialize-derived
     struct is decoded through `<T>_from_json_str` (an OBJECT value only; `null` or a number leaves 0 — in both
     decoders since 6.7.19, an array and a string included: the pairs form took an array of objects' first element);
     unknown keys and nested values are walked whole (the shared depth- and string-aware skip); an
-    accessors-only, plain or later-derived struct and a derived ENUM field are skipped. Through 6.7.10 the
+    accessors-only, plain or later-derived struct is skipped (a derived ENUM field is read by name since 6.7.21).
+    Through 6.7.10 the
     scanner did not decode a nested #derive'd struct field and lost every field after it (left 0).
   6.7.13 (ST-4) — A SCALAR FIELD'S VALUE IS WALKED WHOLE: in `T_from_json_str` a scalar field (integer, f64 /
     f32, bool, Str, cstring) holding an object, an array or a mismatched string gets what its type can take
@@ -1419,8 +1451,8 @@ defaults a6 and a9; CHANGELOG [6.7.19] D-1 – D-18, E-1 – E-5, G-1 – G-2, H
     rule, closed as documented at the integration).
   - `Str` ↔ `null` (D5, the user): a 0 `Str` (what a document without the field decodes to) is written `null` — through
     6.7.18 `T_to_json` faulted on it — and a bare `null` decodes to 0 in both (the pairs form gave the 4-byte "null");
-    a quoted "null" is the four-byte string in both. Under the scanner a key read twice whose last value is `null`
-    gives 0 (it kept the earlier string; beyond D5's text). The cstring rule, extended to `Str`.
+    a quoted "null" is the four-byte string in both. A key read twice refuses the document in both decoders since
+    6.7.21 (a21; the scanner was last-wins). The cstring rule, extended to `Str`.
   - A `Str` OR `cstring` HOLDING A NON-STRING (a number, `true` / `false`, an object, an array) is a fresh copy of its
     text AS WRITTEN, never escape-decoded, in both (`{"s":42}` gives the `Str` `42`, `{"k":"a\"b"}` those 12 bytes).
     Through 6.7.18 the scanner left a `Str` 0 and the pairs form decoded the escapes. Only a JSON string is unescaped;
@@ -1430,7 +1462,8 @@ defaults a6 and a9; CHANGELOG [6.7.19] D-1 – D-18, E-1 – E-5, G-1 – G-2, H
     number's integer prefix (`1.5` and `1e3` read 1 — no exponent applied; use an `f64` field). Through 6.7.18 the
     pairs form read a quoted value as the bare one and `1.5` as 15, `1e3` as 13 (str_to_int skips every non-digit).
   - `Vec<#derive struct>` decodes in both, to the same vec: each object element through the element struct's own
-    `T_from_json_str`, any other element (a number, a string, `null`, an array, a stray `}`) skipped whole; an element
+    `T_from_json_str`, any other element (a number, a string, `null`, an array) skipped whole (a stray `}` is refused
+    since 6.7.21, a30); an element
     the element's decoder refuses refuses the document. Through 6.7.18 the pairs form stored an empty vec whatever the
     document held (the old advice "use `T_from_json_str` for an array of structs" is withdrawn). `Vec<int>` /
     `Vec<f64>` decode only a bare JSON array (any other value — `null`, a number, a string even holding "[1,2]", an
@@ -1441,13 +1474,14 @@ defaults a6 and a9; CHANGELOG [6.7.19] D-1 – D-18, E-1 – E-5, G-1 – G-2, H
     before the NUL — at the top, inside a nested object and inside a `Vec<struct>` element alike; an inner refusal
     refuses the whole document (CYRIUS-2026-0053: the key scan read on to the next `"` anywhere in memory, so a cut-off
     document came back as a struct read out of the next allocation, or faulted at a page end). A stray `}` in a
-    `Vec<struct>` array is skipped (CYRIUS-2026-0054: it spun the decoder forever). A key holding `\"` is one key;
+    `Vec<struct>` array was skipped (CYRIUS-2026-0054: it spun the decoder forever); since 6.7.21 it is refused
+    (a30). A key holding `\"` is one key;
     keys are compared as written (`\u006b` never matches a field `k`, in either decoder); a TAB, LF or CR before or
     after a key's `:` is whitespace, as a space is (RFC 8259; the scanner took only spaces there).
   - A REFUSED ALLOCATION — the struct's own, a nested struct field's, a `Vec` field's vec or its growth, a missing
     key's empty vec — makes both decoders return 0 (through 6.7.18 each wrote through the 0, stored it, or exited the
-    process, `vec: alloc failed`). Check every decode's result for 0. A refused key or `Str` copy still decodes its
-    field as absent (open: issues/2026-11-07-derive-serialize-reader-memsets-a-refused-allocation.md).
+    process, `vec: alloc failed`). Check every decode's result for 0. Since 6.7.21 a refused `Str` / `cstring` copy is
+    the decoder's 0 too (it decoded the field as absent), and the pairs form allocates no key (FE-14).
   - SIZE: a derived struct holds up to 256 fields (a 257th is refused, `#derive struct field cap exceeded`) of any kind
     in any mix, and its codecs (`T_to_json`, `T_from_json`, `T_from_json_str`) build at that size on every target,
     `#derive(accessors)` stacked or not. Through 6.7.18 each codec was one function holding every field's branches,
@@ -1473,13 +1507,30 @@ defaults a6 and a9; CHANGELOG [6.7.19] D-1 – D-18, E-1 – E-5, G-1 – G-2, H
   - New public in lib/str.cyr: `str_from_buf(p, n)` (a fresh `Str` copy of n bytes) and `str_cstr_from_buf(p, n)` (a
     fresh NUL-terminated copy, 0 when refused) — the decoders' copies of a non-string value;
     `str_builder_add_json_str(sb, s)` writes `null` for a 0 `s`.
-  - ⚠ OPEN (filed for 6.7.20; refusing it changes what compiles, so it is the user's call): a struct may declare two
-    fields of the same name. `#derive(Serialize) struct D { x; x; }` builds, and the scanner's key lookup fills the
-    FIRST field of that name (`{"x":5}` gives 5 and 0) where the pairs form fills both. Don't declare one (core.cyml
-    known_limitations 23).
+  - A struct may not usefully declare two fields of one name: since 6.7.20 it warns ("struct 'D' declares field 'x'
+    twice … a name reaches the FIRST field"; an error under --strict, 6.7.20's D6), and a name reaches the first.
   Gates: tests/gates/frontend/derive_fields_jump_cap.sh (13 kinds at 256 and at 6.7.18's count, every x86 leg),
   tests/tcyr/crossos/derive_fields_at_cap.tcyr, tests/tcyr/crossos/derive_decoders_agree.tcyr,
   tests/gates/frontend/derive_cap_compile_unit.sh, tests/gates/diagnostics/derive_non_struct_rejected.sh (axes 7, 8).
+
+6.7.21 — THE `_a` WRITERS, ENUM FIELDS, ONE ANSWER FOR ONE TEXT, 128 LEVELS (agent defaults a8, a20, a21, a29, a30,
+a32, a33, a41; CHANGELOG [6.7.21] lanes derive, derive3 – derive5, fe):
+  - `T_to_json_a(a, p, sb)` / `E_to_json_a(a, v, sb)` (a8): `T_to_json`'s bytes through the `_a` builder verbs; -1
+    when an append was refused (discard the builder), else 0; never exits (a field with a hand-written writer still
+    can). `T_from_json(0)` is 0 (a20).
+  - DUPLICATE KEYS (a21): both decoders return 0 when an object decoded as a struct holds a key twice, keys compared
+    DECODED as bayan compares them; a key still matches a field as written.
+  - ENUM FIELDS (a29): a field typed with a derived enum is its 8-byte value at any number of variants, written as the
+    variant's name and read back by name (anything else reads 0); a `Vec<E>` the same, element by element. The enum
+    may be derived anywhere in the unit, above or below the struct, in any included or including file (a33, a41); a
+    nested STRUCT must still be derived above it in reading order ("declared after its use").
+  - ONE ANSWER FOR ONE TEXT (a30): both return 0 for every object bayan 1.11.5's parse cannot read to its `}` (a raw
+    control byte, a key without `:`, a wrong-kind closer, the input ending first); what bayan tolerates (a doubled
+    comma, `{"n":abc}`) both still read.
+  - THE NESTING CAP (a32, CYRIUS-2026-0057, P3): 128 levels read, 129 refused (0), checked before the recursion;
+    through 6.7.20 a self-referential `Vec<struct>` document ~52,400 deep faulted the decoding process.
+  Gates: tests/tcyr/crossos/derive_writer_refused.tcyr, derive_decoders_agree.tcyr, derive_nested_scanner.tcyr;
+  tests/tcyr/derive/derive_across_includes.tcyr; tests/gates/frontend/derive_reader_refused_alloc.sh.
 
     Detection: preprocessor checks the type cstring's first
     bytes. `Str\0` → string path. `i8\0` / `i16\0` / `i32\0`
@@ -2167,6 +2218,8 @@ CONSEQUENCES that are easy to get wrong:
     arity 1 because argument 1 receives rax, which IS the tag.
   * A variant with **two or more** payload fields cannot be a register pair, so it
     stays BOXED even under `: stack` — the layout above still applies to it.
+  * A struct VALUE is no boxed payload either, at every size (6.7.21's a19, extending D6;
+    stack_enum_unboxed_payload_variants_v6555); nor is a vector value (FE-13).
   * ⛔ `return res;` on an Err path returns the payload ALONE — `Err(77)` then reads
     as tag=77 / is_err=0, an error that reads as SUCCESS. Return `(t, v)`. Mixed
     returns warn since v6.6.0.
@@ -4533,6 +4586,9 @@ reuses the proven `shared` / object-emit (`_IS_OBJ`) machinery;
 non-PIE output stays byte-identical. A kernel-PIE ELF wrapper
 (`EMITELF64_KERNEL`, AGNOS KASLR) exists under `--pie` for the
 `kernel;` form but awaits an AGNOS boot harness.
+PIE names an ELF output: since 6.7.21 cycc beside a PE output and `cycc.exe` in its PE mode
+refuse it before the compile (a39), as `cycc_cx` does (a44); tooling.cyml `compiler_env_vars`
+§ THE OUTPUT KNOBS has the class.
 
 [[entries]]
 name = "gnu_hash_dynamic_link"
@@ -4901,7 +4957,7 @@ local, a store into the copy (`s.len = n`) is refused by name, `s[i]` stays refu
     fn's struct type (`|k| w.s.gs(k)` bound T = W). Now `x.b` is "no struct type in scope for 'x'" and `k` binds i64.
   - A CAPTURED f64 BINDS `T = f64` (D3, "Yes: binds f64, like the local it captures"; GB-11): `|| f64_to(gid(h) * 2.0)`
     with a captured f64 `h` runs the f64 instance (it ran the i64 base on the double's bits: 30 where 33 is right). A
-    captured f32 still binds i64 (f32 is no type argument).
+    captured f32 binds `T = f32` since 6.7.21 (D8): `|| gid(f)` runs the f32 instance and is an f32.
   - A NARROW PARAMETER'S CAPTURE is its narrowed value since 6.7.16 (D72, SS-16: the parameter is narrowed in the fn, so
     its capture copies the narrowed value — through 6.7.15 it copied the caller's whole word; the 6.7.13 bullet above
     covered narrow LOCALS only) — multi_width_types.
@@ -4938,7 +4994,7 @@ its fn.
 
 [[entries]]
 name = "generics_monomorphization_v639_v6310"
-description = "Generics via MONOMORPHIZATION: `fn f<T>(a: T): T`, `var x: Box<i32>`, generic structs + fns, scalar + struct type-args, explicit `f<i64>(x)` + inferred receivers. Shipped v6.3.9 (i64 fns) + v6.3.10 (non-i64 + structs + explicit syntax), engine finalized through v6.3.39. DEFAULT-ON as of v6.4.0 (the CYRIUS_MONOMORPH flip); `CYRIUS_MONOMORPH=0` opts out. Since 6.7.14: bracketed nested instance names, a checked type-argument vocabulary, signatures read at the definition, `p.m<T>(x)`, the pointer-parameter binding rule and the `**T` carrier. Since 6.7.15: a `>>` before a `,` leaves the `,` to the enclosing list, `Pt<i64>` on a non-generic type refused (D6), an explicit `Box<i64>` is the base struct, a scalar pointee binds through `p: *T` / `pp: **T` (D11), parentheses / a dereference / a capture / pointer ± n bind as the plain spelling (D12, D22, D23), `***T` carries T (D24), `x.m<..>(..)` is a method call everywhere, a `: T` word instance into a struct local is a handle (D13), diagnostics once per site. Since 6.7.16: three stub lines (`.field`, `return &n`, a struct result stored in or through a T value — D1, D99), `return &n` of a non-T name refused at the definition (D2), an untyped local of a T value takes T (D102), a captured f64 binds f64 (D3), `pp: **Box<T>` carries T, the base reads its signature at T = i64, type arguments only on a generic struct in every position (D7, D88, D93), at most as many arguments as parameters (D5) and at most two parameters (D8, D92), a list on a non-generic callee refused at its name, a generic operator fn binds as its call (D85 (a)), linear compile time and a ~300-link chain bound."
+description = "Generics via MONOMORPHIZATION: `fn f<T>(a: T): T`, `var x: Box<i32>`, generic structs + fns, scalar + struct type-args, explicit `f<i64>(x)` + inferred receivers. Shipped v6.3.9 (i64 fns) + v6.3.10 (non-i64 + structs + explicit syntax), engine finalized through v6.3.39. DEFAULT-ON as of v6.4.0 (the CYRIUS_MONOMORPH flip); `CYRIUS_MONOMORPH=0` opts out. Since 6.7.14: bracketed nested instance names, a checked type-argument vocabulary, signatures read at the definition, `p.m<T>(x)`, the pointer-parameter binding rule and the `**T` carrier. Since 6.7.15: a `>>` before a `,` leaves the `,` to the enclosing list, `Pt<i64>` on a non-generic type refused (D6), an explicit `Box<i64>` is the base struct, a scalar pointee binds through `p: *T` / `pp: **T` (D11), parentheses / a dereference / a capture / pointer ± n bind as the plain spelling (D12, D22, D23), `***T` carries T (D24), `x.m<..>(..)` is a method call everywhere, a `: T` word instance into a struct local is a handle (D13), diagnostics once per site. Since 6.7.16: three stub lines (`.field`, `return &n`, a struct result stored in or through a T value — D1, D99), `return &n` of a non-T name refused at the definition (D2), an untyped local of a T value takes T (D102), a captured f64 binds f64 (D3), `pp: **Box<T>` carries T, the base reads its signature at T = i64, type arguments only on a generic struct in every position (D7, D88, D93), at most as many arguments as parameters (D5) and at most two parameters (D8, D92), a list on a non-generic callee refused at its name, a generic operator fn binds as its call (D85 (a)), linear compile time and a ~300-link chain bound. Since 6.7.21: `f32` is a type argument and an f32 argument or `*f32` pointee binds `T = f32` (D8; a per-precision body branches on `sizeof(T)`, a7), and a top-level call binds from the global its argument names, never a stale local of the fn above it (GI-1)."
 category = "cyrius"
 ---
 STATUS — DEFAULT-ON as of v6.4.0:
@@ -5006,6 +5062,17 @@ returning call) binds T to the struct on EVERY call path — expression,
 `var r = g(p)`, `r = g(p);`, `b.v = g(p);`, `return g(p);`, an argument, a
 struct receive — exactly as `g<Pt>(p)` does. Only a WHOLE argument binds T:
 `g(p.y)`, `g(p.x + p.y)` and a `pp: *Pt` pointer parameter infer i64.
+At top level the argument is the GLOBAL it names, even when the fn defined just above has a parameter or local of
+that name (6.7.21, GI-1; through 6.7.20 such a call bound T from the stale local — an f64 global ran the i64
+instance, `&x` of an i32 or struct global bound at sizeof 8). An instance at T = a struct over 8 B is that struct in
+6.7.17's D106 / D111 word slots (`take(x)` into `n: i64`, `x == y`, `if (x)` refused as in `fn g(x: Q)`; 6.7.21, FE-10).
+T = f32 (6.7.21, the user's D8; FG-1 – FG-5r): an f32 local, parameter, global, capture or f32-instance call, and
+through `p: *T` a `*f32` / `&f`, bind f32; a float literal (f64), an expression and a scalar f32 FIELD (i64) do not.
+The instance `g$f32` has f32 slots, `sizeof(T)` 4, and a `: T` return carrying binary32 in the f64 return register
+(xmm0; x0 on aarch64, so no C-`float` return there), typed f32 at every call spelling. Still refused: `fn f(): f32`,
+a bounded `g(f)` with no `impl Tr for f32`, an f32 instance's multi-value into a tuple. `g<i64>(f)` keeps the old
+bit-pattern instance; per-precision code branches on `sizeof(T)` (a7, core.cyml `overview`). Through 6.7.20 `g(f)`
+ran the i64 instance (`dbl(f)` of 1.5 was 0x7F800000).
 Before 6.6.10 only the inline replay inferred a struct (positionally, and it
 then re-typed the param i64), so every other path ran the i64 base.
 
@@ -5104,7 +5171,8 @@ T = i64 because `**T` carried nothing. Resolved in 6.7.14 (D40, VC-15, below).
     `Box$Pair$i32`, `gen$P$R`); these are the names a diagnostic, the coverage dump and `cyrius syms` show — a script
     that greps instance names should allow `<` `>`.
   - THE TYPE-ARGUMENT VOCABULARY (GN-7, GN-8, GN-9; D2 (a), D3 (a)): a type argument is a struct, i8 / i16 / i32 / i64,
-    f64, a type parameter in scope, or a generic struct instance `G<..>`. Refused, once, at the token, by what it is: a
+    f32 (since 6.7.21, D8; `f32<..>` is refused as `f64<..>` is) / f64, a type parameter in scope, or a generic
+    struct instance `G<..>`. Refused, once, at the token, by what it is: a
     token that is no name ("a type argument is a type name, got number 1"; `u128` "cannot be a type argument"), an
     unknown `Name<..>` ("unknown type 'Nonexist' as a type argument"), a type parameter given arguments ("a type
     parameter takes no type arguments: 'T'"), the built-in `slice<..>` ("a slice cannot be a type argument"). Through
@@ -5188,8 +5256,9 @@ GN-15r, GN-20r, GN-25r; VC-14, VC-15; ST-4):
   - A SCALAR POINTEE BINDS (D11, GN-14): through `p: *T` a `*i32` / `*i16` / `*i8` binds that width and a `*f64` (or
     `&h` of an f64 local, parameter or global, `&i` of a signed narrow local or global) binds f64 — from a local,
     parameter, capture, global, `: *T` call or field chain; through `pp: **T` a `**i32` / `**i16` / `**f64` likewise;
-    each call instantiates exactly as the explicit `second<i32>(pa)` does. `*u8` .. `*u64`, `*f32`, `*bool`, `*i64`, an
-    enum pointer and a `***i32` through `**T` stay i64 (no type arguments); a narrow PARAMETER's `&i` binds i64
+    each call instantiates exactly as the explicit `second<i32>(pa)` does; since 6.7.21 a `*f32`, `&f` or `**f32` binds
+    f32 (D8). `*u8` .. `*u64`, `*bool`, `*i64`, an enum pointer and a `***i32` through `**T` stay i64 (no type
+    arguments); a narrow PARAMETER's `&i` binds i64
     (measured). Through 6.7.14 `second(pa)` with `pa: *i32` ran the i64 base — `p + 1` stepped 8 and `*p` read 8 (a[2]'s
     word for a[1]). ⚠ An untyped `var q = p + 1` inside the generic is an i64 word whose `*q` reads 8 bytes even in the
     i32 instance: write `var q: *T = p + 1`. Spell `g<i64>(..)` for the old base.
@@ -5271,7 +5340,7 @@ GS-7 .. GS-18, FF-31, FF-32, FF-42, FF-45, FF-48, FF-49, FB-2, SS-41, SS-42, SS-
     closure's `|x|`, a `for x in` or a destructure's later name is ITS OWN untyped word since 6.7.17 (the user's D1):
     `x.show()` / `x.b` there are judged as in a plain fn (a bounded call ran the impl on the word and crashed at T = Pt).
   - A CAPTURED f64 BINDS T = f64 (D3, GB-11): `|| gid(h)` runs the f64 instance and is an f64 — a capture binds as the
-    local it captures (a struct by D12, a pointer by D11). A captured f32 binds i64 (f32 is no type argument).
+    local it captures (a struct by D12, a pointer by D11). A captured f32 binds `T = f32` since 6.7.21 (D8).
   - `pp: **G<..T..>` CARRIES T (GB-15, GB-16): read through its pointers as `pp: **T` is (6.7.14's D40, one pointee per
     extra star as D24) — `nb(&q)` with `q: *Box<Pt>` is `nb$Pt`; a `*Box<Pt>` into `**Box<T>` binds nothing. The stub
     scan reads a `**T` binding and a generic `: *U` call as the parser binds them: `var r = gd2(&GPP); return
@@ -5391,7 +5460,9 @@ Linux, x86_64 macOS, PE only; aarch64 and cx refuse them by name:
     Under the reactor (`async_spawn_future(rt, co(..))` + `async_run(rt)`, or
     `task_join(rt, h)`) a coroutine is driven to its value. One that PARKS
     (`await async_wait_fd(rt, fd)` / `async_wait_writable`) sleeps until its fd
-    is ready; one whose `await` did not park (an `await` of a Future, or of a
+    is ready (6.7.21: the `_ms` forms park with a deadline and `async_timed_out(rt)`
+    says which woke it; every socket park parks on Windows too, a9); one whose `await` did not park (an `await` of a
+    Future, or of a
     call that does not park) stays runnable and resumes on the next step, and
     while one does the Linux / macOS / Windows reactors still poll — without
     blocking — for the fds, timers and deadline sentinels other tasks are
@@ -6116,6 +6187,13 @@ RULES, all enforced or diagnosed:
   silently dropped field. A **nullary** variant — `None()` — carries no payload, so it needs no
   second register: it returns its tag alone and binds to a single variable. (Until v6.5.67 the
   rule read "exactly 1", which refused `enum Option: stack { None(); Some(v); }` outright.)
+- **The payload is ONE WORD, so a struct VALUE is no payload** (6.7.21, the user's D6; a19 for
+  boxed variants): `Ok(n)` / `Err(n)` / `Some(n)` / any `V(n)` of a struct value — a local,
+  parameter, field, `*p` or struct-returning call, anywhere — is refused at every size: "a struct
+  value cannot be a variant's payload - 'n' is the struct 'Nuc', passed to 'Ok' - carry a pointer
+  to a record that outlives the call, or pack its bytes into an integer" (measured; a vector
+  value too, FE-13). Through 6.7.20 the word was the record's first 8 bytes, later read as its
+  address. An ordinary fn's untyped parameter still takes the word (6.7.13's D5 (a)).
 - **Bare variants are unchanged** — still integer constants, still sharing the discriminant
   numbering with the payload variants.
 - **The destructuring bind works anywhere** (top level since v6.6.0).
@@ -7418,7 +7496,10 @@ bytes, as outside a closure.
 a `: Str` global (declared or inferred from its initializer), a `: Str` field, tail calls and method
 calls, `x.data` and `str_data(x)` (a Str's data pointer is not NUL-terminated at its length). The fix is
 `str_cstr(x)` (a NUL-terminated copy), `str_eq_cstr(x, "lit")` for comparisons, or a `: Str` parameter —
-never `str_data(x)`. Warnings only: no binary changes.
+never `str_data(x)`. Warnings only: no binary changes. Since 6.7.21 (a16) a Str's data pointer is quiet where the
+callee takes the length beside it — a later parameter named `n`, `len` or `<x>_len`, untyped or an integer
+(`memchr(str_data(s), c, str_len(s))`); a `Str` itself and a cstring-only callee still warn, and an integer literal
+other than 0 there stays 6.5.2's error.
 
 [[entries]]
 name = "indirect_calls_at_top_level_since_6_6_16"
@@ -9415,8 +9496,12 @@ never stored — the definition's tokens hold them. A generic instance shares it
 `f$impl` has none (its constructor takes every parameter).
 
 TYPES: untyped: an integer, a bool, or a string (its literal's address). i8..i64 / u8..u64 / an enum type: an
-integer in range, or a bool. bool: a bool. f64 / f32: a float, or 0 / an IEEE bit pattern (`_ic_val_ok`, the
-`var x: f64 = n` rule); into an f32 it rounds (6.7.6). cstring: a string or 0. *T (and a Vec handle): an
+integer in range, or a bool. bool: a bool. f64 / f32: a float, or an integer the slot's own rule exempts — 0,
+and for an f64 an f64 bit pattern (magnitude 2^52 or more), for an f32 a binary32 infinity / NaN pattern
+(`0x7FC00000`, `0x7F800000`, `0xFF800000`) whose bits reach the callee (6.7.21, a18; through 6.7.20 an f32 took
+the f64 rule, so `= 0x3FF0000000000000` compiled as 0.0f and `= 0x7FC00000` was refused; the first is now "an
+integer default is its bit pattern - write 1.0"); a float rounds into an f32 (6.7.6). The f32 SLOT's kind-4
+warning judges the same binary32 bits (6.7.21). cstring: a string or 0. *T (and a Vec handle): an
 integer. No default on Str (a literal is a heap wrap per call), a struct, a vector, u128, Result / Option /
 Tagged, a tuple, a type parameter, or self. A float default on an untyped parameter is refused (ADR-002:
 untyped, a float is its bits). A bare `u128` parameter is itself refused (6.7.14's D10 (a)), so since 6.7.15
@@ -9575,8 +9660,8 @@ differs"); since 6.7.16 the pair check reads each parameter and the return as an
 THE VTABLE (decision 6): a hidden global, one word per trait member in declaration order — T's method, T's default
 instance, `T_Tr_m` when an inherent method holds the plain name, 0 for a member a dyn cannot call (generic, no
 untyped `self`, variadic). FILLED AT EVERY FORMING SITE (no target relocates a data word: PIE, Mach-O arm64, PE; a
-`kernel;` build never waits on the late replay). A slot method is address-taken as `&f` makes a fn, so
-CYRIUS_DCE=1 keeps it even when its only forming site is dead code.
+`kernel;` build never waits on the late replay). A slot method is kept when a LIVE site forms the dyn: since 6.7.21
+a dyn formed only in a dead fn leaves its methods dead under CYRIUS_DCE=1 (until then every vtable method was kept).
 
 THE CALL (decisions 3, 7): `o.m(args)` loads slot k of the table, spills it to a frame slot BEFORE `self` and the
 arguments, passes the data word as `self`, and calls through it (`call [rbp+disp32]` / `blr`, PE included), on
@@ -9593,7 +9678,8 @@ the wrong count ("'dyn Show.add' expects 1 argument, got 2" — since 6.7.14 a d
 arguments in its parentheses, without `self`; it was "expects 2 arguments, got 3", FE-23).
 
 OPACITY (decision 7): no value use ("dyn Show 'o' used as a value - call one of its methods, or copy it whole into
-a dyn"), no `&o`, no `.data` / `.vtable`, no destructure, no `return (a, b)` / `ret2` in a dyn fn, no struct
+a dyn"; since 6.7.21 `return p.o;` / `return G;` in a `: dyn Tr` fn COPIES a dyn field or global of its own trait,
+FE-1), no `&o`, no `.data` / `.vtable`, no destructure, no `return (a, b)` / `ret2` in a dyn fn, no struct
 literal writing a dyn's words. A dyn RESULT goes only into a dyn: not into an untyped / integer / `*T` variable or
 global, not under a scalar annotation, not a top-level `var G = mk();` after the first statement, not a tail
 `return mk();` from a fn of another type. `load64(&w)` / `rethi()` still read raw words, as of any memory.
