@@ -51,6 +51,11 @@
 # 2026-12-15 at cyrius 6.7.21: compiler_structural_facts gained a 6.7.21 DELTAS block (cycc 2,227,056 B, +3.97 %; ARM
 # 2,529,624 B, 1.136x; dead-code floor 76 fns / 11,898 B; heap map 113 regions, UNCHANGED; CYRIUS_DCE=1 drops data; the
 # #derive decoders' 128-level cap; the output-knob census); the IR opcode count corrected to 66 (6.7.20's LOAD_IMM_X1).
+# 2026-12-19 at cyrius 6.7.22 (not tagged yet): compiler_structural_facts gained a 6.7.22 DELTAS block (cycc 2,281,552 B,
+# +2.4 %; ARM 2,600,560 B, 1.140x; dead-code floor 82 fns / 12,600 B; heap map 114 regions, file_map_str2 added; the file
+# map grows; the inline-array ftype cell; the set-id landing check; the tenth arm64 Mach-O import; IR opcodes 66,
+# unchanged); simd_vector_types_v64x gained the bitwise, shift and byte-lookup tokens 175 - 180; type_id_encoding a
+# pointer to the field cell's bands.
 
 [[entries]]
 name = "type_id_encoding"
@@ -103,6 +108,15 @@ exceeds the 1024 struct-id cap, so an unguarded decode reads PAST the
 struct tables (the v6.4.4 `.field` OOB memory-unsafety class). See
 `language/features.cyml` for the SIMD syntax/builtins and
 `field_notes/compiler/gotchas.cyml` for the VEX-encoding traps.
+
+A STRUCT FIELD'S ftype CELL IS ANOTHER WORD WITH BANDS OF ITS OWN (the pool
+at 0x91A000): > 0 a struct id, 0 i64, < 0 `-width`, far negative a Vec<T>
+handle, and since 6.7.22 an INLINE ARRAY `T[N]`, below every other value:
+`0 - 2^48 - (N << 16 | ed)`, `ed` the element's descriptor or `0x4000 |` a
+struct id (`MKARR`, `IS_ARR_FIELD`, parse/types/struct.cyr). `0 - ft` is a
+width only after IS_ARR_FIELD and IS_VEC_FIELD answered 0:
+`field_notes/compiler/gotchas.cyml`
+an_inline_array_field_is_n_elements_not_one_scalar_v6722.
 
 [[entries]]
 name = "type_check_single_pass"
@@ -987,7 +1001,7 @@ Empty parens `Foo()` (v5.8.23): arity = 0, alloc(8), tag-only.
 
 [[entries]]
 name = "simd_vector_types_v64x"
-description = "SIMD vector types as a type-system extension (v6.4.x, complete on all four backends: x86 SSE/AVX2, aarch64 NEON, Win64 PE, cx bytecode): descriptor-encoded 128/256-bit vectors, builtins up to token 151, new x86 VEX backend emitters"
+description = "SIMD vector types as a type-system extension (v6.4.x, complete on all four backends: x86 SSE/AVX2, aarch64 NEON, Win64 PE, cx bytecode): descriptor-encoded 128/256-bit vectors, builtins at tokens 138 - 151 and, since 6.7.22, 175 - 180 (and / or / xor, logical shifts, a byte lookup), new x86 VEX backend emitters"
 category = "cyrius"
 ---
 STATUS: v6.4.x SIMD compute arc — Phase 5 COMPLETE on all four backends
@@ -1006,7 +1020,8 @@ entry's SIMD note):
   i8v16 / i16v8 / i32v4 / i64v2 (+ unsigned)   integer vectors (v6.4.6),
           own sentinels in the band, "signed" flag = descriptor bit 1
 
-BUILTIN TOKENS (lexer/parser SIMD-op tokens, highest is now 151):
+BUILTIN TOKENS (lexer/parser SIMD-op tokens; 180 is the highest token
+number since 6.7.22):
   138-140  f32v_add / f32v_sub / f32v_mul        (v6.4.4)
   141-142  f32v_fmadd / f32v_dot                 (v6.4.5)
   143-145  iv_add / iv_sub / iv_mul              (v6.4.6; 5th arg = a
@@ -1020,10 +1035,19 @@ BUILTIN TOKENS (lexer/parser SIMD-op tokens, highest is now 151):
   147-149  f32v8_add / f32v8_sub / f32v8_mul     (v6.4.8, 2-byte C5 VEX)
   150-151  f32v8_fma / f32v8_dot                 (v6.4.9, 3-byte C4 VEX:
            vfmadd231ps + vextractf128 8-lane reduce)
+  175-177  iv_and / iv_or / iv_xor(dst, a, b, n, w)   (6.7.22; pand /
+           por / pxor, SSE2; and / orr / eor .16b)
+  178-179  iv_shr / iv_shl(dst, a, k, n, w)           (6.7.22; LOGICAL on
+           signed lanes too; a written k is 0 .. 8w - 1, a computed one
+           wraps at the lane width; SSE2)
+  180      iv_tbl8(dst, table, idx, n)                (6.7.22; dst[i] =
+           table[idx[i] & 15]; pshufb, SSSE3; tbl)
+           175-180 write `dst`, so none is an IS_VALUE_BUILTIN
 
 x86 BACKEND EMITTERS (src/backend/x86/float.cyr): EMIT_F32V_LOOP /
 EMIT_F32V_FMADD / EMIT_F32V_DOT (SSE, hand-rolled hex), EMIT_IVEC_BINOP /
-EMIT_IVEC_DP8 (integer), and the FIRST-EVER VEX-encoding emitters
+EMIT_IVEC_DP8 (integer; EMIT_IVEC_SHIFT and EMIT_IVEC_TBL8 since 6.7.22,
+on x86, aarch64 and cx), and the FIRST-EVER VEX-encoding emitters
 EMIT_F32V8_LOOP / EMIT_F32V8_FMADD / EMIT_F32V8_DOT. AVX2/FMA are NOT
 x86-64 baseline, so the lib wrappers (lib/simd.cyr) probe CPUID at
 runtime — simd_has_avx2() (leaf 7 EBX bit 5) and simd_has_fma() (leaf 1
@@ -1061,9 +1085,14 @@ machinery — the tag-in-first-field approach (oberon_type_descriptors
 entry) is for heap records; vectors are flat, register-resident, and
 sized entirely by their descriptor.
 
+THE TARGETS PART AT THE EDGES of a shift and of a byte lookup (no `ushr
+#0` on NEON, no SSE byte shift, a count past the lane, an index past 15):
+field_notes/compiler/gotchas.cyml
+vector_shifts_and_byte_lookups_differ_at_their_edges_on_each_target_v6722.
+
 [[entries]]
 name = "compiler_structural_facts"
-description = "Structural facts: the full snapshot at cycc 6.6.19 (re-derived at the 6.6.20 closeout) plus the 6.7.10, 6.7.11, 6.7.12, 6.7.13, 6.7.14, 6.7.15, 6.7.16, 6.7.17, 6.7.18, 6.7.19, 6.7.20 and 6.7.21 deltas (size, the ARM size and its relative bound and absolute band, the dead-code floor, heap-map count — 115 from 6.7.14's IR arena through 6.7.19, 113 since 6.7.20, unchanged at 6.7.21 —, the dead-code pass's data drop, the #derive decoders' nesting cap, the output-knob census, the #derive registration tables and the derive codecs against the x86 jump-target table, the fn_flags value-count bits, packed field widths, the handle line's records, the typed-pointer step word's fields, the GVDSID record, the off-map alloc()'d tables, the generic-instance nesting bound, the command-line read, the source layout against the fmt / lint read cap, the hidden-temp census, cybs's caps): heap map, growable-table caps, identifier pool, fixup table, IR opcode set, backend modules, and the 7 per-target main forks — the numbers the design entries above are written against. NOTE: the entry NAME is deliberately version-less; it was `compiler_structural_facts_v6510` while describing 6.5.72, so the name itself had gone stale"
+description = "Structural facts: the full snapshot at cycc 6.6.19 (re-derived at the 6.6.20 closeout) plus the 6.7.10, 6.7.11, 6.7.12, 6.7.13, 6.7.14, 6.7.15, 6.7.16, 6.7.17, 6.7.18, 6.7.19, 6.7.20, 6.7.21 and 6.7.22 deltas (size, the ARM size and its relative bound and absolute band, the dead-code floor, heap-map count — 115 from 6.7.14's IR arena through 6.7.19, 113 at 6.7.20 and 6.7.21, 114 at 6.7.22 —, the growing file map, the inline-array field cell, the entry landing's set-id check, the arm64 Mach-O import tables, the dead-code pass's data drop, the #derive decoders' nesting cap, the output-knob census, the #derive registration tables and the derive codecs against the x86 jump-target table, the fn_flags value-count bits, packed field widths, the handle line's records, the typed-pointer step word's fields, the GVDSID record, the off-map alloc()'d tables, the generic-instance nesting bound, the command-line read, the source layout against the fmt / lint read cap, the hidden-temp census, cybs's caps): heap map, growable-table caps, identifier pool, fixup table, IR opcode set, backend modules, and the 7 per-target main forks — the numbers the design entries above are written against. NOTE: the entry NAME is deliberately version-less; it was `compiler_structural_facts_v6510` while describing 6.5.72, so the name itself had gone stale"
 category = "cyrius"
 ---
 The design entries in this file describe MECHANISM. This entry pins the
@@ -1085,6 +1114,69 @@ written into two other docs before the gate was run: the real number is
 multi-scalar band lines carrying no `[BYTES]` field. Deriving a number is
 not enough — derive it THE WAY THE GATE DOES, or run the gate.
 
+== 6.7.22 DELTAS (2026-12-19; repair release 4; release gate GREEN on d96f73110; 6.7.21 the last tag) ==
+
+  cycc 6.7.22 — x86_64 self-host 2,281,552 B (.text 2,167,952, readelf),
+  +54,496 B (+2.4 %) over 6.7.21's 2,227,056 (.text +49,424). Wave 1 left
+  the size as it was; wave 2 (the vector ops, the inline array fields, the
+  file-map and define fixes) +49,928, wave 3 (the refusals by name, the
+  named literal's field set) +4,568. build/cycc-native-aarch64 2,600,560 B
+  (1.140x; under the pre-commit hook's 1.25x and 700K-4M).
+  self_compile: 484 ms in the release gate's run (6.7.21: 442 ms in its own, on a
+  box that read faster that day). Head to head, min of 9: 463 -> 478 ms, +3.3 %, each
+  on its own source; +1.3 % on the same input.
+  Dead-code floor 82 fns / 12,600 B (x86; 76 / 11,898 B at 6.7.21);
+  tests/fixtures/dead_code_floor.txt gains `ESECURE_STD_FDS` on the arm64
+  macOS fork, which has no auxv to read.
+  HEAP MAP: 114 regions (shared 112, cx 112; 113 / 111 / 111 at 6.7.21):
+  file_map_str2 at 0x731000 [847872], the free band up to the TypeScript
+  scratch at 0x800000. No region moved; heap_regions.cyr, ir.cyr and
+  bootstrap/ are byte-identical to the 6.7.21 tag.
+  THE FILE MAP GROWS (src/frontend/lex/filemap.cyr). Its first 1,024
+  entries stay at 0x71A040; the 1,025th moves the table to alloc'd storage,
+  doubling (`_fm_room`, `_fm_tab`, `_fm_cap`). Names past the 32 KB at
+  0x721000 go on in file_map_str2 (`_fm_name_room`); past 847 KB of names
+  the build is refused by name. Every line has a file now: FM_FILEID's -1
+  ("the map overflowed") is gone, with the three checks for it.
+  THE INLINE ARRAY FIELD `name: T[N]` (D1) is its ftype cell whole:
+  `0 - 2^48 - (N << 16 | ed)`, N < 2^31, `ed` the element's descriptor, or
+  `0x4000 |` the struct id of a struct element, 0x8000 a refused N
+  (`MKARR` / `IS_ARR_FIELD` / `ARR_N` / `ARR_ED` / `ARR_SID`,
+  parse/types/struct.cyr); the side tables GFFK / GFUNS / GFBOOL stay 0 for
+  it. The derives keep N apart (`_pp_darr`, 256 entries, -1 for a field
+  that is no array). A struct over 2 GiB is refused.
+  A NAMED LITERAL'S SEEN-FIELDS SET is 256 bits (`_fset_*`,
+  parse/decl/struct_lit.cyr), the cap on a struct's fields; one 64-bit word
+  until 6.7.22.
+  THE LANDING of a Linux executable, and cyrld's `_start`, carry the set-id
+  start's std-fd check after the anchor store (`_args_sp0`): 128 bytes on
+  x86_64 (src/backend/x86/secure_start.cyr, one copy of the bytes for both
+  writers), 40 instructions on aarch64 (`ESECURE_STD_FDS`). It leaves rax /
+  x0 0. None in `object;`, `shared;` or `kernel;` output, a PE, a Mach-O,
+  agnos or cx (CYRIUS-2026-0059, a6).
+  BACKENDS — integer vectors: EMIT_IVEC_SHIFT and EMIT_IVEC_TBL8 on x86,
+  aarch64 and cx, and ops 3 / 4 / 5 (and / or / xor) of EMIT_IVEC_BINOP
+  (tokens 175 - 180, simd_vector_types_v64x). arm64 Mach-O: a tenth
+  libSystem import, `__got[9]` = _pthread_detach, reached by the private
+  number 1702 at argument count 2 (`EMACHO_PTHREAD_DETACH_ARM`, a return-0
+  stub on x86 and cx); GOT 80 B, bind 136, symtab 12 entries, strtab 136,
+  indirect 40. x86 Mach-O routes 266 / 267 to Darwin's 474 / 473. No PE reroute was
+  added (0xF051 is still the last).
+  FRONT END: `mod NAME;` is kept per file (D3); `kernel;` / `shared;` /
+  `object;` outside the entry file is refused (a11); a directive's misread
+  operand is warned (`_pp_operand`, a10).
+  IR opcodes 66, UNCHANGED. Fixup types: none added (no fixup.cyr
+  changed). Hidden temps: 40 `_HTEMP` users, as at 6.7.21. cybs: unchanged;
+  seed-derive OK on the merged tree. src/ 115 .cyr (113): + x86/
+  secure_start.cyr and parse/decl/array_field.cyr. Forks: 7. cx rows: R38 - R56
+  (WANT 97 -> 135); R29 and R34 no longer describe a regex memo, which is
+  gone (lane algo).
+  Corpus: 872 .tcyr (526 in crossos/; 830 / 487), CORPUS_FLOOR 872; 699
+  shell gates (674), 156 of them with 882 declared mutants; 20 fuzz, 32
+  bench sources; 110 lib/*.cyr (+ lib/bayan-pdf.cyr, D5); api-surface 6,863
+  (6,730). The release gate gains step 3c: every declared gate mutant is
+  applied again and its named row must go red.
+
 == 6.7.21 DELTAS (2026-12-15; repair release 3; release gate GREEN on 0f8e32276; 6.7.20 the last tag) ==
 
   cycc 6.7.21 — x86_64 self-host 2,227,056 B (.text 2,118,528, readelf),
@@ -1092,7 +1184,7 @@ not enough — derive it THE WAY THE GATE DOES, or run the gate.
   +50,960 (offsetof, dce, pe, fe, f32gen), the #derive decoders most of
   the rest (derive +18,520, derive3 +11,176). build/cycc-native-aarch64
   2,529,624 B (1.136x; under the pre-commit hook's 1.25x and 700K-4M).
-  self_compile @@VIDYA_BENCH@@ ms (6.7.20: 424 ms in its gate run).
+  self_compile 442 ms in its gate run (6.7.20: 424 ms in its own).
   Dead-code floor 76 fns / 11,898 B (x86; 59 / 8,637 B at 6.7.20): 68
   from the dce lane alone (an `&f` reaches f only from the fn holding it,
   so the arena / test_allocator fns only dead code takes the address of
@@ -1979,13 +2071,14 @@ the 6.7.14 tag's at 6.7.19). **113 since 6.7.20**: extra_patches and
 extra_patch_cnt (0x18F848 / 0x18F888, the `&&` condition patch list)
 are FREED with ECOND_AND / ECOND_OR. Still **113 at 6.7.21**, whose one
 map edit is the meaning of the DCE hint's two cells (0x18FCD8 /
-0x18FCE0). See the DELTAS blocks above; derive the live number with the
-gate.
+0x18FCE0). **114 at 6.7.22**: file_map_str2 (0x731000, the file map's
+names past 32 KB) is the one region added. See the DELTAS blocks above;
+derive the live number with the gate.
 
 == GROWABLE TABLE CAPS ==
 
-Four families are grow-on-demand; the heap-map offset is the INITIAL
-base, valid only under the first cap. (6.6.19 snapshot. Since then: the
+Five families are grow-on-demand (the file map joined at 6.7.22); the
+heap-map offset is the INITIAL base, valid only under the first cap. (6.6.19 snapshot. Since then: the
 IR arena — no map region at all since 6.7.14, 262,144 nodes / 32,768 BBs
 initial, doubling, runaway ceilings 64M nodes / 16M BBs; the DCE
 registries WPNR `0xC0000` / WPSW `0xF0000`, the first 4,096 records then
@@ -1999,6 +2092,13 @@ alloc()'d on first use or lazily at the fn cap, none a region — the 6.7.16
 DELTAS block lists them; the six `#derive` registration tables, 512
 registrations at the first and doubling (`PP_DERIVE_GROW`) since 6.7.19,
 where 512 was a hard cap on the compile unit — the 6.7.19 DELTAS block.)
+
+  file map       1,024 entries x 24 B at 0x71A040, then alloc()'d and
+                 doubling since 6.7.22 (`_fm_room`). An `include` costs up
+                 to two spans. Names: 32 KB at 0x721000, then 847 KB at
+                 0x731000. Through 6.7.21 both were hard caps behind one
+                 warning, and every line past them counted as the last
+                 mapped file's (`private` held by nothing there).
 
   fn table       init 2048 (`_fnt_cap`, v6.5.51 — half the fixed
                  4096-slot hash regions; was 4096 from v6.5.40, 8192
@@ -2085,6 +2185,11 @@ where 512 was a hard cap on the compile unit — the 6.7.19 DELTAS block.)
                                the #derive expansion walk is not counted.
   #derive decode nesting       128 levels in both decoders since 6.7.21
                                (PP_DJV_CAP; bayan's `_JP_MAX_DEPTH`).
+  fields a struct              256 (S+0x1FC000 for a derive). A named
+                               literal tracks all 256 since 6.7.22; its
+                               one 64-bit word wrapped at the 65th.
+  included files' names        880 KB in two bands (32 KB + 847,872 B)
+                               since 6.7.22, refused by name past it.
 
   identifier pool (tok_names)  8 MB at 0xEC00000 since v6.5.40 (was
                                512 KB at 0x60000-0xE0000 at v6.4.76, and
@@ -2162,8 +2267,8 @@ without renumbering (65 until 6.7.20 added LOAD_IMM_X1):
   102                LOAD_IMM_X1 (6.7.20: a constant right operand's
                      push / pop shuttle folded to `mov ecx, K`)
 
-Unchanged at 6.7.21 (src/common/ir.cyr byte-identical to the 6.7.20
-tag). An emitter with no opcode of its own records
+Unchanged at 6.7.22 (src/common/ir.cyr byte-identical to the 6.7.20 and
+6.7.21 tags). An emitter with no opcode of its own records
 RAW_EMIT — every one must record SOMETHING, because IR=3's passes
 NOP-fill a node's range up to the next node's cp, so unrecorded bytes
 belong to the node before them (6.7.14: the narrow-field `movsx` IN-2,
@@ -2179,7 +2284,8 @@ arena, not six heap bands (the DELTAS block above).
   x86/       emit.cyr, jump.cyr, fixup.cyr, decode.cyr (length-decoder),
              float.cyr — SSE/AVX scalar FP **and ALL SIMD emitters**,
              including the first VEX-encoding emitters the toolchain
-             ever had (the v6.4.x arc)
+             ever had (the v6.4.x arc); secure_start.cyr since 6.7.22 —
+             the set-id start's 128 bytes, shared with programs/cyrld.cyr
   aarch64/   emit.cyr, jump.cyr, fixup.cyr (NEON SIMD lives in emit.cyr)
   cx/        emit.cyr — cyrius-x portable bytecode; runner is
              programs/cxvm.cyr
@@ -2187,7 +2293,8 @@ arena, not six heap bands (the DELTAS block above).
              but cx since 6.7.15, PL-13 — main.cyr alone before)
   macho/     emit.cyr — the writers' shared little-endian primitives (PE's
              too); emit_arm64.cyr (6.6.20) and emit_x86.cyr (6.7.20) — the
-             arm64 and x86_64 Mach-O writers. None added at 6.7.21
+             arm64 and x86_64 Mach-O writers. None added at 6.7.22; the arm64
+             one binds ten libSystem imports since 6.7.22 (nine before)
   pe/        emit.cyr — Windows PE container
   common/    env.cyr (the env reader shared by every fork incl. cx,
              6.6.10), runtime.cyr, tokens.cyr — shared across every fork
@@ -2233,7 +2340,9 @@ Since 6.7.21 every fork reads every output knob any fork reads
 (fork_flag_parity.sh's census of the `_env_var_is_1` / `_read_env` names
 in `src/main*.cyr`, plus `--pie`), exempt only by a `CENSUS_EXEMPT` row
 with its kind (`-`, `selector`, `honoured`) and reason; src/main_cx.cyr
-reads the output knobs to refuse seven of them (a44).
+reads the output knobs to refuse seven of them (a44). At 6.7.22 the five
+forks that include backend/x86 or the aarch64 landing gained one include
+or one call for the set-id check; no fork was added.
 
 WHY 7 FORKS MATTER TO TYPE WORK: a new type-system feature that touches
 codegen has to be added to the emitters of every fork that can reach it,
