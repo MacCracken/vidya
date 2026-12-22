@@ -32,6 +32,9 @@
 # 6.7.22 (2026-12-19): no new entry. Updated: the_shell_reports_its_own_process… (a runner starts a test with no PATH),
 # pin_bump_order… (a failed copy fails the verb), what_cyrius_lint_and_cyrius_lsp_accept… (every declaration on a line,
 # a13, a14). 15 entries (DERIVED at 6.7.22).
+# 6.8.0: +1 entry — the_dep_cache_is_shared_by_concurrent_resolves_v680 (DP-1 – DP-3). Updated:
+# a_signalled_cyrius_dies_by_the_signal_v6713 (a killed clone's private directory is removed by the CLI). 16 entries
+# (DERIVED at 6.8.0).
 
 [[entries]]
 name = "bash_subshell_clobbers_stateful_helpers"
@@ -492,16 +495,19 @@ WAIT STATUS: WIFSIGNALED on 6.7.11 and on 6.7.13 onward, but WIFEXITED 128+N on 
 cyrius parent reading the status should test `exec_capture_status`'s st[1] (1 = killed by a signal), not the code
 alone. An inherited SIG_IGN (nohup, a `&` job's SIGINT) is kept. Windows catches nothing.
 Since 6.7.14 a killed `cyrius deps` / `build` FORWARDS the signal to its own git (the cached checkout's verify, a clone)
-and waits for it before it dies, so git's own cleanup runs — a killed clone removes its partial cache directory — and the
+and waits for it before it dies, so git's own cleanup runs — a killed clone removes its partial cache directory (since
+6.8.0: git empties the clone's PRIVATE directory `.<key>.tmp-<n>` and the CLI's kill handler removes it) — and the
 git captures and the scratch resolve of `deps --locked` / the pin-move dry pass are removed too (TL-6, TL-7). In 6.7.14
 the forwarded wait had no bound: a `git` first on PATH (a wrapper) that traps or ignores the signal held the CLI for as
 long as it ran, and a second Ctrl-C was held too. Since 6.7.15 (6.7.15's D49, IT-11) git gets 2 s after the forwarded
 signal, then SIGKILL: a killed `cyrius deps` (or a build that resolves) exits within about 2 s whatever git does. A
 wrapper's own cleanup must fit in those 2 s; real git exits on the signal, runs its cleanup and is unaffected (a killed
-clone still removes its partial directory). And a killed scratch resolve unlinks only the temp files it CREATED — a file
-another process put at a temp name the copy skipped stays (IT-12). `$?` and the signal death (D39) are unchanged.
+clone still leaves nothing in the cache: since 6.8.0 its private directory is removed by the CLI; a clone SIGKILLed
+past the grace leaves its files there for that dep's next resolve to sweep —
+the_dep_cache_is_shared_by_concurrent_resolves_v680). And a killed scratch resolve unlinks only the temp files it
+CREATED — a file another process put at a temp name the copy skipped stays (IT-12). `$?` and the signal death (D39) are unchanged.
 Windows has no POSIX signals: unchanged. language/tooling.cyml cyrius_cli (A KILLED RUN). CHANGELOG [6.7.13] TL-18
-(D39), [6.7.14] TL-6, TL-7, [6.7.15] IT-11, IT-12.
+(D39), [6.7.14] TL-6, TL-7, [6.7.15] IT-11, IT-12; [6.8.0] (the deps lane).
 
 [[entries]]
 name = "a_parent_with_a_std_fd_closed_hands_that_number_to_its_next_fd_v6715"
@@ -662,3 +668,34 @@ tags = ["v6.7.21", "cyrius.cyml", "manifest", "pin", "--version", "cyriusly", "e
   (field_notes/compiler/gotchas.cyml a_green_gate_can_be_measuring_nothing_and_the_ways_it_happens_are_enumerable,
   6.7.21 (a)).
 CHANGELOG [6.7.21] a2, a24 (lanes suiteb, tool).
+
+[[entries]]
+name = "the_dep_cache_is_shared_by_concurrent_resolves_v680"
+description = "Since 6.8.0 two `cyrius` commands resolving one git dependency at once share `~/.cyrius/deps` safely: a clone is built in a private `.<key>.tmp-<n>` directory beside its entry and renamed in only when whole, and the loser verifies the winner's copy. Through 6.7.24 the second resolve on a cold cache failed (`git clone failed`, or `refusing tampered cache: its .git is missing`), and parallel CI lanes needed one lone `cyrius deps --locked` first. A script that lists the cache skips `.`-led names."
+category = "cyrius"
+tags = ["v6.8.0", "cyrius deps", "cyrius update", "dep cache", "git", "concurrency", "CI", "parallel", "flock", "rename", "tmp directory", "overlayfs", "errno 16", "errno 18", "CYRIUS_HOME"]
+---
+    $ ls -a ~/.cyrius/deps/sigil/
+    .  ..  .3.14.10.tmp-1876432108734455821  3.14.9    # a clone in progress (or a SIGKILLed one): no entry — skip `.`-led names
+
+- PARALLEL LANES NO LONGER NEED A LONE RESOLVE FIRST. Through 6.7.24 two resolves of one git dep on a cold cache raced,
+  and one failed with `git clone failed` or `refusing tampered cache: its .git is missing`. The workaround — one
+  `cyrius deps --locked` alone before the lanes — still works and is no longer needed. `refusing tampered cache` now
+  means a complete checkout that is damaged, never one still being cloned.
+- `.<key>.tmp-<n>` DIRECTORIES ARE NO ENTRIES: a clone in progress, an untagged entry mid-swap, and a SIGKILLed clone
+  until that dep's next resolve removes it. No tag can be `.`-led (the tag validation refuses one, 6.6.16), so a script
+  that lists the cache for tags skips `.`-led names. A SIGTERM'd or Ctrl-C'd resolve leaves nothing (git empties the
+  directory, the CLI's kill handler removes it).
+- ON A FILESYSTEM WITHOUT `flock` (some network mounts) a SIGKILLed clone's leftover is never removed — the sweep's
+  liveness test is the lock — so `rm -rf` it when no resolve is running.
+- `cyrius update` OF AN UNTAGGED DEP builds the new clone aside and swaps it in under a lock its readers hold, so a
+  resolve of that dep in another tree can wait for the update (and the other way round) — for the other command's
+  verify, copies and manifest read, not its build.
+- `cyrius update` WITH THE CACHE ON AN OVERLAYFS LOWER LAYER OR UNDER A MOUNT fails by name and keeps the entry: `cannot
+  move the fresh clone of dep '<name>' into the cache: <path> (errno 18)` (errno 16 for a mount). 6.7.24 failed there
+  too, after emptying the entry, which every later resolve then refused as tampered. Keep `CYRIUS_HOME` on a writable
+  layer, or remove the untagged entry before the update. On Windows (no git) the re-fetch is refused as before, and a
+  hand-placed untagged entry is now kept.
+- Nothing about a single resolve changed: the same pins, the same verify, the same vendored files.
+language/tooling.cyml (the dep-cache paragraph); a_signalled_cyrius_dies_by_the_signal_v6713. CHANGELOG [6.8.0] DP-1 –
+DP-3 and their review fixes (the deps lane).

@@ -1,6 +1,14 @@
 # Cyrius — Core Reference
 # Overview, syntax, compiler architecture, dev loop, current limitations,
 # porting guide, stdlib catalog.
+# At v6.8.0 (the overview's 6.8.0 paragraph — version, sizes, counts — and the module count filled in at the close,
+# 2026-12-21, from main 0a184b4fc; the release gate's result is the tag's): the overview's `#pe_import` line (its `;` after the first statement — BS-2, beside
+# the user's D4) and Regalloc bullet (the float class: lanes freg and perf, a15 / a25 / a26); syntax's INLINE ASM (Win64's
+# nonvolatile registers — sigil 3.14.10, lib/atomic.cyr, lib/cpuid.cyr); type_names_v6616 (6.8.0: a builtin-spelled type
+# parameter — a14 / a28); known_limitations 4 (no float register lasts between `asm` blocks), 20 (a generic's float
+# mix — a30) and 26 (the user's D2: a callee written `&f` judges every argument as `f(..)`; D3: an inline `Str` to a held
+# callee warns), with the overview's `callptr(&f, ..)` bullet; the stdlib lines of pam (`nonull`), fatal (new), alloc (the
+# abort's exit on agnos, the lock's fences — a6) and fnptr (D2 / D3).
 # At v6.7.23 (written before the release: the version line, sizes, counts, the module count and the overview's 6.7.23
 # paragraph are filled in at the tag): the overview's `f32` return (D20); LANGUAGE FEATURES (the four derives, `mod`'s
 # globals and constants — D10 / D11, for-in's refusals — D12 / D13, `enum E: union` — D19, a struct through `callptr(&f, ..)`
@@ -154,7 +162,7 @@ THE COMPILER BINARY:
 - Windows PE32+ self-hosts natively byte-identical (`cycc_win.exe`
   on Windows 11 produces output matching Linux cross-build
   byte-for-byte).
-- 115 compiler modules at 6.7.23 (frontend/lex/ (7) +
+- 115 compiler modules at 6.8.0, as at 6.7.23 (frontend/lex/ (7) +
   frontend/lex/pp/ (11: the preprocessor) + frontend/parse/ (15: parse,
   state, prog, stmt, ctrl, switch, assign, match_enum, ..) +
   frontend/parse/{decl,expr,fn,types}/ (13 / 13 / 16 / 12 — expr/ gained
@@ -175,7 +183,27 @@ THE COMPILER BINARY:
   compiler, PL-13, 6.7.15's D38); 31 at 6.7.10 — 6.7.11 added the
   pure `frontend/lex_attr.cyr` the lexer and six tools include — and
   28 at 6.6.19).
-- 6.7.24 (2026-12-19; the user tags) is the v6.7.x closeout: the compiler
+- As of 6.8.0 (2026-12-21; the user tags after the release gate — the
+  first release of v6.8.x, the RISC-V minor, and no rv64 code in it: the
+  port starts at 6.8.1. The six issues placed at 6.8.0 and kana's two
+  filings: `#inline` with struct parameters and results, float locals in
+  xmm6 – xmm15 on x86 (v16 – v31 on aarch64), `callptr(&f, ..)` judging
+  every argument as `f(..)` does, the refold of sigil 3.14.10 and yantra
+  1.3.2; sixteen lanes over six waves; D1 – D4 the user's decisions, a1 –
+  a36 agent defaults): `cycc` self-hosts byte-identical at 2,625,152 B
+  (.text 2,492,704), +116,112 B (+4.6 %) over 6.7.24's 2,509,040 (the
+  same as 6.7.23's); ARM 3,013,752 B (1.148x); dead-code floor 82 fns /
+  12,596 B (82 / 12,600 at 6.7.24); 945 .tcyr (594 in crossos/); 114
+  lib/*.cyr (+lib/fatal.cyr, the stdlib's one fatal exit) and 11 in
+  lib/unicode/; 733 shell gate scripts (check.sh ran 737 at the
+  integration, all green, 0 skipped); heap map 114 regions and
+  api-surface 6,919, both unchanged. The release gate: GREEN on af305d1f4 (2026-12-21): check.sh 737 / 737 shell gates, the driver 128 / 128, 0 SKIPs; ecb / ach / cass / pi on the full tcyr corpus (945 files, 0 failed); the stub sweep; 1,847 of 1,847 declared mutants killed.
+  self_compile 337 ms (bench-history.sh). Head to head on one core
+  (min of 6): 6.7.24 299 ms and 6.8.0 320 ms, each on its own source,
+  +6.9 %; on the same input +1.8 % (6.7.24's source) and +2.2 % (6.8.0's)
+  — growth tax. No ledger id (the next is 0061). CHANGELOG [6.8.0] and
+  ecosystem-migration § 6.8.0.
+- 6.7.24 (2026-12-19; tagged at c2efdbe21) is the v6.7.x closeout: the compiler
   is 6.7.23's but for its version string, two folds are refolded and
   `hash_str` lives in lib/hashseed.cyr. CHANGELOG [6.7.24].
 - As of 6.7.23 (2026-12-19; tagged at 3ab759d02 —
@@ -405,10 +433,42 @@ OPTIONAL COMPILER MODES:
   and `[build] strict` was HELD (warned, not read) from 6.6.17. A reachable undefined fn is an
   error by default either way (`--allow-undef` downgrades it). See features.cyml
   `visibility_public_private_v650`.
-- Regalloc: default-ON since v5.6.24. Every x86 fn (no inline asm
-  in body) gets Poletto-Sarkar linear-scan picker pinning up to 5
-  hot locals to rbx/r12-r15. Override via env: CYRIUS_REGALLOC_AUTO_CAP=0
-  (disable) or =N (cap at first N fns, bisection).
+- Regalloc: default-ON since v5.6.24, in two classes since 6.8.0.
+  THE GENERAL CLASS (x86 only): every x86 fn (no inline asm in body)
+  gets a Poletto-Sarkar linear-scan picker pinning up to 5 hot locals
+  to rbx/r12-r15 — integer locals and, since 6.8.0 (PF-2), the i64
+  words of a struct local whose address never escapes (a25, an agent
+  default: a word gets a register by a local's rule, two references
+  or more, so a straight-line fn pays the save / restore).
+  THE FLOAT CLASS (6.8.0, lanes freg and perf): an `f64` / `f32` local
+  or parameter, or a struct local's f64 word whose address never
+  escapes, lives in one of xmm6 – xmm15 on x86 (ELF, Mach-O x86_64,
+  agnos, PE, UEFI) or v16 – v31 on aarch64 (Linux, macOS) from its
+  first reference to its last, extended over its loop's backward
+  branches; it spills by use count, so a loop's accumulator keeps its
+  register. On x86 System V a 16-byte vector every reference to which
+  is one whole 16-byte move is held there too (a26, an agent default:
+  judged by its references, not its type; a vector no move reads has
+  its stores dropped); `&v`, a lane read, `var b: f32v4 = a;` or
+  `f64v2_hi(v)` keeps it in memory. Refused: a fn with a closure, a
+  coroutine, defer / `secret var`, `#naked` or inline asm; a local
+  whose address is taken or that is read any other way (a field, a
+  narrower move); an interval that holds a call, on every target, PE
+  included (a15, an agent default); on x86 an interval with an
+  instruction naming xmm6+ (a 7th / 8th vector argument). On PE / UEFI
+  a fn that uses the class saves the registers it used, all 128 bits,
+  and restores them at every exit (a fn that reaches a tail jump
+  before its first float local keeps the class off; of vectors only
+  lib/simd.cyr's value forms' parameters, Win64 passing a vector by
+  address). cx: no class. Values, calling conventions and what
+  compiles are unchanged. Override via env: CYRIUS_REGALLOC_AUTO_CAP=0
+  (x86's knob: disables both classes there; the aarch64 compilers do
+  not read it, measured: `cycc_aarch64` still prints the `fr:` line)
+  or =N (cap at first N fns, bisection); CYRIUS_REGALLOC_PICKER_CAP=0
+  keeps every local in its slot on every native compiler (the
+  aarch64 ones read it since 6.8.0 — their only way to turn the
+  float class off). `CYRIUS_IR=1` builds the default bytes. tooling
+  `compiler_env_vars` § REGALLOC PEEPHOLE.
 - IR pipeline: CYRIUS_IR=1 records IR + emits x86; CYRIUS_IR=3
   also runs the optimization passes (LASE + const-fold + bitmap
   liveness DCE + DSE + fixed-point driver). Since 6.7.14 (IN-1) the
@@ -452,7 +512,14 @@ LANGUAGE FEATURES SHIPPED (not exhaustive):
 - Compound assignment (+=, -=, *=, %=, etc.), negative literals.
 - `#regalloc` directive (per-fn opt-in).
 - `#ifplat PLAT` / `#endplat` (sugar for `#ifdef CYRIUS_ARCH_*`).
-- `#pe_import("kernel32.dll", "Symbol")` (PE IAT registration).
+- `#pe_import("kernel32.dll", "Symbol")` (PE IAT registration; off a
+  PE the line is read and ignored). Its `;` is optional, after the
+  first top-level statement too since 6.8.0 (BS-2: the defect the
+  user's D4 fixed for `#assert`, fixed here too beyond D4's text):
+  through 6.7.24 a `;`-less one there
+  hid the fn below it from pass 1, so a call written above that fn
+  had no signature — an `: f64` result read as a word, a struct over
+  8 bytes passed by value crashing, a wrong argument count built.
 - `#derive(accessors / Serialize)` with single-pass JSON
   deserializer (i8/i16/i32/i64/f64/Str/nested; f64 added v6.3.40).
   Since 6.7.19 the scanner and the pairs form agree on every field
@@ -516,8 +583,11 @@ LANGUAGE FEATURES SHIPPED (not exhaustive):
 - A STRUCT PASSES BY VALUE THROUGH `callptr(&f, ..)` / `fncallN(&f, ..)` (6.7.23,
   a15, an agent default): with the callee written `&f` the argument is the one
   `f(..)` passes, and what `f(..)` refuses is refused. Through 6.7.22 its first
-  word was passed, and over 8 bytes it crashed. A callee held in a variable:
-  `known_limitations` 26. features `struct_argument_type_checked_v673`.
+  word was passed, and over 8 bytes it crashed. Since 6.8.0 EVERY argument of
+  a callee written `&f` is judged and converted as `f(..)` does it (the user's
+  D2: `callptr(&f, 1.5)` into an `f32` is 1.5, a bool given 5 is refused). A
+  callee held in a variable: `known_limitations` 26. features
+  `struct_argument_type_checked_v673`.
 - An `: f32` parameter's integer default is judged on binary32's bits (6.7.21,
   a18, an agent default the user can turn): `= 0x7FC00000` compiles,
   `= 0x3FF0000000000000` is refused. features `default_and_named_arguments_v677`.
@@ -1044,6 +1114,26 @@ INLINE ASM:
     'eax'`). param_load always loads the 8-byte parameter slot; whole
     names keep their bytes.
 
+    WINDOWS (PE, Win64) KEEPS MORE REGISTERS THAN SYSTEM V (6.8.0; a15,
+    an agent default; sigil 3.14.10): a fn hands its caller back xmm6 –
+    xmm15, rbx, rbp, rdi, rsi and r12 – r15, and an `asm` block is part
+    of its fn. A block that writes one saves and restores it under
+    `#ifdef CYRIUS_TARGET_WIN` — the preprocessor goes by lines, so it
+    works inside `asm { }`; `param_load` reads relative to rbp, so a
+    push before it does not move it; keep all 128 bits of an xmm
+    (`sub rsp, 32` and movdqu) — or uses r8 – r11 / xmm0 – xmm5 on that
+    arm. cyrius's generated PE code always did (x86/emit.cyr's
+    `_pe_path_frame`, 6.6.20; the float class's saves, 6.8.0), and
+    since 6.8.0 every lib/ asm block does too (sigil 3.14.10's eight
+    blocks; lib/atomic.cyr's `atomic_cas` / `atomic_fetch_add` and
+    lib/cpuid.cyr's two probes, which loaded their pointer into rdi and
+    take it in rdx / r8 on PE now). cyrius code never relies on a callee
+    keeping them — the PE float class keeps no float local in xmm6+
+    across a call (a15) — so a block that breaks the rule is seen only
+    by a C or Windows caller (a host, a callback, a DLL export).
+    tests/tcyr/crossos/lib_asm_keeps_win64_nonvolatile.tcyr's `_nv_set` /
+    `_nv_get` pair is the probe.
+
 KERNEL MODE:
     kernel;                    # emit bare-metal multiboot1 ELF
 
@@ -1082,7 +1172,12 @@ THE VOCABULARY (src/frontend/parse/types/type.cyr `_tn_resolve`, struct lookup f
                                        (BOUND, it IS its argument: in g<f64> `var y: T`
                                         is an f64 and `T[N]` holds 8-byte f64s; in g<i8>
                                         `var y: T` sign-extends — before 6.6.16 a 9-byte
-                                        untyped word / zero-extended)
+                                        untyped word / zero-extended; one spelled like
+                                        a builtin is the parameter too — its body
+                                        always read it, its signature since 6.8.0
+                                        (below): `sizeof(u8)` in `fn g<u8>` bound
+                                        to i64 is 8, in a replayed `#inline` body
+                                        the builtin's 1)
 
 WHERE: a var annotation (local, global in both zones), `*T`, `[T]`,
 `slice<T>`, `[*T]`, a param, a return type, a multi-value return
@@ -1284,6 +1379,18 @@ takes no type parameters. A generic's type parameter hides a struct, union or en
 its signature included: a program's own `struct T` changes no library's `fn id<T>` (through 6.7.22 the signature read the
 struct, and a call crashed or was refused).
 
+6.8.0 — A TYPE PARAMETER SPELLED LIKE A BUILTIN TYPE IS THE PARAMETER TOO (a14 and a28, agent defaults; CHANGELOG [6.8.0]
+TP-1): `fn g<i32>`, `<u8>`, `<f64>`, `<bool>`, `<cstring>`, `<Result>`, `<Option>`, `<Tagged>`, `<Vec>`, a vector name —
+`_tn_resolve`'s builtin vocabulary, derived (`u128` is a keyword, refused as a type parameter by name; `Str` is no builtin
+type: with lib/str.cyr it is a struct, which 6.7.23's rule already hides). Inside the generic the name means the parameter
+in the whole declaration, its signature and return type included; an `#inline` body replayed inside it keeps the builtin.
+Every value is the `<T>` spelling's: a struct bound gives its value (`fn g<i32>(x: i32): i64 { return x.c; }` at `g(p)` of
+a P3 is p.c; through 6.7.24 refused, or 139), and a scalar bound wider than the spelling keeps its width (`fn g<u8>(x: u8):
+i64 { return x; }` at `g<i64>(300)` is 300 — 44 through 6.7.24, the signature cut it; a `p: *u8` bound to i64 steps 8
+bytes). Newly refused (a28), as the `<T>` spelling is: a builtin-spelled parameter that is the return type, bound to a
+struct, with a body returning a word (`fn ig<i64>(x: i64): i64 { var y: i64 = x; return y.c; }` at `ig(p)`). To mean the
+builtin, name the parameter otherwise: `fn g<T>(x: u8): i64`. Features `generics_monomorphization_v639_v6310`.
+
 [[entries]]
 name = "compiler_architecture"
 description = "How the cycc compiler is structured: modules, passes, layout (high-level)"
@@ -1475,11 +1582,23 @@ CURRENT LIMITATIONS (active — work around these):
    carefully and match against PARSE_FN_DEF's (idx+1)*8 formula.
    `#regalloc` fns shift locals by an extra -8 to reserve [rbp-8]
    for the saved rbx; asm blocks inside them must compensate or
-   disable routing. A scalar f64 / f32 expression uses xmm0 – xmm5
-   (d0 – d7 on aarch64) since 6.7.23, xmm0 and xmm1 (d0, d1) before:
-   a value an asm block leaves in one of them does not survive a
-   float expression before the next block. Keep it in a local or a
-   global.
+   disable routing. NO FLOAT REGISTER CARRIES A VALUE FROM ONE BLOCK
+   TO THE NEXT. A scalar f64 / f32 expression uses xmm0 – xmm5
+   (d0 – d7 on aarch64) since 6.7.23, xmm0 and xmm1 (d0, d1) before,
+   and since 6.8.0 the float register class keeps float locals in
+   xmm6 – xmm15 on x86 and v16 – v31 on aarch64 between statements
+   (overview, Regalloc). A value an asm block leaves in any of them
+   is lost: to a float expression before the next block, and to a
+   call of any fn whose float locals the class took (System V, agnos,
+   aarch64; on PE / UEFI a callee gives xmm6+ back, but the caller's
+   own float locals between the two blocks do not). Measured on x86_64
+   ELF: an asm fn that loads xmm6, then a call to a fn with two f64
+   locals in a loop, then an asm fn that reads xmm6 back — the mark
+   is gone on 6.8.0 (exit 1) and kept on 6.7.24 (exit 0). Keep the
+   value in a local or a global; an interrupt path written in asm
+   saves xmm0 – xmm15 (v0 – v31) round cyrius code. On PE a block
+   that writes a Win64 nonvolatile register saves it itself (syntax,
+   INLINE ASM).
 
 5. ~~NO CLOSURES CAPTURING VARIABLES~~ — RESOLVED v6.3.7/.8.
    Closures work: `|params| body` (or `|| body` thunk) is a
@@ -1605,7 +1724,13 @@ CURRENT LIMITATIONS (active — work around these):
     an integer constant passed to an `f64` / `f32` PARAMETER warns
     too (`f(3)` keeps 3's bits — a subnormal; write `3.0`). Since
     6.7.23 so does one given to a float builtin (`f64_sqrt(4)`) or
-    returned from a `: f64` / `: f32` fn (`return 1;`).
+    returned from a `: f64` / `: f32` fn (`return 1;`). In a generic
+    (6.8.0, a30, an agent default) a mix whose integer operand is
+    typed by `T` warns only where the generic's i64 base is bound
+    (`blend(3, 5)`, `blend<i64>(..)`, `&blend`): called only at f64 /
+    f32, or never, `return a + half(d) * 2.0;` says nothing (through
+    6.7.24 it warned at the definition, called or not). Features
+    `f64_named_type_and_operators`.
 
 21. STRING LITERAL → `Str` COERCES ONLY AT A `: Str` PARAM: passing
     a bare `"..."` to an UNTYPED param hands over a raw cstr
@@ -1653,13 +1778,20 @@ CURRENT LIMITATIONS (active — work around these):
     read by its low 32 bits, under a warning: `s.w[i] *= f32_from(d)`.
 
 26. A FN POINTER HELD IN A VARIABLE TAKES A STRUCT'S FIRST WORD:
-    `callptr(fp, e)` warns since 6.7.23, and crashes when the fn takes
-    a struct over 8 bytes by value. Have the fn take a `*E` and pass
-    `&e` (`&h + offsetof(H, e)` for a field; `&h.e` is refused). With
-    the callee written `&f` a by-value parameter takes the struct
-    (6.7.23), and no other parameter is judged: an f64 into an `f32`
-    one passes its low bits, with no message. Call `f` directly where
-    the types matter.
+    `callptr(fp, e)` warns since 6.7.23 — and since 6.8.0 for an
+    inline `Str` too (the user's D3: `var fp = &st; callptr(fp, si, 2)`
+    still passes si's data pointer, the same value, now with a warning
+    naming `&si`) — and reads a wrong value or crashes when the fn
+    takes a struct over 8 bytes by value. Have the fn take a `*E` and
+    pass `&e` (`&h + offsetof(H, e)` for a field; `&h.e` is refused).
+    No parameter of a callee held in a variable is known, so none is
+    judged. With the callee written `&f` every argument is the one
+    `f(..)` passes since 6.8.0 (the user's D2; a by-value struct since
+    6.7.23): an f64 into an `f32` is rounded (`callptr(&f, 1.5)` into
+    `fn f(x: f32)` sees 1.5 — through 6.7.24 its low bits, with no
+    message), and what `f(..)` refuses stops compiling in its words (a
+    bool given 5, a 16-byte struct into an `i64`, a wrong argument
+    count). stdlib_modules `fncall_ceiling`.
 
 GOTCHAS (expected behavior, not bugs):
 
@@ -1743,14 +1875,14 @@ CORE LIBRARIES (lib/) — first-party stdlib modules + per-arch/OS
 variants + dep bundles. All ship in the toolchain.
 
 string.cyr      — strlen, streq, memeq, memcpy, memmove, memset, memchr, strchr, strstr, print_num, println. memmove (6.7.19, D2) is the overlap-safe copy — memcpy never promised overlap; all three move aligned 8-byte chunks, with no unaligned access on aarch64 (see stdlib_modules `memcpy_memmove_memset_v6719`)
-alloc.cyr       — alloc_init, alloc, alloc_reset, alloc_used — a bump heap over anonymous-mmap chunks on Linux (256 MB grain, since v6.1.19; this line said "bump from brk" until 6.7.21) and agnos (2 MB); macOS (alloc_macos.cyr, mmap) and Windows (alloc_windows.cyr, VirtualAlloc) bump a fixed reserve (256 MB / 16 MB) and, since 6.7.21 (a34), spill chunks of the same grain past it (a larger request maps its own; each past-the-reserve request was its own mapping, and `alloc_used()` stopped at the reserve); cx grows the guest break. `alloc_used()` counts every block; `alloc_reset()` rewinds the first region and forgets the chunks. Also the allocator vtable (allocator_new / alloc_via) and arenas: arena_new / arena_alloc / arena_reset / arena_free plus the v6.5.9 growable + exhaustion-policy set (arena_new_growable, arena_set_on_full over ARENA_FULL_NULL|GROW|SPILL|ABORT, arena_capacity_total, arena_allocator_growable). NOTE: alloc_reset INVALIDATES every pointer it has handed out — including, pre-v6.5.7, the memoized default allocator itself (fixed: the vtable now lives outside any resettable region) 6.7.19: `alloc_push(al)` / `alloc_pop()` / `alloc_scope_used()` route every alloc() to an Allocator (D7; refused once a thread has started; the state in the peer alloc_scope.cyr), `_alloc_unscoped(n)` takes the global heap inside a scope, a GROW arena re-uses the first chunk with room and appends geometric chunks, and `realloc_via` on the bump heap grows the newest block in place. The stdlib's OWN process-lifetime state (getenv's block, the args blob, thread-local blocks, a live thread's memory) survives alloc_reset since 6.7.19 (regex's memo did too until 6.7.22 removed it); every pointer the program holds is still the reset's. Since 6.7.22 (a5) `arena_free` hands its chunks, zeroed, to later arenas of exactly the same capacity: never keep a pointer past it (features `arena_lifecycle_v51114`). See stdlib_modules `alloc_scopes_and_fork_safe_v6719`, `bump_realloc_grows_the_top_block_v6719`, `stdlib_state_survives_alloc_reset_v6719`
+alloc.cyr       — alloc_init, alloc, alloc_reset, alloc_used — a bump heap over anonymous-mmap chunks on Linux (256 MB grain, since v6.1.19; this line said "bump from brk" until 6.7.21) and agnos (2 MB); macOS (alloc_macos.cyr, mmap) and Windows (alloc_windows.cyr, VirtualAlloc) bump a fixed reserve (256 MB / 16 MB) and, since 6.7.21 (a34), spill chunks of the same grain past it (a larger request maps its own; each past-the-reserve request was its own mapping, and `alloc_used()` stopped at the reserve); cx grows the guest break. `alloc_used()` counts every block; `alloc_reset()` rewinds the first region and forgets the chunks. Also the allocator vtable (allocator_new / alloc_via) and arenas: arena_new / arena_alloc / arena_reset / arena_free plus the v6.5.9 growable + exhaustion-policy set (arena_new_growable, arena_set_on_full over ARENA_FULL_NULL|GROW|SPILL|ABORT, arena_capacity_total, arena_allocator_growable). ARENA_FULL_ABORT prints its line and exits 70 on every target, agnos since 6.8.0 (through 6.7.24 its bare `syscall(60, 70)` was SYS_WINSIZE there: it printed and returned 0; lib/fatal.cyr). THE GLOBAL LOCK (6.8.0, a6, an agent default): a spin on atomic_cas and a store of 0, with no fence on x86_64 (`lock cmpxchg` is a full barrier and the store a release under TSO; the two `mfence`s cost every allocation of a threaded program 2 × 16 – 25 ns) and aarch64's `dmb ish` pair kept, the fences under `#ifndef CYRIUS_ARCH_X86` and the spin and store outside any arch ladder; aarch64's output byte-identical. NOTE: alloc_reset INVALIDATES every pointer it has handed out — including, pre-v6.5.7, the memoized default allocator itself (fixed: the vtable now lives outside any resettable region) 6.7.19: `alloc_push(al)` / `alloc_pop()` / `alloc_scope_used()` route every alloc() to an Allocator (D7; refused once a thread has started; the state in the peer alloc_scope.cyr), `_alloc_unscoped(n)` takes the global heap inside a scope, a GROW arena re-uses the first chunk with room and appends geometric chunks, and `realloc_via` on the bump heap grows the newest block in place. The stdlib's OWN process-lifetime state (getenv's block, the args blob, thread-local blocks, a live thread's memory) survives alloc_reset since 6.7.19 (regex's memo did too until 6.7.22 removed it); every pointer the program holds is still the reset's. Since 6.7.22 (a5) `arena_free` hands its chunks, zeroed, to later arenas of exactly the same capacity: never keep a pointer past it (features `arena_lifecycle_v51114`). See stdlib_modules `alloc_scopes_and_fork_safe_v6719`, `bump_realloc_grows_the_top_block_v6719`, `stdlib_state_survives_alloc_reset_v6719`
 str.cyr         — Str struct (data+len): str_from, str_len, str_eq, str_cat, str_sub, str_contains, str_split, str_trim. `str_cat` of two empty `Str`s is an empty `Str` since 6.7.22 (it was 0, and the next `str_len` faulted)
 vec.cyr         — Dynamic array: vec_new, vec_push, vec_pop, vec_get, vec_set, vec_len, vec_find, vec_remove. Since 6.7.21 `vec_push_a` answers -1 past VEC_CAP_MAX (a6), `vec_try_get` / `vec_try_set` answer 1 / 0 where `vec_get` / `vec_set` abort, and a growth frees the outgrown buffer through the vec's Allocator (stdlib_modules `containers_give_back_what_they_outgrow_v6721`); `vec_sort_by` is introsort, NOT stable (lib/sort.cyr)
 io.cyr          — File I/O: file_open, file_read, file_write, file_close, file_read_all, file_write_all, file_exists, plus flock(2) wrappers (file_lock, file_trylock, file_lock_shared, file_append_locked), the crash-safe set file_write_atomic / file_rename / xfsync / file_create_exclusive (v6.4.57; portable to Windows via MoveFileExW; v6.6.6: file_write_atomic keeps an existing file's mode, and file_replace_atomic also writes THROUGH a symlink, for a file a user owns), and the portable x* wrapper family (xopen/xstat/xunlink/xgetdents/xlseek/xflock; xrmdir v6.5.2; xmkdir/xmkdir_p/xsymlink/xreadlink/xlink v6.5.7). On Windows a failed open / read / write / seek answers a negative errno through `GetLastError` since 6.7.14 (it was -1 / 0 / 0 / 0): `file_open_r` says `IoNotFound`, and a pipe whose writer closed still reads 0 — test `< 0`, never `== -1`. Since 6.7.15 a Windows close answers 0 or a negative errno too (PL-7; it was CloseHandle's BOOL, 1 / 0, so every `< 0` test was dead and `file_close_r` never said `Err` — now `Ok(0)` / `Err(IoBadFd)`); and a seek on fd 0 / 1 / 2 reaches the std stream (PL-8, 6.7.15's D55 — it failed -9). Since 6.7.16 on Windows: `sys_close(0|1|2)` CLOSES the std stream and answers 0, a later use or close -9 (D30, PL-2; 6.7.15 answered -9 with the stream left open), and `sys_ftruncate` of a redirected std fd truncates its file; a seek on a pipe, socket or console answers -29, as Linux (D31, PL-3 — `xlseek(0, 0, SEEK_CUR) < 0` detects a piped stdin on every target); a close of a negative fd is -9 and never reaches CloseHandle (D78, PP-1); a failed mkdir / unlink / rmdir / truncate / ftruncate (D79, D80, PP-2) and rename / symlink / fsync (D94, PW-3) answer Linux's negative errno through the Win32 table (each was -1); a directory's unlink, truncate or write open is -21 and its `O_CREAT|O_EXCL` open -17 (D95, PW-4); an fd above 2 with a low bit set is -9 in every fd call, before any Win32 call (PW-1, PW-2 — the NT kernel ignores a handle's two low bits, so `sys_close(h + 3)` closed h). On macOS `xgetdents` answers the records that fit, then -22, never handing the kernel a buffer under 1048 bytes (D77, PP-6). `env_block(lenp)` (6.7.16, TL-11): the cached environment block getenv reads — NUL-terminated `NAME=value` entries, the initial stack's envp on Linux since 6.7.21 (/proc/self/environ only where no landing ran) and on macOS, every entry (macOS stopped after 4,097 before 6.7.21) — its length stored at `lenp` (may be 0); 0 with no environment, and on Windows and agnos (getenv asks per name there). Read it, never write it; it survives `alloc_reset()` since 6.7.19 (L-1; on cx a call after a reset answers a new block). `getenv(name)` answers "" for a set-and-empty variable and reads a value of any length on every target since 6.7.19 (Windows answered 0 for both an empty value and one of 4,096 bytes or more; it asks GetEnvironmentVariableW per call and returns UTF-8, a13). The read-all / write-all helpers ask for at most 1 GiB per request and move any length; raw `file_read` / `file_write` are ONE request (over INT_MAX: -EINVAL on macOS, cut mod 2^32 on Windows). Since 6.7.21 on Windows: a name Windows cannot store answers -2 to a lookup and -84 to a create, a full path past 32,767 UTF-16 units -36, a raw route on "" -2 (D4); `sys_access` answers -2 / -13 (a11) and follows a symlink, a dangling one -2 (D5); every open shares delete, so a file a cyrius descriptor holds renames and unlinks (a12, Windows 10 1709+ NTFS); `file_exists` of a directory is 1 (a13). Since 6.7.22 (a12, the user) `file_write_atomic` / `file_replace_atomic` keep the old file and answer the errno when the new one's fsync FAILS (it was renamed over the good file, answer 0); a filesystem that refuses fsync still gets its write. See stdlib_modules `file_locking`
 fmt.cyr         — Formatting: fmt_int, fmt_hex, fmt_hex0x, fmt_bool, fmt_byte, fmt_pad, fmt_int_buf, sprintf, fmt_float. Since 6.7.23 (D4) `fmt_float` / `fmt_float_buf` print the exact value's digits, half to even, in a layout of their own (`2.0` at 0 decimals, zeros past the 18th, `1.0e+20` from 1e20 up, a signed `nan`); Rust's `{:.N}` text is float_text.cyr's
 float_text.cyr  — A float's exact text at any precision, and its shortest text that reads back (6.7.23; opt-in include, includes str): fmt_float_fixed (Rust's `{:.N}`), fmt_float_exp (`{:.Ne}`), fmt_float_debug (`{:?}`), fmt_float_display (`{}`), fmt_float_serde (serde_json's) and fmt_float_digits_buf, each also as fmt_f32_*; the printers append to a string builder, with an `_a` form (-1, the builder unchanged) and a `_buf` form (the byte count, no NUL). A float field under `#derive(Debug)` needs it (stdlib_modules `float_text_exact_and_shortest_v6723`)
 args.cyr        — CLI args: args_init, argc, argv. args_init returns the bytes read; a failure is a NEGATIVE errno on Linux / Windows, and 0 is macOS / agnos success — test `< 0` (6.7.12, D7). Since 6.7.21 a cycc-built Linux executable reads argv off its initial stack — the landing stores the entry stack pointer in the stdlib's `_args_sp0` (x86_64 and aarch64, static and `--pie`, cyrld-linked `object;` programs too; a27) — so no /proc and no fd; /proc/self/cmdline is read to EOF only where no landing ran (a `shared;` / `object;` image a foreign host loads, a `kernel;` image). Call args_init before argc() / argv(). See stdlib_modules `args_init_contract_v6712`. Since 6.7.19: `argv(n)` is 0 for every n not below `argc()` on every target (a10; Linux / Windows answered "" at argc()), a cx guest has no arguments (`argc()` 0, a8), and the Linux / Windows blob is a private mapping that survives alloc_reset (L-2)
-fnptr.cyr       — Function pointers: fncall0–fncall8 (see "fncall_ceiling" entry for ABI rules). A struct passes by value only where the callee is written `&f` (6.7.23; known_limitations 26)
+fnptr.cyr       — Function pointers: fncall0–fncall8 (see "fncall_ceiling" entry for ABI rules). A struct passes by value only where the callee is written `&f` (6.7.23; known_limitations 26); since 6.8.0 every argument of such a callee is judged and converted as `f(..)` does it (the user's D2), and an inline `Str` to a callee held in a variable warns, naming `&s` (the user's D3)
 tagged.cyr      — Option / Either (Result in result.cyr) as `enum ...: stack` VALUE FORM since 6.6.0: a payload variant returns (tag, payload) in a register pair with zero allocation; bind with `var t, v = f();`. Storable heap boxes: boxed.cyr (boxed_new / boxed_tag / boxed_payload / boxed_is / tagged_new, 6.6.2)
 hashmap.cyr     — map_new (cstr keys) + map_new_str (Str keys, content-hashed) + map_u64_new (u64 keys, SplitMix64, zero-alloc hot path)
 fs.cyr          — Filesystem: is_dir, dir_list, dir_walk, find_files, sys_mkdir, sys_unlink, sys_chmod. Since 6.7.22 a walk reads each entry's type from the listing on every target (a filesystem call only where the type is not recorded), and a directory it cannot open (a path over PATH_MAX, a parent readable but not searchable) is reported unlistable, not listed as a file (stdlib_modules `dir_list_contract_v6711`)
@@ -1790,6 +1922,7 @@ ct.cyr          — Constant-time primitives backing `secret var` (sigil PQC hel
 cffi.cyr        — C FFI shim surface (struct-by-value / variadic / >6-arg helpers; see docs/ffi/)
 fdlopen.cyr     — Foreign-dlopen primitives (x86_64 Linux). lib/tls.cyr includes it for the libssl backend (since 6.6.9). A secure exec (the kernel's AT_SECURE, or real / effective ids that differ) takes only the root-owned system helper (CYRIUS-2026-0041); since 6.7.21 (a28) AT_SECURE is read off the initial stack, so a non-dumpable process that is no secure exec, or one in a /proc-less chroot, loads through `$HOME/.cyrius/dlopen-helper` (both were -9)
 overflow.cyr    — Saturating + checked arithmetic helpers (+|, -|, *|, +?, -?, *?)
+fatal.cyr       — `_fatal_exit(code)`, the one exit of the stdlib's target-neutral aborts (6.8.0): agnos's exit (syscall 0) under CYRIUS_TARGET_AGNOS, 60 elsewhere, which each backend lowers to its own exit. An internal leaf: no public fn, includes nothing, only syntax cybs compiles; alloc, vec, str, hashmap, tagged, result, overflow and bounds include it, so a program's own `fn _fatal_exit` beside them warns `duplicate fn` and, defined after the include, becomes every stdlib abort's exit (another parameter count is refused). A program built for agnos exits with `sys_exit` / `sys_exit_group`: a raw `syscall(60, ..)` is no exit there (SYS_WINSIZE)
 random.cyr      — Kernel-entropy reader
 security.cyr    — Landlock policy enums
 test.cyr        — Table-driven test framework (test_each)
@@ -1801,7 +1934,7 @@ IDENTITY (NSS-free quartet — musl-pattern /etc/* readers, bypass glibc NSS):
 pwd.cyr         — pwd_getpwuid / pwd_getpwnam
 grp.cyr         — grp_getgrgid / grp_getgrnam / grp_getgrouplist
 shadow.cyr      — shadow_getspnam (root-only)
-pam.cyr         — pam_unix_authenticate (forks /usr/sbin/unix_chkpwd for non-root)
+pam.cyr         — pam_unix_authenticate (forks /usr/sbin/unix_chkpwd for non-root); runs it with `nonull` since 6.8.0 (the user's 2026-10-22 decision): an account with no password never authenticates, and there is no opt-in (a1, an agent default) — stdlib_modules `identity_lookups_musl_pattern`
 
 PER-ARCH / PER-OS VARIANTS (auto-selected via _TARGET_* predefines):
 syscalls_x86_64_linux.cyr / syscalls_aarch64_linux.cyr
