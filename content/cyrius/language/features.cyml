@@ -1,7 +1,7 @@
 # Cyrius — Language Features
 # How to use specific Cyrius language features: types, syntax, derives, directives.
-# Last full refresh 2026-06-09 at v6.1.18; entries updated since, through v6.8.0
-# (2026-12-21). v6.1.x feature additions (TS/TSX→JS emitter, --target=js,
+# Last full refresh 2026-06-09 at v6.1.18; entries updated since, through v6.8.1
+# (2026-12-23). v6.1.x feature additions (TS/TSX→JS emitter, --target=js,
 # #if NAME>=VALUE numeric preprocessor, PIE/.gnu.hash, Windows directory-listing)
 # documented below.
 # v6.3.x closeout (2026-07-03, v6.3.45): +4 entries for the "language
@@ -365,6 +365,13 @@
 # 8-byte field at its slot), typed_simd_value_type_abi (aarch64 lane builds, x86 vectors in xmm6 – xmm15 — a16, a26),
 # compile_time_assert_v6610 (a `;`-less `#assert` in pass 1 — D4), arena_lifecycle_v51114 (ABORT exits 70 on agnos),
 # sizeof_operator (one error). 116 entries (unchanged).
+# v6.8.1 (the riscv64 compiler and the repairs beside it; D1 – D4 the user's, 2026-12-22; a1 – a16 agent defaults): two
+# new entries, riscv64_target_v681 and a_declared_name_binds_after_its_initializer_v681 (D3). Updated: ifplat_directive
+# (riscv64; how a ladder ends), generics_monomorphization_v639_v6310 + traits_checked_v670 (a body nothing calls is
+# type-checked — D4, a16; what such a body may do now), threads_concurrent_capability_v6544 +
+# chan_blocking_capability_v6616 (agnos: the kernel's answer), async_await_futures_v6311 (no coroutine on riscv64),
+# socket_syscall_wrappers_v51118 (riscv64's numbers; Windows and agnos), cyrius_dce_verbose_env_v51145 (the bytes the
+# note counts), compile_time_assert_v6610 (the last arm of a ladder). 118 entries (DERIVED at 6.8.1).
 
 [[entries]]
 name = "byte_array_literal"
@@ -979,11 +986,16 @@ IMPLEMENTATION:
   epilogue chain. Each block's end-jmp patched to return to the
   chain.
 
-Max 8 defer blocks per function. Zig/Odin parity.
+Max 64 defer blocks per function. Zig/Odin parity.
+
+SCOPE (cycc 6.8.1): what a defer body declares ends at its `}`, as in
+any other block. Through 6.8.0 it stayed: two bodies that used one name
+were a duplicate, and `if (p) { defer { var p = 7; } return p; }`
+returned the body's slot, which nothing had written yet.
 
 [[entries]]
 name = "ifplat_directive"
-description = "#ifplat PLAT / #endplat — sugar for #ifdef CYRIUS_ARCH_<UPPER>"
+description = "#ifplat PLAT / #endplat — sugar for #ifdef CYRIUS_ARCH_<UPPER>: x86, aarch64, riscv64 (6.8.1); and how to end an architecture ladder so that an architecture it does not know stops the build"
 category = "cyrius"
 ---
 `#ifplat PLAT` / `#endplat` is a cleaner spelling for arch-gated
@@ -1013,8 +1025,38 @@ EL0. A block closes with `#endplat` or `#endif`.
 SUPPORTED PLATFORMS:
 - x86      → resolves to CYRIUS_ARCH_X86
 - aarch64  → resolves to CYRIUS_ARCH_AARCH64
-- Unknown tokens (e.g. riscv64) fail closed — the body is
-  skipped unconditionally.
+- riscv64  → resolves to CYRIUS_ARCH_RISCV64, which `cycc_riscv64`
+  defines (6.8.1; a token no compiler matched before)
+- Any other token (`x86_64`, `linux`, `macos`, `windows`) names no
+  architecture: the body is skipped unconditionally, with no message.
+- cx (bytecode) defines none of the three.
+
+END AN ARCHITECTURE LADDER (6.8.1). A fn whose body is an `#ifdef X86` arm and an
+`#ifdef AARCH64` arm compiles to NOTHING on a third architecture, and says nothing: 63 of
+the stdlib's own 77 ladders did that to riscv64, or gave it x86's code — locks that locked
+nothing, `atomic_cas` answering 0 for ever. Close it with an arm that computes the answer
+without asm, or with a refusal that names the fn:
+
+    fn cpu_relax(): i64 {
+        #ifdef CYRIUS_ARCH_X86
+        asm { 0xF3; 0x90; }                 # pause
+        #else
+        #ifdef CYRIUS_ARCH_AARCH64
+        asm { 0x3F; 0x20; 0x03; 0xD5; }     # yield
+        #else
+        #ifndef CYRIUS_TARGET_CX            # cx defines neither architecture
+        #assert 0 == 1, "cpu_relax has no arm for this architecture";
+        #endif
+        #endif
+        #endif
+        return 0;
+    }
+
+(measured: 42 on x86_64 in a program that returns 42; on riscv64 the build stops, "#assert
+failed: cpu_relax has no arm for this architecture"). Where the arm means "not x86" say so:
+`#ifndef CYRIUS_ARCH_X86`, not `#ifdef CYRIUS_ARCH_AARCH64`. The stdlib does the same since
+6.8.1: the atomics, the thread starts, thread_local_get / _set and dl_setjmp / dl_longjmp
+stop the build of a target they have no arm for (gate arch_ladders_fail_closed.sh).
 
 SEMANTICS:
 Identical to `#ifdef CYRIUS_ARCH_<UPPER>`. The evaluator
@@ -4071,7 +4113,11 @@ name = "socket_syscall_wrappers_v51118"
 description = "7 socket-family syscall wrappers in lib/syscalls_x86_64_linux.cyr + lib/syscalls_aarch64_linux.cyr peers (sys_socket, sys_bind, sys_listen, sys_connect, sys_recvfrom, sys_recvmsg, sys_accept4)"
 category = "cyrius"
 ---
-SYNTAX (Linux only — Windows / macOS use platform-native APIs):
+SYNTAX (Linux; the names exist on every target since 6.8.1, which
+added sys_recvmsg and sys_accept4 on Windows — there all but
+sys_listen answer -38 and write nothing, as sys_recvfrom and
+sys_recvmsg do on agnos, so test the result; portable code uses
+lib/net.cyr):
     var fd = sys_socket(domain, type, protocol);
     var rc = sys_bind(fd, sockaddr_ptr, addrlen);
     var rc = sys_listen(fd, backlog);
@@ -4105,14 +4151,16 @@ CROSS-ARCH SAFETY (load-bearing motivation):
 ARCH-SPECIFIC SYSCALL NUMBERS (encoded in lib/syscalls_*.cyr's
 SysNr enums):
 
-    Wrapper            x86_64  aarch64
-    sys_socket            41     198
-    sys_connect           42     203
-    sys_recvfrom          45     207
-    sys_recvmsg           47     212
-    sys_bind              49     200
-    sys_listen            50     201
-    sys_accept4          288     242
+    Wrapper            x86_64  aarch64  riscv64 (6.8.1)
+    sys_socket            41     198     1198
+    sys_connect           42     203     1203
+    sys_recvfrom          45     207     1207
+    sys_recvmsg           47     212     1212
+    sys_bind              49     200     1200
+    sys_listen            50     201     1201
+    sys_accept4          288     242     1242
+
+(riscv64's are 1000 + the kernel's own number: riscv64_target_v681.)
 
 TEST: tests/tcyr/socket_syscalls.tcyr runtime-exercises
 sys_socket on AF_UNIX/SOCK_DGRAM (load-bearing aarch64
@@ -4823,6 +4871,14 @@ cannot walk exactly keeps the old byte scan (a fn holding a
 raw `asm { 0x.. }` byte, the top level once it holds one, a
 switch's jump table), so nothing called is counted dead.
 aarch64 scans 4-byte words already (unchanged).
+
+6.8.1: the bytes the note counts are exactly the ones
+`CYRIUS_DCE=1` takes, each once, on every target (a dead
+`#naked` fn behind another dead fn was counted and kept, a
+dead generic instance counted twice). riscv64 has the note
+and the list; its `CYRIUS_DCE=1` fills with nops and says
+so ("91656 bytes NOPed; compaction declined on riscv64 ELF:
+riscv64 has no compaction repair model yet").
 
 [[entries]]
 name = "cyrius_vet_restored_v51145"
@@ -5572,7 +5628,7 @@ its fn.
 
 [[entries]]
 name = "generics_monomorphization_v639_v6310"
-description = "Generics via MONOMORPHIZATION: `fn f<T>(a: T): T`, `var x: Box<i32>`, generic structs + fns, scalar + struct type-args, explicit `f<i64>(x)` + inferred receivers. Shipped v6.3.9 (i64 fns) + v6.3.10 (non-i64 + structs + explicit syntax), engine finalized through v6.3.39. DEFAULT-ON as of v6.4.0 (the CYRIUS_MONOMORPH flip); `CYRIUS_MONOMORPH=0` opts out. Since 6.7.14: bracketed nested instance names, a checked type-argument vocabulary, signatures read at the definition, `p.m<T>(x)`, the pointer-parameter binding rule and the `**T` carrier. Since 6.7.15: a `>>` before a `,` leaves the `,` to the enclosing list, `Pt<i64>` on a non-generic type refused (D6), an explicit `Box<i64>` is the base struct, a scalar pointee binds through `p: *T` / `pp: **T` (D11), parentheses / a dereference / a capture / pointer ± n bind as the plain spelling (D12, D22, D23), `***T` carries T (D24), `x.m<..>(..)` is a method call everywhere, a `: T` word instance into a struct local is a handle (D13), diagnostics once per site. Since 6.7.16: three stub lines (`.field`, `return &n`, a struct result stored in or through a T value — D1, D99), `return &n` of a non-T name refused at the definition (D2), an untyped local of a T value takes T (D102), a captured f64 binds f64 (D3), `pp: **Box<T>` carries T, the base reads its signature at T = i64, type arguments only on a generic struct in every position (D7, D88, D93), at most as many arguments as parameters (D5) and at most two parameters (D8, D92), a list on a non-generic callee refused at its name, a generic operator fn binds as its call (D85 (a)), linear compile time and a ~300-link chain bound. Since 6.7.21: `f32` is a type argument and an f32 argument or `*f32` pointee binds `T = f32` (D8; a per-precision body branches on `sizeof(T)`, a7), and a top-level call binds from the global its argument names, never a stale local of the fn above it (GI-1). Since 6.7.23 a type parameter hides a struct, union or enum of its name in its whole declaration (a16); since 6.8.0 a builtin type of its name too (a14). Since 6.8.0 (agent defaults, not the user's): `(h).z` reads as `h.z` in a generic (a12); a dereference of a pointer to T forwards T (`rdb(*h)`, a19, a29); a whole dereference into `p: *T` / `pp: **T` / a carrier binds as the pointer it reads (a23), and a forward through a stub's `pp: **U` makes a stub; a float mix on a `T`-typed operand warns where the base is bound (a30); a field declared `f64` / `f32` / `i8` / `i16` / `i32` binds a generic's `x: T` as that type, a method leaf binds as its free call, and a call declared narrow binds its width on every call path (a31); a concrete struct over 8 bytes returned through T, or stored as a value in a T-typed slot, makes a stub — a name, a dereference or a struct-typed field, and a struct method result, through any receiver that points at its struct (6.7.16's D1, SR-4 – SR-6, FV-4, FV-4r; a34 (iv))."
+description = "Generics via MONOMORPHIZATION: `fn f<T>(a: T): T`, `var x: Box<i32>`, generic structs + fns, scalar + struct type-args, explicit `f<i64>(x)` + inferred receivers. Shipped v6.3.9 (i64 fns) + v6.3.10 (non-i64 + structs + explicit syntax), engine finalized through v6.3.39. DEFAULT-ON as of v6.4.0 (the CYRIUS_MONOMORPH flip); `CYRIUS_MONOMORPH=0` opts out. Since 6.7.14: bracketed nested instance names, a checked type-argument vocabulary, signatures read at the definition, `p.m<T>(x)`, the pointer-parameter binding rule and the `**T` carrier. Since 6.7.15: a `>>` before a `,` leaves the `,` to the enclosing list, `Pt<i64>` on a non-generic type refused (D6), an explicit `Box<i64>` is the base struct, a scalar pointee binds through `p: *T` / `pp: **T` (D11), parentheses / a dereference / a capture / pointer ± n bind as the plain spelling (D12, D22, D23), `***T` carries T (D24), `x.m<..>(..)` is a method call everywhere, a `: T` word instance into a struct local is a handle (D13), diagnostics once per site. Since 6.7.16: three stub lines (`.field`, `return &n`, a struct result stored in or through a T value — D1, D99), `return &n` of a non-T name refused at the definition (D2), an untyped local of a T value takes T (D102), a captured f64 binds f64 (D3), `pp: **Box<T>` carries T, the base reads its signature at T = i64, type arguments only on a generic struct in every position (D7, D88, D93), at most as many arguments as parameters (D5) and at most two parameters (D8, D92), a list on a non-generic callee refused at its name, a generic operator fn binds as its call (D85 (a)), linear compile time and a ~300-link chain bound. Since 6.7.21: `f32` is a type argument and an f32 argument or `*f32` pointee binds `T = f32` (D8; a per-precision body branches on `sizeof(T)`, a7), and a top-level call binds from the global its argument names, never a stale local of the fn above it (GI-1). Since 6.7.23 a type parameter hides a struct, union or enum of its name in its whole declaration (a16); since 6.8.0 a builtin type of its name too (a14). Since 6.8.0 (agent defaults, not the user's): `(h).z` reads as `h.z` in a generic (a12); a dereference of a pointer to T forwards T (`rdb(*h)`, a19, a29); a whole dereference into `p: *T` / `pp: **T` / a carrier binds as the pointer it reads (a23), and a forward through a stub's `pp: **U` makes a stub; a float mix on a `T`-typed operand warns where the base is bound (a30); a field declared `f64` / `f32` / `i8` / `i16` / `i32` binds a generic's `x: T` as that type, a method leaf binds as its free call, and a call declared narrow binds its width on every call path (a31); a concrete struct over 8 bytes returned through T, or stored as a value in a T-typed slot, makes a stub — a name, a dereference or a struct-typed field, and a struct method result, through any receiver that points at its struct (6.7.16's D1, SR-4 – SR-6, FV-4, FV-4r; a34 (iv)). Since 6.8.1 the body of a generic nothing calls is judged as a plain fn's is, for what is wrong whatever T is (the user's D4, 2026-12-22)."
 category = "cyrius"
 ---
 STATUS — DEFAULT-ON as of v6.4.0:
@@ -6123,9 +6179,44 @@ FD-1 – FD-1r2, SR-4 – SR-6, SR-4r, FV-4, FV-4r, FV-5 — cite them with the 
     less. An uncalled generic whose body dereferences an inline copy, `var l: Q = GQ; return *l;`, is refused at the
     definition (a22), as a plain fn's is. A generic call's struct result is typed as a plain call's (6.7.17's D106 /
     D111): `return idv(GQ);` from an `i64` fn and `y = gbox(GQ).v;` are refused, `var l: Q = *o.gm(p);` copies (it
-    faulted through 6.7.24). A stub's body is read for its syntax (TY-9 – TY-11), not for every type rule: `l += GQ` of a
-    struct local in an uncalled stub compiles (filed for 6.8.1).
+    faulted through 6.7.24). A stub's body was read for its syntax (TY-9 – TY-11), not for every type rule, through
+    6.8.0: `l += GQ` of a struct local in an uncalled stub compiled. Refused since 6.8.1 (below).
   - A FLOAT MIX ON A `T`-TYPED OPERAND WARNS WHERE THE BASE IS BOUND (a30; GN-6): f64_named_type_and_operators.
+
+6.8.1 — A BODY NOTHING CALLS IS JUDGED AS A PLAIN FN'S IS, FOR WHAT IS WRONG WHATEVER `T` IS (the user's D4, 2026-12-22;
+a16, an agent default, for a trait default no impl inherits). Through 6.8.0 such a body was read for its syntax and
+undefined names, and nearly every other error waited for the first call.
+    struct P3 { x; y; z; }
+    var GL: P3 = P3 { 7, 8, 9 };
+    fn two(a: i64, b: i64): i64 { return a + b; }
+    fn g<T>(x: T): i64 {        # nothing calls g
+        x.show(two(1));         # error: 'two' expects 2 arguments, got 1
+        var l: P3 = GL;
+        l.nope = x.a;           # error: unknown field 'nope' on struct 'P3'
+        l += GL;                # error: compound assignment to struct 'l' is refused
+        return x.b;             # nothing said: an instance may have it
+    }
+  - REFUSED, in a plain fn's words, at its place, once: a type error, a call's argument count, an unknown field of a
+    struct the body names, a `bool` given a number, a mismatched `return`. Beside a `T` value the rest of the statement
+    is judged. A struct that CARRIES `T` is judged as a struct: with `b: Box<T>`, `b.nope`, `if (b)` and
+    `var i: i64 = b;` are refused; `b.v` is `T`'s.
+  - NOT REFUSED: any use of a `T` value itself (`x.a`, `x.m(..)`, `x + 1`, `*p` of a `p: *T`), passing one, a bound on
+    it. Each instance judges those.
+  - FOUR THINGS WAIT FOR AN INSTANCE, though they may be wrong at every `T`: a generic call whose type argument is read
+    from a `T` value that is no plain name (`var c: P2 = mkb(x.a, 1);`); an `if` value both of whose branches follow
+    `T`; a rule about a `const` that follows `T` (`const Q = "a" + sizeof(T);`); the rest of a statement after a token
+    the parse cannot take. A program with 1,000 structs or 8,000 fields and more is read for its syntax only, as before.
+  - THE SAME for a generic method and a trait default (there `self` is what is not known: `var b: bool = 5;` in a
+    default no impl inherits is refused; 6.8.0 compiled it).
+  - ⚠ A capturing closure in such a body needs `include "lib/alloc.cyr"`, as in a fn that is called.
+  - WHAT SUCH A BODY MAY DO NOW, each refused through 6.8.0: declare a parameter's name again (`fn g<T>(l: T, c) {
+    if (c) { var l: P3 = mk(); return l.x; } .. }` — it was "has no i64 instance"), name a match arm's payload as a `T`
+    value, hold a `*fn` local (called with `callptr(f, ..)`), destructure `var a, b = p.m<T>(t);`, return a pointer to a
+    struct of its parameter beside another value (`: (*Box<T>, i64)`).
+  - A BOUND IS HELD PAST A BLOCK THAT DECLARES THE RECEIVER'S NAME AGAIN: a method outside it is *method 'm' is not in
+    the bound on type parameter 'T'*; a struct returned through `: T` past a `for (var l = ..)` of the same name has no
+    scalar instance. Both compiled.
+  Gate: tests/gates/frontend/stub_body_type_checked.sh.
 
 [[entries]]
 name = "async_await_futures_v6311"
@@ -6156,7 +6247,10 @@ PLAIN FUTURES (an async fn with no `await` in its body), every backend:
     Spawnable with `async_spawn_future`, driven by `async_run`.
 
 COROUTINES (an async fn that awaits in its own body, v6.5.69) — x86_64
-Linux, x86_64 macOS, PE only; aarch64 and cx refuse them by name:
+Linux, x86_64 macOS, PE only; aarch64, cx and riscv64 (6.8.1: "`async fn`
+mid-body suspend is x86-only so far (riscv64 has no coroutine frame yet)")
+refuse them by name. An `async fn` that awaits nothing in its own body is a
+plain Future and runs on all of them:
     Locals live in a heap frame; the argc word is `1|512` (SELF is the one
     argument, whatever the declared arity — a 0-param coroutine SIGSEGV'd and
     a 9-param one exited 70 before 6.6.10). Each force resumes at the last
@@ -6532,7 +6626,7 @@ doubled `/` and `dir/..` folded: one file reached by two spellings is one file
 (a current-directory copy that an include opens first is another); each
 `[build]` / `[test]` module is its own (D9, above). Through 6.7.18 `--strict`
 had been accepted and read by nothing since 6.3.2 (bundle A's own call reached
-bundle B's same-signature fn, silently); all seven forks read it now, as the
+bundle B's same-signature fn, silently); every fork reads it now, as the
 whole word. Gate: tests/gates/frontend/duplicate_fn_across_files_strict.sh.
 
 VISIBILITY ALSO CONTROLS LINKAGE: a private fn is omitted from the exported
@@ -6805,15 +6899,23 @@ category = "cyrius"
 ---
 Every cyrius target exposes the same threading surface (`thread_create` / `thread_join` /
 `thread_create_detached` / `thread_is_done` / `gettid` / the `chan_*` family), but not every
-target runs bodies on a SECOND thread. agnos runs them INLINE at `thread_create` — correct results,
+target runs bodies on a SECOND thread. agnos before 1.58.0 runs them INLINE at `thread_create` — correct results,
 serially — and on cx `thread_create` fails (0): a cxvm guest has one thread. `THREADS_CONCURRENT` says which you have:
 
-    1  Linux (real clone(2) threads)
+    1  Linux (real clone(2) threads; riscv64 since 6.8.1)
     1  arm64-macOS  (real Darwin threads via __got[5] pthread_create, v6.5.44)
     1  Windows      (real CreateThread threads since v6.0.61; the flag read 0 until 6.6.16)
     1  x86-macOS    (raw bsdthread_create since 6.6.19; 0 and inline before — this table said 0 until 6.7.22)
-    0  agnos
+    1  agnos 1.58.0 and later (6.8.1; a8, an agent default) — the KERNEL's answer, read when the program starts
+    0  agnos before 1.58.0
     0  cx
+
+⚠ ON AGNOS IT IS A VARIABLE SET AT RUN TIME (6.8.1), so ask it in an `if`, never at compile time. A program built on
+6.8.1 that shared data between threads without a lock worked by accident while each body ran to its end inside
+`thread_create`; on 1.58.0 it races. What differs from Linux there: 48 slots for every process and thread of the
+MACHINE (`thread_create` answers 0 when none is free), a stack of `THREAD_STACK_SIZE` = 512 KB with no guard page (an
+overrun is found when the body returns, exit 70), and `sys_exit` in any thread ends the process. Verified on released
+agnos kernels under qemu; no physical agnos machine was run.
 
 For the channel, ask `CHAN_BLOCKING` (6.6.16, `chan_blocking_capability_v6616`): real threads
 do not imply a blocking channel, and arm64 macOS and Windows had the first without the second
@@ -6844,9 +6946,9 @@ absent. Code that uses threads for THROUGHPUT still works there, just serially �
 this only where concurrency is a correctness precondition, not everywhere threads appear.
 
 6.7.19 — TWO STDLIB RULES TURN ON A THREAD HAVING STARTED. (1) `alloc_push(al)` is refused once the
-program has started a thread, and a scope already open stops routing (the user's D7); on a `0` peer
-(cx, agnos) scopes always route. (2) FORK FROM A THREADED PROGRAM with `fork_safe()` (lib/freelist.cyr):
-fork copies only the calling thread, so an allocator lock another thread held stays held in the child
+program has started a thread, and a scope already open stops routing (the user's D7); on cx
+scopes always route (agnos's inline `thread_create` counts as a start too). (2) FORK FROM A THREADED PROGRAM with
+`fork_safe()` (lib/freelist.cyr): fork copies only the calling thread, so an allocator lock another thread held stays held in the child
 and its first allocation spins for ever; `fork_safe()` holds every allocator lock across the fork and
 releases them on both sides (by hand: `fl_fork_prepare` / `fl_fork_release`, or without freelist.cyr
 `alloc_fork_prepare` / `alloc_fork_release` — one pair, never both). A child that only `execve`s needs
@@ -6867,7 +6969,8 @@ a `chan_recv` that answered 0 on an empty channel and a `chan_send` that failed 
     1  arm64-macOS  __ulock-parked ring (6.6.16)
     1  Windows      ring whose waiters block on an I/O completion port (6.6.16)
     1  x86-macOS    __ulock-parked ring (since 6.6.19's real threads; this table said 0 until 6.7.22)
-    0  agnos        serial ring: chan_recv answers 0 when empty, chan_send -1 when full
+    1  agnos        1.58.0 and later: futex-parked ring (6.8.1; a variable there, the kernel's answer at start)
+    0  agnos        before 1.58.0: serial ring: chan_recv answers 0 when empty, chan_send -1 when full
     0  cx           one guest thread: a wait that only another thread could end spins
 
 On 1 the ring is locked and shared safely by any number of producer and consumer threads
@@ -7281,6 +7384,9 @@ arguments, got 1*; a call filling a parameter default and an explicit generic in
 `#deprecated` fn said `undefined function`. One directive hid one fn. Above the first top-level statement the
 directive was always harmless, and a file with the `;` is unchanged. The same held for a `;`-less `#pe_import(..)`
 (beyond D4's text, the same defect in the same pass-1 walk; core.cyml). On a pin below 6.8.0, write the `;`.
+
+`#assert 0 == 1, "<fn> has no arm for this architecture";` IS THE LAST ARM OF AN ARCHITECTURE LADDER (6.8.1):
+ifplat_directive.
 
 RELATED: `enum` constants as array sizes (`var buf[Sz.BUF]`), `sizeof`, and
 `tests/gates/frontend/assert_enum_constants.sh`.
@@ -9178,6 +9284,10 @@ error even in a default every impl overrides ("expected ')', got '+'", "unknown 
 reports under --syntax-only too. The impl check stayed the parameter count through 6.7.14; the full signature check
 runs per dyn-formed pair (dyn_v678). Before 6.7.8 only the count was read. Since 6.7.15 the impl's RETURN is checked
 too (D4 — below).
+
+A DEFAULT'S BODY IS TYPE-CHECKED EVEN IF NO IMPL INHERITS IT (6.8.1; a16, an agent default beside the user's D4):
+`trait Show { fn show(self): i64; fn twice(self): i64 { var b: bool = 5; .. } }` is "cannot initialize bool 'b' with a
+value that is not a bool". What depends on `self`'s type waits for an impl. generics_monomorphization_v639_v6310.
 
 Trait objects: compiler-CHECKED `dyn` shipped in 6.7.8 (dyn_v678) — a 16-byte {data, vtable} struct, the
 vtable built and verified from the impl. `lib/trait.cyr` stays as the unchecked library pattern.
@@ -11541,3 +11651,135 @@ asserting another thread's mask is unchanged, with `THREADS_CONCURRENT == 1` ass
 vacuously; tests/tcyr/crossos/{sigprocmask_every_target, exec_child_signal_state}.tcyr. Field notes:
 field_notes/language/platform_abi.cyml sys_sigprocmask_works_on_macos_per_thread_v6712; field_notes/compiler/gotchas.cyml
 a_stated_cause_or_a_carried_number_is_not_evidence_seven_times (the brief's premise). CHANGELOG [6.7.12] DW-5, DW-5r.
+
+[[entries]]
+name = "a_declared_name_binds_after_its_initializer_v681"
+description = "In a fn a `var` binds its name AFTER its initializer: a use of the name inside its own initializer reads the binding around it, whatever the initializer is (6.8.1, the user's D3). Through 6.8.0 a call whose result is written straight into the variable read the new, unwritten one with no message"
+category = "cyrius"
+tags = ["scope", "shadowing", "initializer", "loops", "structs", "v6.8.1"]
+---
+    struct P3 { x; y; z; }
+    fn mk(n): P3 { var t: P3 = P3 { n, n, n }; return t; }
+    fn next(p: P3): P3 { var t: P3 = P3 { p.x + 1, p.y, p.z }; return t; }
+    fn f(): i64 {
+        var l: P3 = mk(10);
+        if (l.x == 10) { var l: P3 = next(l); return l.x; }   # 11: next takes the OUTER l
+        return 0;
+    }
+
+THE RULE, as the guide states it: a use of the declared name in its own initializer reads the binding around it — an
+enclosing block's local, a parameter, a global, a closure's capture — whatever the initializer is: a word, a copy, a
+literal, an operator, a method, a call, a destructure's right-hand side (`var a, b = two(a);`). With nothing of that
+name around it the use is refused: "undefined variable 'l'".
+
+⚠ A DECLARATION IN A LOOP'S BODY IS A NEW VARIABLE EACH PASS. Its initializer reads what is around the loop, never what
+the last pass left:
+
+    var i = 0;
+    while (i < 3) { var l: P3 = next(l); i = i + 1; }   # 11, 11, 11: the outer l each time
+    var m: P3 = mk(0);
+    while (i > 0) { m = next(m); i = i - 1; }           # 1, 2, 3: declared before, assigned inside
+
+WHAT CHANGED IN 6.8.1 (the user's D3, 2026-12-22): one form was different. Where a call writes its result straight into
+the variable — a struct over 8 bytes, a vector, an inline enum, a `dyn` — the name was bound first, so `next(l)` got the
+new `l`, whose slot nothing had written: a garbage value, silently, typed declaration or not. With no outer `l` it
+compiled too. Every other initializer already followed the rule. On a pin below 6.8.1 use another name for the new one.
+
+TWO DECLARATIONS OF ONE NAME IN ONE SCOPE are "duplicate variable", one error; in two scopes (two branches, a block in a
+block) they are two variables. ⚠ A destructure may still declare a name its own scope has: `var x = 1; var x, y =
+two(30);` compiles, and `x` reads 30. Whether that is refused is the user's open question for 6.8.2.
+
+Gate tests/gates/frontend/own_initialiser_reads_outer.sh; tests/tcyr/crossos/own_initialiser_reads_outer.tcyr.
+CHANGELOG [6.8.1].
+
+[[entries]]
+name = "riscv64_target_v681"
+description = "cyrius 6.8.1 compiles for riscv64 Linux (RV64GC): how to build `cycc_riscv64`, CYRIUS_ARCH_RISCV64, what compiles and what is refused by name (floats, SIMD, u128, a struct over 8 bytes returned; sakshi), system call numbers, asm mnemonics and the frame, naked fns, atomics and fences, division by zero"
+category = "cyrius"
+tags = ["riscv64", "rv64gc", "cycc_riscv64", "CYRIUS_ARCH_RISCV64", "syscalls", "asm", "naked", "atomics", "fence", "v6.8.1"]
+---
+BUILD AND RUN. The compiler is built from the cyrius tree; no release archive holds it before 6.8.2, and the `cyrius` CLI
+has no riscv64 flag yet.
+
+    build/cycc < src/main_riscv64.cyr > cycc_riscv64          # runs on x86_64, writes riscv64 ELF
+    ./cycc_riscv64 < prog.cyr > prog                          # static, RV64GC, double-float ABI
+    qemu-riscv64 ./prog                                       # or on the board
+
+The same source compiled by cycc_riscv64 is the compiler that runs on riscv64 (one driver for both hosts; there is no
+`_native` twin). `--pie`, `CYRIUS_WX=0`, `--strict` and the TypeScript modes work; another format's knob
+(`CYRIUS_TARGET_WIN=1`) is refused by name. The output is RV64GC (the user's D1): any 64-bit RISC-V Linux machine runs
+it. No vector and no compressed instruction is written. The compiler reproduces itself byte for byte under qemu and on
+an Orange Pi RV2, the release gate's fifth host (the user's D2).
+
+WHAT COMPILES: integers of every width, frames of any size, calls through a value, closures, several return values,
+`Result` and `?`, generics, `defer`, `secret var`, `for .. in`, switch and match (a dense switch is compares: no jump
+table), threads, locks, atomics, thread-local slots, channels, setjmp, a plain `async fn`. Structs too, as locals, globals,
+fields, copies and pointers, and as by-value PARAMETERS (24 and 208 bytes measured), and a struct of 8 bytes or less
+returned.
+
+WHAT IS REFUSED, by the name of the instruction that is not written yet (6.8.2):
+
+    error: .. the riscv64 backend cannot compile this yet: EI2F is not written
+
+  - every float operation, `f64` and `f32`; a float global that is only data compiles and holds its bits;
+  - SIMD of every width, and `u128`;
+  - a fn that RETURNS a struct over 8 bytes (an operator's fn, `P3_add`, too), an inline `enum E: union` or a `dyn`.
+    Until then write through a pointer: `fn mk(out: *P3, n)`;
+  - `kernel;`, `shared;`, `object;`, and an `async fn` that suspends in its own body.
+It is refused only where the program can reach it: in a fn nothing calls it stops nothing. `--allow-undef` does not
+change it.
+
+THE LIBRARY. lib/syscalls.cyr has a riscv64 peer with every name the other Linux targets have. Of the folds, sakshi has no
+riscv64 arm (`undefined variable '_SK_SYS_WRITE'`), so TLS, logging and seven other folds do not compile there; bayan stops at
+u128. The other modules compile when included. The list: stdlib_modules `riscv64_linux_peer_v681`. Of the corpus's 966
+test files 538 compile for riscv64.
+
+ONE ARCHITECTURE FOR `#ifdef`: `CYRIUS_ARCH_RISCV64` (`#ifplat riscv64`), with CYRIUS_TARGET_LINUX. It is neither X86
+nor AARCH64: a two-armed ladder gives it nothing. How to end one: ifplat_directive.
+
+SYSTEM CALLS. A raw number says which table it is from: under 1000 it is x86_64's and is translated, arguments too;
+`1000 + N` is riscv64's own N. `syscall(39)` and `syscall(1172)` are both getpid. A number with no translation answers
+-38, and a literal one warns, naming the call and what to write ("syscall 13 is x86_64's `rt_sigaction`, which is not
+translated for riscv64: the call answers -ENOSYS. Write 1134 ..").
+  - `exit` is 60, 1093 or 1094; 231 is NOT translated.
+  - a `SYS_*` of the peer is 1000 + the kernel's number, except SYS_RENAMEAT (264), SYS_POLL (7) and SYS_EPOLL_WAIT (232).
+    ⚠ Code that hands one to the KERNEL, as a seccomp filter does, takes 1000 off under `#ifdef CYRIUS_ARCH_RISCV64`:
+    with the name as it is the filter matches nothing and ALLOWS what it was written to refuse.
+  - `O_*` flags are x86_64's; `struct stat` and `epoll_event` are laid out as aarch64's; a raw `rt_sigaction` struct has no
+    restorer, its mask is at +16.
+
+INLINE ASM. Mnemonics: `nop`, `ret`, `ecall`, `ebreak`, `wfi`, `fence.i`, `fence.tso`, `fence`, `param_load(reg, idx)`; the
+rest is raw bytes, four to an instruction, low byte first. Registers by ABI name (a0 – a7, t0 – t6, s0 – s11, ra, sp, gp, tp).
+
+    fn add_asm(a, b): i64 {
+        var r = 0;                       # slot 2: parameters 0 and 1 come first
+        asm {
+            param_load(a0, 0);
+            param_load(a1, 1);
+            0x33; 0x05; 0xB5; 0x00;      # add a0, a0, a1
+            0x23; 0x34; 0xA4; 0xFE;      # sd  a0, -24(s0)
+            fence rw, w;                 # predecessor set, successor set; letters of iorw in order
+        }
+        return r;
+    }
+
+THE FRAME: s0 is the frame pointer, 0(s0) the caller's s0, 8(s0) the return address, slot k (parameters, then locals) at
+-8(k + 1)(s0). tp and gp belong to the loader: generated code never writes them; leave them alone in an asm block. There is no
+red zone below sp. A `#naked` fn gets no prologue and no epilogue: arguments are in a0 – a5, the result goes in a0, and
+the block ends in `ret`:
+
+    #naked
+    fn seven(): i64 { asm { 0x13; 0x05; 0x70; 0x00; ret; } }     # addi a0, x0, 7
+
+ATOMICS (lib/atomic.cyr; lib/sync.cyr and lib/thread.cyr stand on them). RISC-V orders memory weakly, as aarch64 does:
+load-acquire is `ld; fence r, rw`, store-release `fence rw, w; sd`, CAS an `lr.d.aq` / `sc.d.rl` loop, fetch_add
+`amoadd.d.aqrl`, `atomic_fence` `fence rw, rw`. ⚠ A missing fence does not show in a test: three of these orderings can be
+dropped and every test on the board and under qemu still passes. A gate compares the bytes. Use the library's, and
+decode what you write by hand.
+
+DIFFERENT FROM x86_64 AT RUN TIME: a division by zero does not stop the program (`a / 0` is 0, `a % 0` is `a`, as on
+aarch64; core.cyml `syntax`, OPERATORS). `CYRIUS_DCE=1` fills dead code with nops and removes none. No local is held in a
+register (a9). `cyrius` tooling, cxvm (it computes floats) and the full corpus on the board are 6.8.2's.
+
+Gates tests/gates/platform/riscv64_{identity, core, integer, dead_code, asm_arms, syscall_routes, peer_calls}.sh. The
+field notes of the port: field_notes/compiler/gotchas.cyml. CHANGELOG [6.8.1]; ecosystem-migration § 6.8.1.

@@ -71,6 +71,14 @@
 # arrives whole — SG-3), fncall_ceiling (`callptr(&f, ..)` / `fncallN(&f, ..)` judge every argument as `f(..)` — the
 # user's D2; an inline `Str` to a callee held in a variable warns — D3). 41 entries (DERIVED) of lib/'s 114 *.cyr; the
 # folds as vendored at 6.8.0 (sigil 3.14.10 and yantra 1.3.2 refolded) are dependencies.cyml's.
+# 6.8.1 (2026-12-23): +4 entries (riscv64_linux_peer_v681, every_sys_wrapper_on_windows_v681,
+# command_time_limits_and_what_a_kill_ends_v681, dynlib_handles_and_relocations_v681); updated tls_module_contract (the
+# key-pair check and TLS_ERR_KEY_MISMATCH; what the idle timeout counts; the DER key cache; the caches off the heap; a
+# malformed SAN), stdlib_state_survives_alloc_reset, alloc_scopes (agnos), thread_local, x86_macos_real_threads, waits
+# and epoll (agnos 1.58.0: threads, pipes, EP_KEYS), file_locking (a failed close; every append is O_APPEND; whose an
+# agnos lock is), identity_lookups (the file buffers), chrono (Windows' `sys_clock_gettime`), protobuf (CYRIUS-2026-0061;
+# the fn names it gave that do not exist). 45 entries (DERIVED) of lib/'s 115 *.cyr (lib/syscalls_riscv64_linux.cyr new),
+# plus 11 in lib/unicode/; the folds as vendored at 6.8.1, all twelve refolded, are dependencies.cyml's.
 # 24 entries (re-derived at the 6.6.20 closeout: it read 22 after 6.6.19 added the x86-macOS
 # threads entry, and 6.6.20 adds boxed) — a CURATED subset of the lib/*.cyr modules (not the full
 # surface). 6.6.20 (2026-10-06): +1 entry boxed_runtime_tag_box_v662 — lib/boxed.cyr, the storable
@@ -281,8 +289,9 @@ CLOCK FUNCTIONS:
                        `clock_epoch_ns() / 1000000000`. Take both values from ONE clock_epoch_ns().
                        cx keeps CLOCK_REALTIME (a cxvm before 6.7.22 answers id 5 with its uptime).
   clock_epoch_ns()   — wall clock epoch nanoseconds (CLOCK_REALTIME)
-  sys_clock_gettime(clk, ts) — lib/syscalls.cyr, 6.7.22: Linux, macOS, cx. LINUX's clock ids and a filled
-                       timespec on both Macs too, -22 for an id with no Darwin clock. Never a raw
+  sys_clock_gettime(clk, ts) — lib/syscalls.cyr, 6.7.22: Linux, macOS, cx; Windows since 6.8.1. LINUX's clock
+                       ids and a filled timespec on both Macs and on Windows too, -22 for an id with no
+                       such clock there (the CPU-time clocks 2 and 3). Never a raw
                        `syscall(228, id, &ts)` there: it returns nanoseconds and leaves no timespec.
 
 DURATION STRUCT {secs, nsecs}:
@@ -454,6 +463,17 @@ fn file_unlock(fd)       — release lock (flock LOCK_UN)
 fn file_trylock(fd)      — non-blocking exclusive (returns -1 if locked)
 fn file_lock_shared(fd)  — shared/read lock (flock LOCK_SH)
 fn file_append_locked(path, buf, len) — atomic append: open O_APPEND, lock, write, unlock, close
+
+A WHOLE-FILE WRITE REPORTS A CLOSE THAT FAILED (6.8.1). `file_write_all`, `file_write_all_r` and `file_append_locked`
+returned `len` even when the close said the bytes were not stored: NFS, a full quota, agnos's FAT. They answer the
+close's negative errno now (`_io_close_written`), so a caller that tests `< 0` or `Err` needs no change.
+
+APPENDING ON AGNOS (6.8.1). From agnos 1.58.0 the open is O_APPEND there as on every other target, so the kernel puts each
+write at the end the file has at that moment. ⚠ `flock` is the PROCESS's lock on agnos: two threads of one program never
+contend for it, so order them with a mutex (they lost 126 of 400 records through 6.8.0). An older kernel ignores the
+append flag: there the call seeks to the end, under the lock, on an fd opened after the lock was taken. A FAT or exFAT
+file on one of those holds at most 4,096 bytes (an append past that is -27, the file unchanged) and has no lock, so one
+process at a time may append to it. Row: tests/tcyr/crossos/file_append_many_writers.tcyr.
 
 Constants: LOCK_SH=1, LOCK_EX=2, LOCK_UN=8, LOCK_NB=4
 
@@ -1225,6 +1245,14 @@ if (r == PAM_AUTH_OK) { ... }
   same module in a loop is cheap. Call invalidate_cache() after
   an external change (e.g. `usermod`, `passwd`).
 
+* The cached file survives `alloc_reset()` since 6.8.1: a mapping
+  (`_io_keep`, lib/io.cyr), read again after a reset on cx and agnos.
+  Through 6.8.0 it was heap, so after a reset, or after the reset of
+  the scope the first lookup ran in, `pwd_*` / `grp_*` / `shadow_*`
+  parsed the program's own data as the file (a line of it could be
+  root's) and the next read of the file was written over that data.
+  Row: tests/tcyr/crossos/identity_files_survive_alloc_reset.tcyr.
+
 [[entries]]
 name = "unicode_normalize"
 description = "lib/unicode/normalize.cyr — Unicode 18.0.0 normalization (17.0.0 through cyrius 6.7.22; NFC / NFD / NFKC / NFKD). Public API: NormalForm enum + str_normalize(s, form) + str_eq_normalized(a, b, form). All four forms shipped at v5.8.51 (canonical NFC/NFD) + v5.8.60 (compatibility NFKC/NFKD)."
@@ -1734,16 +1762,33 @@ lib/protobuf.cyr handles the proto3 WIRE format (the four wire types:
 0 varint, 1 fixed64, 2 length-delimited, 5 fixed32) — you supply the
 message shape:
 
-ENCODE: pb_write_varint / pb_write_zigzag (sint32/64) / pb_write_fixed64
-  / pb_write_fixed32 / pb_write_double (f64 → wire-1 fixed64) / pb_write_float
-  (f32 → wire-5 fixed32) / pb_write_len (length-delimited: string, bytes, an
-  embedded message). Each takes a field number + value and appends the
-  tag (field<<3 | wire_type) followed by the payload.
-DECODE: pb_read_tag -> (field, wire_type); pb_read_varint / pb_read_zigzag
-  / pb_read_fixed* / pb_read_double / pb_read_float / pb_read_len;
-  pb_skip_field to step over an unknown field by its wire type.
+ENCODE: pb_write_int / pb_write_bool / pb_write_sint (sint32/64, zigzag) /
+  pb_write_fixed64 / pb_write_fixed32 / pb_write_double (f64 → wire-1
+  fixed64) / pb_write_float (f32 → wire-5 fixed32) / pb_write_bytes /
+  pb_write_string / pb_write_message (an embedded message). Each takes the
+  string builder, a field number and a value, and appends the tag
+  (field<<3 | wire_type) followed by the payload; pb_write_varint(sb, v)
+  writes a bare varint.
+DECODE: pb_read_tag(buf, pos, end, &field, &wire_type), then pb_read_varint
+  (pb_unzigzag for a sint) / pb_read_fixed / pb_read_double / pb_read_float /
+  pb_read_bytes; pb_skip steps over an unknown field by its wire type. Each
+  answers the next position, or -1.
+  (These names corrected at 6.8.1: this entry gave pb_write_zigzag,
+  pb_write_len, pb_read_zigzag, pb_read_len and pb_skip_field, which lib/ has
+  not got.)
 
-`protobuf.tcyr` (49 asserts) is the reference. Use it for gRPC-shaped
+⛔ A LENGTH FROM THE MESSAGE IS THE SENDER'S (CYRIUS-2026-0061, P2; 6.2.17
+through 6.8.0, fixed in 6.8.1). pb_read_bytes checked only `dp + len > end`:
+a varint of 2^63 and up is negative and passed, so the next position went
+BACKWARDS and a decode loop over pb_skip never ended (eleven bytes from a
+peer), and 2^63 - 1 wrapped the sum and was handed out as a valid length. It
+refuses `len < 0 || len > end - dp` now, -1. Write every bound on a length
+you did not choose in that order: the sign, then `len > end - pos`, never
+`pos + len > end`. The same class in lib/ct.cyr: `ct_eq_bytes(a, b, n)` with a
+NEGATIVE n compared nothing and answered 1; it answers 0 since 6.8.1 (n = 0 is
+still 1).
+
+`tests/tcyr/formats/protobuf.tcyr` is the reference. Use it for gRPC-shaped
 payloads, AGNOS service IPC, or any length-prefixed binary protocol
 without pulling in a code generator. (CHANGELOG 6.2.17.)
 
@@ -1865,7 +1910,9 @@ THE ALLOCATOR (v6.4.65):
   register still named it, so a slot read the program's next allocation
   and a store to it (sigil's Poly1305 state) wrote into the program's
   memory. macOS, agnos and cx keep the main thread's slots in a static
-  array. Windows `thread_local_init` answers 0 when it cannot get a
+  array; from agnos 1.58.0 every other thread has a zeroed block of its own
+  there (6.8.1), and an older kernel still runs a thread's body inline on
+  that one array, saved and given back around it. Windows `thread_local_init` answers 0 when it cannot get a
   block (it answered 1, L-5). stdlib_state_survives_alloc_reset_v6719.
 
   ⚠ HISTORY (6.6.14 – 6.7.18): ON WINDOWS THAT BLOCK WAS HEAP, allocated
@@ -2041,7 +2088,7 @@ stdlib lane).
 
 [[entries]]
 name = "tls_module_contract_v6614"
-description = "lib/tls.cyr — the `tls_*` verbs over two backends: the native stack (TLS 1.2/1.3, client AND server, over sigil; the default) and libssl through fdlopen (opt-out). As of cyrius 6.6.14: libssl is MAIN-THREAD ONLY and refuses off it (`TLS_ERR_WRONG_THREAD`, -23); a native mTLS server verifies the client's chain to its OWN roots in TLS 1.2 and 1.3; a TLS write never raises SIGPIPE; native TLS runs over Winsock with a real deadline; Windows roots come from the CurrentUser ROOT store; no SNI for an IP literal; a failed connection stays failed on both backends. As of 6.6.15: native ECDHE on x25519 / P-256 / P-384 in both versions and both roles (`tls_native_set_groups`, HelloRetryRequest both ways, the 1.2 server's group and certificate-curve choice), every ephemeral key and shared secret zeroed at its last use (the ECDHE key zeroisation gap), and sigil 3.13.9's constant-time `ecdh_p256_*` / `ecdh_p384_*` and constant-time ECDSA signing (CYRIUS-2026-0023). As of 6.6.16: a CA's extendedKeyUsage binds the whole chain (CYRIUS-2026-0026); a TLS 1.3 Ed25519 signature must be exactly 64 bytes; libssl's session-cache mode really sets (SSL_CTX_ctrl); a failed libssl handshake stays failed; libssl-only verbs never touch a native ctx; an accepted socket is blocking on every target; a PEM private key (a server's, or a native client's own) is decoded once per process per distinct key text, not on every accept; plain-socket writes never raise SIGPIPE (CYRIUS-2026-0025). As of 6.7.22: an inactivity timeout and `tls_pending`, an unreadable clock is TLS_ERR_CLOCK, and a write the peer's reset refuses reports the alert it had sent. The authority is cyrius docs/development/lib-tls-contract.md"
+description = "lib/tls.cyr — the `tls_*` verbs over two backends: the native stack (TLS 1.2/1.3, client AND server, over sigil; the default) and libssl through fdlopen (opt-out). As of cyrius 6.6.14: libssl is MAIN-THREAD ONLY and refuses off it (`TLS_ERR_WRONG_THREAD`, -23); a native mTLS server verifies the client's chain to its OWN roots in TLS 1.2 and 1.3; a TLS write never raises SIGPIPE; native TLS runs over Winsock with a real deadline; Windows roots come from the CurrentUser ROOT store; no SNI for an IP literal; a failed connection stays failed on both backends. As of 6.6.15: native ECDHE on x25519 / P-256 / P-384 in both versions and both roles (`tls_native_set_groups`, HelloRetryRequest both ways, the 1.2 server's group and certificate-curve choice), every ephemeral key and shared secret zeroed at its last use (the ECDHE key zeroisation gap), and sigil 3.13.9's constant-time `ecdh_p256_*` / `ecdh_p384_*` and constant-time ECDSA signing (CYRIUS-2026-0023). As of 6.6.16: a CA's extendedKeyUsage binds the whole chain (CYRIUS-2026-0026); a TLS 1.3 Ed25519 signature must be exactly 64 bytes; libssl's session-cache mode really sets (SSL_CTX_ctrl); a failed libssl handshake stays failed; libssl-only verbs never touch a native ctx; an accepted socket is blocking on every target; a PEM private key (a server's, or a native client's own) is decoded once per process per distinct key text, not on every accept; plain-socket writes never raise SIGPIPE (CYRIUS-2026-0025). As of 6.7.22: an inactivity timeout and `tls_pending`, an unreadable clock is TLS_ERR_CLOCK, and a write the peer's reset refuses reports the alert it had sent. As of 6.8.1: a key that is not its certificate's is refused at the load, on both backends (`TLS_ERR_KEY_MISMATCH`, -25); an idle timeout counts what leaves the send queue, so it no longer ends an upload whose peer is reading; a DER key is decoded once per process too; the native stack's caches survive `alloc_reset()`; a malformed subjectAltName names no host. The authority is cyrius docs/development/lib-tls-contract.md"
 category = "cyrius"
 tags = ["stdlib", "tls", "tls_native", "libssl", "mtls", "trust-store", "sigpipe", "windows", "threads", "deadline", "ecdhe", "ecdh", "p-256", "p-384", "hrr", "zeroisation", "sigil", "pem", "eku", "session-cache", "eintr", "path-budget", "v6.6.13", "v6.6.14", "v6.6.15", "v6.6.16", "v6.7.16", "v6.7.19", "v6.7.22", "idle-timeout", "tls_pending", "TLS_ERR_CLOCK", "TLS_ERR_ALERT", "tls-1.2", "CYRIUS-2026-0037", "CYRIUS-2026-0052", "CYRIUS-2026-0060"]
 ---
@@ -2115,8 +2162,19 @@ INACTIVITY (6.7.22, TL-5; both backends). `tls_set_idle_timeout(ctx, ms)` ends a
 with `TLS_ERR_TIMEOUT` and starts again whenever bytes move; 0 clears it. The earlier of it and the deadline wins. It is
 NOT a deadline re-armed before each read: that caps a whole record of up to 16 KiB and cuts a slow live transfer. While
 either is set the socket's own SO_RCVTIMEO / SO_SNDTIMEO do not apply (a 200 ms one under a 1,500 ms deadline used to end
-at 1,502 ms). Bounded between calls only: a custom transport. Windows takes a 16 MiB send whole, so a slow reader there
-is not seen as progress. `tls_pending(ctx)` is the plaintext the TLS layer already holds, never the socket's queue:
+at 1,502 ms). Bounded between calls only: a custom transport.
+  WHAT IT COUNTS (6.8.1, on a socket). A read counts the bytes that ARRIVE: an answer that comes only after a long upload
+  needs a timeout longer than the peer takes to read it. A write counts the bytes that LEAVE, those the kernel takes and
+  those that go from the socket's send queue (Linux SIOCOUTQ, macOS SO_NWRITE, Windows 10 1703+ SIO_TCP_INFO; fewer than 64
+  bytes, and one more a minute, may be window probes and count as none). Through 6.8.0 a write ended when the socket was
+  unwritable for the timeout, which Linux says until a third of the send buffer is free: an 8 MiB `tls_write` to a peer
+  that read 16 KiB every 4 ms failed at 159 ms. A silent peer now ends the write ONE TO TWO timeouts after the last byte
+  moved (it was about one): set `tls_set_deadline` too for a hard limit. A receiver opens its window in steps, so one so
+  slow that a step outlasts the timeout still counts as silent. The wait adds `ioctl` on Linux and `getsockopt` on macOS: a
+  seccomp filter that kills must allow it. Where the system does not answer (wine, an older Windows), the old rule holds.
+  libssl: a wait after a long SSL call ends at the deadline, and a periodic signal no longer counts against the peer.
+  Row: tests/tcyr/crossos/tls_native_idle_write.tcyr.
+`tls_pending(ctx)` is the plaintext the TLS layer already holds, never the socket's queue:
 above 0 read first (the socket may not become readable again), at 0 wait for the socket. On libssl it is `SSL_pending`,
 or `TLS_ERR_NOT_IMPLEMENTED` without it. On a bare native ctx: `tls_native_set_idle_timeout`, `tls_native_pending`.
 
@@ -2151,7 +2209,10 @@ SERVER IDENTITY (the client side). The host is classified once, for both backend
 SANs by OpenSSL's rules: a wildcard is `*.` plus two or more LDH labels, and its star is ONE
 non-empty LDH label; any other dNSName (`*.com`, `*.example.com.`, `f*.example.com`) is compared
 literally — native took any `*.` as a wildcard until 6.6.14 (CYRIUS-2026-0022). No CN fallback, no
-public-suffix list (`*.co.uk` matches `a.co.uk` on both). `0`, `""`, `[::1]`, `fe80::1%eth0` and
+public-suffix list (`*.co.uk` matches `a.co.uk` on both). A MALFORMED subjectAltName names no host (6.8.1, a6): the
+certificate then matches nothing, not even a name that stands whole before the damage (`TLS_ERR_CERT_HOSTNAME_MISMATCH`).
+Through 6.8.0 native checked each length against the end of the CERTIFICATE, so a list that claimed too much was read on
+into the next extension and a name there matched (only a CA the program trusts can sign one: a bug, no ledger id). `0`, `""`, `[::1]`, `fe80::1%eth0` and
 a host starting with `.` have NO identity and are refused while verifying. SNI is sent for a DNS
 name only, never an IP literal (RFC 6066 §3; native since 6.6.14).
 
@@ -2171,6 +2232,22 @@ a pin belongs after the handshake). `tls_get_peer_spki_der(ctx, …)` on a serve
 CLIENT's key once the handshake completed — 0 before then, and 0 if it failed after the chain
 verified — and keeps it through a later connection error.
 
+THE KEY MUST BE THE CERTIFICATE'S (6.8.1; both backends; a4, an agent default). The two are compared when they are loaded:
+`TLS_ERR_KEY_MISMATCH` (-25) from `tls_native_server_load_creds`, and from whichever of `tls_native_set_client_cert` /
+`tls_native_set_client_key` completes the pair; `tls_accept*` and the second `tls_ctx_use_*_file` answer 0. Native compares
+the whole public key, and logs one WARN once `sigil_observability_enable()` was called; libssl asks
+`SSL_CTX_check_private_key`. Through 6.8.0 native took any key it could read: a server accepted, failed EVERY handshake
+and logged nothing; a client connected over TLS 1.3 and met the refusal at its first read.
+  - A server that wants to know before it listens asks once, and derives the public key ahead of the first accept (before a
+    fork, or every child derives it again):
+      tls_native_server_load_creds(tls_native_new_server(cert, cert_len, key, key_len))   # 0, or the code
+  - To replace a client's pair on one handle load the new certificate FIRST, then its key: that order works on both.
+  - ⚠ A hook that ignores the 0 connects with no certificate.
+  - An ECDSA key of 0, or not below its curve's order, is `TLS_ERR_KEY_UNSUPPORTED`.
+  - ⚠ sigil numbers the curves twice: 2 is `SIG_PRIVKEY_ECDSA_P256` for a key and `X509_CURVE_P384` for a certificate.
+    Never compare the two as numbers.
+  Rows: tests/tcyr/crossos/tls_native_key_pair.tcyr, tests/tcyr/crypto/tls_libssl_key_pair.tcyr.
+
 CLIENT CERTIFICATES ON A CLIENT. `tls_ctx_use_certificate_file` / `_private_key_file` (client ctx
 only) read the whole file, at most `TLS_CREDFILE_MAX` (1 MiB), from the ctx's allocator; a larger
 file is refused (0), never truncated (until 6.6.14: a 64 KiB global-heap buffer per call, and a
@@ -2183,10 +2260,17 @@ native client's own key (`tls_native_set_client_key`, `tls_ctx_use_private_key_f
 or PEM: `-----BEGIN PRIVATE KEY-----` PKCS#8, or `-----BEGIN EC PRIVATE KEY-----` SEC1, for
 Ed25519, P-256 or P-384. RSA is refused (TLS_ERR_KEY_UNSUPPORTED): the native stack signs with no
 RSA key. libssl takes DER only.
-A PEM key is decoded once per process per distinct key TEXT. The decode and a copy of the text
-stay on the global heap, never in the accept's arena, and every later load of the same text
-copies the cached answer into the ctx at 0 B of global heap. At most 32 texts are kept; a further
-text decodes on every load, as all PEM keys did through 6.6.15. Through 6.6.15 every accept kept
+A key is decoded once per process per distinct key: PEM since 6.6.16, DER since 6.8.1 (a DER key was parsed on every
+accept). Its public key, which every load compares with the certificate's, is derived then too. All of it and a copy of
+the key's bytes stay on the FREELIST for the life of the process, never in the accept's arena, and every later load of
+the same bytes costs 0 B and no elliptic-curve work. ⚠ So a key a program has loaded, one refused as another
+certificate's included, is in its memory until it exits: `tls_close` zeroes the ctx's own copy, and nothing clears the
+cache. At most 32 keys are kept; a further one is decoded on every load.
+THE CACHES SURVIVE `alloc_reset()` (6.8.1): the system roots, a Windows store's trust policy and the decoded keys were on
+the global heap through 6.8.0, so the next connect after a reset crashed, and the next accept or key load crashed or never
+returned. A first load that is refused memory is `TLS_ERR_OOM` (-11) and is not remembered as a bad key or a missing root.
+Rows: tests/tcyr/crossos/tls_native_caches_survive_alloc_reset.tcyr and its `_poison` twin.
+Through 6.6.15 every accept kept
 `pem_len` bytes of global heap, a decoded copy of the key, even with `tls_accept_alloc_in` +
 `reset_via`: 120 B per request for a 119-byte Ed25519 key (sandhi 1.10.7). A refused PEM key gets
 the same error at the same point: TLS_ERR_KEY_UNSUPPORTED from `tls_native_server_load_creds`, so
@@ -2368,6 +2452,12 @@ before any lookup (`_tn_ch_ext_walk`):
     the 1.3 server (D83); an EMPTY 1.3 list is decode_error (it does not frame).
 Well-formed hellos (OpenSSL's `s_client`, the native client's) are unchanged — the OpenSSL interop gate did not move. A
 peer that sends one of these shapes now fails the native handshake with that alert: the fix is on the peer.
+6.8.1: the server's CERTIFICATE message frames exactly in the 1.3 client (an empty request context, a list that holds an
+entry and fills the message, each entry one certificate and an extension block), else `TLS_ERR_BAD_HANDSHAKE`; an extension
+in an entry nobody asked for is `TLS_ERR_HANDSHAKE_FAILED`. A P-384 CertificateVerify is taken only as strict DER
+(`TLS_ERR_AUTHN`). A certificate with an RSA key under 2,048 bits no longer parses (sigil 3.16.0; it was 1,017): such a
+server is `TLS_ERR_CERT_INVALID`, such a root in a bundle is left out. sigil 3.16.0 refuses a time below 1; cyrius's own 0 for
+"unchecked" stays and is translated to `X509_TIME_UNCHECKED` (a5).
 SECURITY: CYRIUS-2026-0037 (P3, recorded at the 6.7.16 close, FIXED in 6.7.17) — through 6.7.16 the native TLS 1.3
 server checked each ClientHello key_share against supported_groups by a linear scan (`_tn_sg_has`), so a network
 peer's 16 KB hello of 1,610 one-byte shares on groups at the end of a 4,025-group list cost the server ~24 ms of CPU
@@ -2459,7 +2549,26 @@ x86 macOS (`lib/thread_macos.cyr`): raw `bsdthread_register` / `bsdthread_create
 behind the gs base (machdep call 3), which the kernel restores on every switch; a program that never
 creates a thread never touches gs. `thread_join` / `thread_is_done` / `thread_create_detached` and the
 `__ulock`-parked blocking channel are shared with arm64. Test the CAPABILITY, not the OS: gate a
-pool on `CHAN_BLOCKING` / `THREADS_CONCURRENT`, not on `CYRIUS_TARGET_LINUX` (agnos is still serial).
+pool on `CHAN_BLOCKING` / `THREADS_CONCURRENT`, not on `CYRIUS_TARGET_LINUX`: on agnos the answer depends on the KERNEL.
+
+AGNOS THREADS ARE REAL FROM AGNOS 1.58.0 (6.8.1; a8 — released kernels under qemu, no physical machine was run). There
+`thread_create` / `thread_join`, the mutex, the blocking channel and the thread-local slots are what they are on Linux; on
+an older kernel the SAME binary runs each body inline inside `thread_create`, as before. So both constants are VARIABLES
+there, set at start: test them at run time, never fold them into an `#if`.
+  - ⚠ A program that shared data between threads with no lock worked there by accident. It races now.
+  - The machine has 48 slots for ALL processes and threads. `thread_create` answers 0 when none is free, far sooner than on
+    Linux: run with the threads you got, and cap a pool whose default is large.
+  - A stack is `THREAD_STACK_SIZE`, 512 KB (Linux: 2 MB), of real memory and with NO guard page. An overrun writes into the
+    stack below it; it is found when the body returns, and the program says so and exits 70. Set the variable before the first
+    thread if one needs more.
+  - `sys_exit` ends the process from any thread; the raw `syscall(60, r)` is not exit on agnos.
+  - Under them: `sys_thread_create`, `sys_thread_exit`, `sys_futex`, `sys_thread_self` (lib/syscalls_x86_64_agnos.cyr).
+    `sys_futex`'s arguments are not in Linux's order.
+  - sankoch is safe under them from 2.10.4 on, the version 6.8.1 vendors (dependencies.cyml).
+  - A body that has finished is not a thread that has ended: the slot and the stack are free only when the tid word reads 0.
+    A program that starts detached threads in batches counts those.
+  - agnos maps memory 2 MB at a time, whatever length is asked: 512 mappings of a page each are 1 GB.
+  Gate: tests/gates/platform/agnos_threads.sh.
 
     if (async_await_readable_ms(sfd, 100) == 1) { /* accept / read now */ }   # 0 = timeout / EINTR / not open
 
@@ -2468,8 +2577,9 @@ only, any other HANDLE answers 0 at once; agnos since 6.7.22 one `epoll_wait`#21
 which takes nothing from the fd and keeps the bound on a channel end, a signalfd and a timerfd too (each
 answered 1 at once) — an older kernel has the 6.6.19 path, a readiness STASH in the socket adapter (it
 pre-accepts a pending conn or peeks one byte, handed back by the next accept / read), polled with a
-1→32 ms sleep backoff. A pipe / file / keyboard fd answers 1 at once on every agnos kernel: its read IS the
-wait, and no bound applies. A cooperative server
+1→32 ms sleep backoff. A file or the keyboard answers 1 at once on every agnos kernel, and so does a pipe before
+1.58.0: its read IS the wait, and no bound applies. From 1.58.0 a pipe end keeps the bound too, 0 when the time passed
+(6.8.1). A cooperative server
 that does non-blocking accept → EAGAIN → `async_await_readable(sfd)` no longer spins at 100 % CPU on
 macOS, Windows or agnos. CHANGELOG [6.6.19] (Threads / async).
 
@@ -2522,15 +2632,15 @@ LIB-14, LIB-14r; [6.7.19] L-2, T-3, G-3.
 
 [[entries]]
 name = "epoll_event_readers_v6712"
-description = "6.7.12 (LIB-5): `epoll_event_events(ev)`, `epoll_event_data(ev)` and `const EPOLL_EVENT_SIZE` (12 on x86_64 Linux and x86-macOS, 16 on aarch64) sit beside `epoll_event_new` in each syscall peer. Walk a `sys_epoll_wait` array by EPOLL_EVENT_SIZE — x86_64's `struct epoll_event` is packed, and lib/async.cyr's 16-byte stride read every event after the first 4, 8, … bytes off. 6.7.14 (LIB-4) adds the writer, `epoll_event_set(ev, events, data)`, for a buffer the caller owns: write with it, read with the readers, never a hand-gated offset pair."
+description = "6.7.12 (LIB-5): `epoll_event_events(ev)`, `epoll_event_data(ev)` and `const EPOLL_EVENT_SIZE` (12 on x86_64 Linux and x86-macOS, 16 on aarch64 and riscv64) sit beside `epoll_event_new` in each syscall peer. Walk a `sys_epoll_wait` array by EPOLL_EVENT_SIZE — x86_64's `struct epoll_event` is packed, and lib/async.cyr's 16-byte stride read every event after the first 4, 8, … bytes off. 6.7.14 (LIB-4) adds the writer, `epoll_event_set(ev, events, data)`, for a buffer the caller owns: write with it, read with the readers, never a hand-gated offset pair."
 category = "cyrius"
 tags = ["v6.7.12", "v6.7.14", "epoll", "epoll_event", "epoll_event_set", "EPOLL_EVENT_SIZE", "async", "reactor", "syscall peers", "const", "packed"]
 ---
 THE READERS AND THE WRITER. Each syscall peer carries, beside `epoll_event_new`:
 
     epoll_event_events(ev)     # the u32 events mask
-    epoll_event_data(ev)       # the u64 data word (x86_64: at +4; aarch64: at +8)
-    const EPOLL_EVENT_SIZE     # 12 on x86_64 Linux and x86-macOS, 16 on aarch64
+    epoll_event_data(ev)       # the u64 data word (x86_64: at +4; aarch64, riscv64: at +8)
+    const EPOLL_EVENT_SIZE     # 12 on x86_64 Linux and x86-macOS, 16 on aarch64 and riscv64 (6.8.1)
     epoll_event_set(ev, events, data)   # 6.7.14 (LIB-4): fills a buffer the caller owns
                                         # (a stack `var ev[16]`, at least EPOLL_EVENT_SIZE):
                                         # events at 0, data at the peer's offset; returns ev
@@ -2560,7 +2670,10 @@ read it with `load32(rec)` and `load64(rec + 4)`; its data is the target itself,
 peer has `sys_epoll_wait(epfd, events, max, timeout)` with Linux's four arguments (a3, an agent default; the old
 three-argument call stops compiling) and `sys_epoll_set(epfd, target, events)`, where a TCP target is `EP_TCP | id` and
 an `events` of 0 deletes the watch. `sys_epoll_ctl` keeps three arguments there, and its op 2 clears EVERY watch: never
-map `EPOLL_CTL_DEL` to it. For one fd use `fd_wait_ready` (waits_with_a_deadline_v6721).
+map `EPOLL_CTL_DEL` to it. Since 6.8.1, on agnos 1.58.0+, a pipe end can be watched, and the raw keys as the target
+`EP_KEYS` (0x20000), which is no fd: `sys_epoll_set(ep, EP_KEYS, EPOLLIN)`, then `sys_kbscan`; for lines call
+`sys_read_nb(0, buf, n)` at each event. The console's own fd cannot be watched. A watch names the fd, not what is behind it:
+delete it before you close the fd. For one fd use `fd_wait_ready` (waits_with_a_deadline_v6721).
 
 [[entries]]
 name = "memcpy_memmove_memset_v6719"
@@ -2681,8 +2794,8 @@ with no library taking an Allocator. Scopes nest 16 deep. `alloc_reset()` still 
 arena would recurse until the stack overflows. The state is the peer lib/alloc_scope.cyr, which lib/alloc.cyr and each
 per-target backend include. THREADS (D7): the scope is ONE process-wide word, so once the program has started a thread
 `alloc_push` is refused, and a scope already open when the first thread starts stops routing for every thread, main
-included (one-way: joining every thread does not re-enable it). On cx / agnos (no concurrent threads) scopes always
-route.
+included (one-way: joining every thread does not re-enable it). On cx, which has no threads, scopes always route; agnos
+follows the rule like the rest, on a kernel that runs the body inline too (corrected at 6.8.1).
 
 What a scope CAPTURES — everything allocated while it is open:
   - a container made OUTSIDE the scope and grown inside it gets its new buffer from the scope, and dangles after the
@@ -2736,7 +2849,7 @@ alloc_push_routes_every_allocation_while_open_v6719. CHANGELOG [6.7.19] (the all
 
 [[entries]]
 name = "stdlib_state_survives_alloc_reset_v6719"
-description = "Since cyrius 6.7.19 the stdlib's own process-lifetime state survives `alloc_reset()`: getenv's environment block, the args blob, the thread-local slot blocks and a live thread's own memory are private mappings (or a never-freed slab, or the thread's stack mapping), and since 6.7.22 a channel is a freelist block and lib/regex.cyr keeps no memo at all. cx has no mapping: there the environment block stays heap and is taken again when the allocator's reset count moved. Every pointer the PROGRAM holds — a getenv copy included — is still the reset's"
+description = "Since cyrius 6.7.19 the stdlib's own process-lifetime state survives `alloc_reset()`: getenv's environment block, the args blob, the thread-local slot blocks and a live thread's own memory are private mappings (or a never-freed slab, or the thread's stack mapping), and since 6.7.22 a channel is a freelist block and lib/regex.cyr keeps no memo at all. 6.8.1 closed the rest: native TLS's roots and decoded keys, the list of processes a time limit ends, `dynlib_open`'s handles, the passwd / group / shadow files, Windows' system directory, and six folds. cx has no mapping: there the environment block stays heap and is taken again when the allocator's reset count moved. Every pointer the PROGRAM holds — a getenv copy included — is still the reset's"
 category = "cyrius"
 tags = ["stdlib", "alloc_reset", "getenv", "env_block", "args", "thread_local", "thread", "regex", "mmap", "cx", "agnos", "_alloc_unscoped", "v6.7.19"]
 ---
@@ -2760,6 +2873,19 @@ done word the kernel or a thread sets) writes into the program's memory, silentl
     a channel (6.7.22)                     one lib/freelist.cyr block, released by      cx: heap, so a reset takes
                                            `chan_free` alone                            it, and `chan_free` keeps it
 
+    STATE (6.8.1)                          NOW                                          WHAT A RESET DID THROUGH 6.8.0
+    native TLS's roots and decoded keys    freelist                                     a crash, or a load that never ended
+    the processes a time limit ends        a mapping for each kill                      pids written over the program's data,
+                                                                                        then read back and killed
+    `dynlib_open`'s handles, the block     private mappings                             a handle that found nothing, or
+    behind %fs, libc's empty environ                                                    another library's
+    the passwd / group / shadow files      `_io_keep`: a mapping; cx and agnos read     lookups parsed the program's data
+                                           again after a reset
+    Windows' system directory              static                                       `exec_cmd` failed, or started what
+                                                                                        the program had stored there
+    in the folds: patra, yukti, mabda,     mappings, or the global heap under           per fold: dependencies.cyml
+    sankoch, sandhi, yantra                `_alloc_unscoped`
+
 The best process-lifetime memo is none: put the buffers in the object they serve, as regex does now.
 Each mapping is still bounded by ALLOC_MAX (so `ALLOC_MAX = 0` still refuses it and a later call retries). cx's
 cyr_mmap refuses (cxvm would hand back a host address) and agnos's answers -1, so a mapping-based fix needs a heap arm
@@ -2779,7 +2905,12 @@ include lib/mmap.cyr since 6.7.19: a program's own `cyr_mmap`, `cyr_munmap`, `cy
 same count — or a conflicting `MAP_ANONYMOUS` — replaces the stdlib's for every caller (measured: getenv then answered
 0). Prefix your helpers; under `--strict` (D6) the same-signature case is an error naming both files.
 
-THE SAME CLASS IN FOLDS (closed at cyrius 6.7.20): niyama 1.2.2's engines keep their scratch off the reset heap
+⚠ A SCOPE'S RESET IS THE QUIET FORM. A library that keeps an `alloc()` block in a global is wrong under
+`alloc_push(..)` + `reset_via(..)` as well, and there nothing is zeroed and `alloc_used()` does not move, so a test that only
+calls `alloc_reset()`, or watches the heap, passes. Test both: tests/tcyr/crossos/folds_outlive_alloc_reset.tcyr and
+sankoch_outlives_an_alloc_scope.tcyr are the shape.
+
+THE SAME CLASS IN FOLDS (niyama and yantra's registry at cyrius 6.7.20, the other six at 6.8.1): niyama 1.2.2's engines keep their scratch off the reset heap
 (niyama_regex), and an `alloc_reset()` empties yantra 1.3.1's session registry.
 KEEP YOUR OWN MEMO in static storage, a private mapping (`mmap_anon`), the thread's own stack mapping or a never-freed
 slab; where no mapping exists, on the heap with the allocator's reset count compared.
@@ -2946,8 +3077,9 @@ deadline; a past one is a trylock) on every target.
 
 ONE FD. `fd_wait_ready(fd, want_write, ms)`: 1 ready (an error or a hang-up included), 0 the time passed, a negative
 errno otherwise; it takes nothing from the fd. On agnos it was -38 for every fd through 6.7.21; on a 1.57.18+ kernel it
-answers 1 / 0 / -4 for a socket, a channel end, a signalfd or a timerfd, -9 for an fd agnos cannot watch (a pipe, a file,
-the console: their reads block, so the read is the wait) and -12 with no epoll instance (its first wait opens one, which
+answers 1 / 0 / -4 for a socket, a channel end, a signalfd, a timerfd or (agnos 1.58.0+, 6.8.1) a pipe end, -9 for an fd
+agnos cannot watch (a file, the console, an older kernel's pipe: their reads block, so the read is the wait; `EP_KEYS` too,
+which is no fd) and -12 with no epoll instance (its first wait opens one, which
 keeps one of the process's 32 fds). An older kernel is still -38. A connection's inactivity bound under TLS is
 `tls_set_idle_timeout` (tls_module_contract_v6614); a name lookup's is `net_resolve_ipv4_ms`
 (net_name_lookups_and_resolver_files_v6722).
@@ -3143,3 +3275,143 @@ for -5 .. 15, and for an f32 -6 .. 12; `{}` always. `NaN` is never signed, and -
 Rows: tests/tcyr/crossos/float_text_fixed.tcyr, float_text_shortest.tcyr, tests/tcyr/text/float_text_bounds.tcyr,
 float_text_vectors.tcyr; tests/gates/stdlib/float_text_rustc_oracle.sh, float_shortest_rustc_oracle.sh.
 CHANGELOG [6.7.23] FT-3, FT-5.
+
+[[entries]]
+name = "riscv64_linux_peer_v681"
+description = "lib/syscalls_riscv64_linux.cyr (cyrius 6.8.1), the riscv64 Linux syscall peer: every `SYS_*` is 1000 + the kernel's number, a number under 1000 is x86_64's and is translated; what the kernel itself reads (a seccomp filter) needs the 1000 taken off. Which stdlib modules compile for riscv64 and which wait for 6.8.2 (floats, u128, sakshi's missing arm), and how to end an architecture ladder so that the next architecture stops the build instead of getting nothing"
+category = "cyrius"
+tags = ["stdlib", "riscv64", "syscalls", "seccomp", "atomics", "fence", "ifdef", "ladder", "CYRIUS_ARCH_RISCV64", "v6.8.1"]
+---
+Write `include "lib/syscalls.cyr"` and the names, as on every target. What is riscv64's own:
+
+NUMBERS. Under 1000 a number is x86_64's, and the compiler translates it; `1000 + N` is riscv64's own N. So no number means
+two things there, and the aarch64 trap (a native number that is another call's x86_64 number) does not exist. Every `SYS_*`
+of the peer is 1000 + the kernel's (`SYS_WRITE` is 1064), but three keep x86_64's, because the call that serves them takes
+other arguments: `SYS_RENAMEAT` (264, renameat2), `SYS_POLL` (ppoll), `SYS_EPOLL_WAIT` (epoll_pwait). An x86_64 number with
+no riscv64 row answers -38 and, written as a literal, warns:
+    warning:<source>:1:1: syscall 13 is x86_64's `rt_sigaction`, which is not translated for riscv64: the call answers
+    -ENOSYS. Write 1134, riscv64's own ...
+
+⛔ WHERE THE KERNEL READS THE NUMBER, TAKE THE 1000 OFF. A seccomp filter compares `seccomp_data.nr`, the kernel's number: one
+built from `SYS_IOCTL` as it stands matches nothing on riscv64 and ALLOWS what it was to refuse. It fails open, silently.
+
+    var nr = SYS_IOCTL;
+    #ifdef CYRIUS_ARCH_RISCV64
+    nr = SYS_IOCTL - 1000;
+    #endif
+
+LAYOUTS are the generic kernel's: `STAT_*` and `epoll_event` (16 bytes, data at +8) as on aarch64, but the `O_*` flags as on
+x86_64: `O_DIRECTORY` is 65536 and `O_DIRECT` 16384, the reverse of aarch64's use of 16384. `struct sigaction` has no
+restorer, so its mask is the third word, at +16. An `#ifdef CYRIUS_ARCH_AARCH64 .. #else` that means "x86_64" is wrong twice
+here.
+
+ORDER. riscv64 is weakly ordered and has no load-acquire instruction: `atomic_load_acquire` is `ld` + `fence r, rw`,
+`atomic_store_release` `fence rw, w` + `sd`. A plain `store64` that publishes something is as wrong as on aarch64, and an
+emulator may never show it. Threads, `mutex_*`, thread-local slots and `dl_setjmp` have their arms.
+
+WHAT COMPILES AT 6.8.1 (each module included alone, run by hand). Yes: syscalls, alloc, freelist, string, str, vec, hashmap,
+fmt, io, fs, process, thread, sync, async, net, http, chrono, math, regex, pwd, grp, shadow, pam, protobuf, dynlib (its
+loader declines off x86_64), ct, and of the folds sankoch, niyama and ganita: a module's float fns stop a program that
+CALLS them, not one that includes them. No:
+  - what includes lib/sakshi.cyr, which has no riscv64 arm: log, tls, sigil, vani, patra, yukti, mabda, yantra, sandhi, ws_server
+    stop at `undefined variable '_SK_SYS_WRITE'`;
+  - bayan, and ws which includes it, at `the riscv64 backend cannot compile this yet: EW128_ACCI is not written` (u128).
+  Both are 6.8.2's. The compiler's side: tooling.cyml `compiler_binaries`, `cycc_riscv64`.
+
+END AN ARCHITECTURE LADDER. An arm for `CYRIUS_ARCH_X86` beside one for `CYRIUS_ARCH_AARCH64` gives every other architecture
+NOTHING, and the build succeeds. 63 of the stdlib's 77 ladders were so: a lock that locked nothing, `atomic_cas` answering 0
+for ever, `fncall0` to `fncall8` calling nothing. Either write `#ifndef CYRIUS_ARCH_X86` where the arm means "not x86", or
+end the ladder:
+
+    #else
+    #ifndef CYRIUS_TARGET_CX            # cx bytecode defines neither architecture
+    #assert 0 == 1, "cpu_relax has no arm for this architecture";
+    #endif
+    #endif
+
+`cyrius run programs/dev/stdlib_inventory.cyr --gaps` lists the ladders a third architecture falls through, and
+tests/gates/platform/arch_ladders_fail_closed.sh keeps the list empty. The numbers and layouts are held to the kernel's own
+tables by syscall_peer_kernel_agreement.sh and riscv64_peer_calls.sh (tests/gates/platform/). Guide: the syscall rules, rule
+8. CHANGELOG [6.8.1].
+
+[[entries]]
+name = "every_sys_wrapper_on_windows_v681"
+description = "Since cyrius 6.8.1 lib/syscalls_windows.cyr has every `sys_*` wrapper Linux and macOS have (46 more), so a program that merely reaches one builds: `sys_clock_gettime` is real, the other 45 answer -38 and touch nothing, never 0. `sys_readlink` alone stays undefined, on purpose. What that asks of a program with a shim of its own, and of a loop that waited in one of them"
+category = "cyrius"
+tags = ["stdlib", "windows", "pe", "syscalls", "ENOSYS", "sys_recvmsg", "sys_clock_gettime", "duplicate fn", "v6.8.1"]
+---
+Through 6.8.0 a program that reached `sys_recvmsg`, `sys_fstat` or `sys_getuid` was refused for Windows (`reachable undefined
+function(s)`), whatever it did about the answer. Now each wrapper is there with its twins' parameters and return type:
+
+  - `sys_clock_gettime(clk, ts)` is REAL: Linux's ids 0 and 5 are the wall clock, 1, 4, 6 and 7 the monotonic one
+    (`sys_qpc_ns`); any other id is -22, a null `ts` -14.
+  - The other 45 answer -38 (-ENOSYS) and write nothing. Never 0: a caller must not read a uid of 0 as root, nor a mask, a
+    file mode or a sandbox that was never set as set. Test `< 0`. ⚠ One that WAITS elsewhere (`sys_pause`, `sys_epoll_wait`)
+    comes back at once: a loop around it that does not test spins.
+  - The at-family (`sys_openat` and the like) declines whole, `AT_FDCWD` included. The calls by path are real: `sys_open`,
+    `sys_mkdir`, `sys_unlink`, `sys_rmdir`, `sys_rename`. To accept, `sock_accept` (lib/net.cyr).
+  - `sys_readlink` is still undefined there: a program that needs a link's text must say what it does without one. It is what
+    keeps cyrius-lsp off Windows.
+  - NOT there: the peers' helpers without the prefix (`is_err`, `err_code`, `sigset_*`, `epoll_event_*`, `timerspec_new`) and
+    the constants these calls take (`EPOLLIN`, `SIG_BLOCK`): names a Windows program may have for something of its own.
+
+A SHIM OF YOUR OWN for one of the 46 now gets a `duplicate fn` warning. The LAST definition wins, everywhere: after
+`include "lib/syscalls.cyr"` yours still answers, before it the library's -38 does. With another parameter count or return
+type it can stop compiling. Remove it, or give it a name of your own.
+Gate: tests/gates/platform/peer_wrapper_census.sh (a wrapper one peer grows and this one lacks is red); row
+tests/tcyr/crossos/peer_wrappers_every_target.tcyr. CHANGELOG [6.8.1].
+
+[[entries]]
+name = "command_time_limits_and_what_a_kill_ends_v681"
+description = "lib/process.cyr's time limit (`proc_set_timeout_ms`) and `proc_kill_tree` since cyrius 6.8.1: each kill keeps its own list of processes off the heap, finds what the command started after its SIGTERM, and on Linux ends everything still in the command's process group; -2 only for the capture that was cut. What stays out of reach (`setsid`; lib/regression.cyr's and lib/async.cyr's children), and `fork_safe` under `async_timeout` / `fork_with_pre_exec`"
+category = "cyrius"
+tags = ["stdlib", "process", "proc_set_timeout_ms", "proc_kill_tree", "timeout", "process group", "setsid", "alloc_reset", "fork_safe", "async", "regression", "v6.8.1"]
+---
+A command that passes its limit gets a SIGTERM, a grace, then a SIGKILL, its descendants with it. Since 6.8.1:
+
+  - EACH KILL HAS A LIST OF ITS OWN, a private mapping (a7). It was one heap block kept for life: after `alloc_reset()`, or the
+    reset of the scope the first kill ran in, the next kill wrote pids over the program's data and read back whatever another
+    thread had stored there as pids to end, unrelated processes of the same user among them. And two threads whose limits ran
+    out together overwrote each other's list, so half of the grandchildren lived on.
+  - WHAT THE COMMAND STARTED AFTER ITS SIGTERM is ended too (a shell whose trap runs a program, the next `sleep` of its loop):
+    just before the SIGKILL each listed process is stopped and its children read again.
+  - ON LINUX, AS ON macOS, THE WHOLE PROCESS GROUP GOES: what the command leaves behind when it exits, and a process whose
+    parent had already gone, which /proc lists under nobody. ⚠ So a helper a command leaves in its group no longer outlives
+    the limit. One that must is started with `setsid`, which takes it out of the group.
+  - NOT REACHED: a process that called `setsid` and whose parent has exited; and, since lib/regression.cyr's timed verbs and
+    `async_run_process` make no group on Linux (a14: the child keeps the terminal), any orphan of THEIR children.
+  - A CAPTURE SAYS -2 only when its own limit cut it. The reason was one global, so with two threads capturing a command
+    that exited 0 could be reported as -2.
+  - `proc_kill_tree(pid, &st)` answers -1 and signals nobody for a pid below 2 or past 0x7FFFFFFF: kill(2) reads the low 32
+    bits, so 4294967295 is -1 there, every process of this user, and 4294967296 the caller's own group. A failed fork's
+    negative errno is no pid either: test before you signal.
+  - `async_timeout` and `fork_with_pre_exec` fork with `fork_safe()` (alloc_scopes_and_fork_safe_v6719): in a threaded program
+    the child hung when another thread was allocating at the fork.
+Rows: tests/tcyr/crossos/process_tree_survives_alloc_reset.tcyr, deadline_ends_late_child.tcyr,
+process_capture_deadline_per_call.tcyr. CHANGELOG [6.8.1].
+
+[[entries]]
+name = "dynlib_handles_and_relocations_v681"
+description = "lib/dynlib.cyr's loader (x86_64 Linux) since cyrius 6.8.1: a handle is good from `dynlib_open` to the `dynlib_close` that matches it, whatever the heap does; opening again counts; every dependency is loaded; packed relative (DT_RELR) and thread-local relocations are applied, so `dynlib_init` now RUNS initialisers it used to skip; `dynlib_sym` of a thread-local answers the calling thread's copy. No lock: one thread at a time opens and closes"
+category = "cyrius"
+tags = ["stdlib", "dynlib", "dynlib_open", "dynlib_close", "dynlib_init", "DT_RELR", "TLSDESC", "alloc_reset", "elf", "v6.8.1"]
+---
+    var h = dynlib_open("/usr/lib/libz.so.1");      # 0 on failure; dynlib_open_r says why
+    var f = dynlib_sym(h, "zlibVersion");           # an address, or 0
+    dynlib_close(h);                                # undoes ONE open
+
+  - A HANDLE is a mapping of its own (a7), so `alloc_reset()` and a scope's reset leave it alone. Through 6.8.0 it was heap:
+    after a reset an open answered a handle that found nothing, or another library's, the next library's imports were looked
+    up through dead ones, and libc wrote errno into the program's data.
+  - OPENING AGAIN gives the same handle and counts. The close that matches the first open unmaps the library, unless another
+    loaded one uses it; open, close and open again crashed. ⚠ A program that opens twice and closes once keeps it mapped.
+    Libraries are known by name, with no limit of 16.
+  - EVERY DEPENDENCY is loaded (it stopped after 8), a library linked at an address other than 0 is relocated, and an object
+    with nothing to load is refused (0).
+  - RELOCATIONS: DT_RELR (what glibc is built with since 2.36) and the thread-local ones are applied. ⚠ So `dynlib_init(h)`
+    now RUNS the initialisers of such a library, with argc, argv and envp; they were skipped without a word.
+  - THREAD-LOCALS: `dynlib_sym` answers the calling thread's copy. All libraries' blocks share 64 KiB.
+  - NO LOCK: one thread at a time opens and closes, and none calls `dynlib_bootstrap_tls` meanwhile.
+  - Off x86_64 Linux `dynlib_open` declines, riscv64 included. A library that needs glibc's threads is
+    lib/fdlopen.cyr's, not this one's: gotchas `libssl_needs_fdlopen_not_dynlib_open`.
+Row: tests/tcyr/crossos/dynlib_survives_alloc_reset.tcyr. CHANGELOG [6.8.1].

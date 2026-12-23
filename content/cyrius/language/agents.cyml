@@ -66,6 +66,11 @@
 # 0a184b4fc): the asm rule (no float register lasts between two blocks — the float register
 # class holds float locals in xmm6 – xmm15 / v16 – v31; Win64's nonvolatile registers, a15); the stdlib names an include
 # brings (lib/fatal.cyr's `_fatal_exit`); the exit rules (a raw `syscall(60, ..)` is no exit on agnos; `yantra_exit`, a8).
+# At 6.8.1 (counts derived on l681-int, 2026-12-23): two new rules, AN ARCHITECTURE LADDER ENDS and A GENERIC NOTHING
+# CALLS IS CHECKED (D4); the redeclaration rule (what an initializer reads — D3); the names an include brings (async,
+# callback, the 46 `sys_*` on Windows); memory (a library global over `alloc()` memory); `/` and `%` by zero; the asm
+# rule (`param_load` counts parameters); `#ifdef` (CYRIUS_ARCH_RISCV64, agnos's run-time answer); 114 regions, 752 shell
+# gates, 119 reserved tokens; the gate rules (drivers.inc).
 # 3 entries.
 
 [[entries]]
@@ -231,6 +236,16 @@ read the warning (measured 6.6.20: the program compiles and
 open a new scope with `{ var x = 2; }` if you want
 shadowing.
 
+AN INITIALIZER READS THE NAME AROUND IT: in a fn a `var` binds its
+name after its initializer, so `{ var l: P3 = next(l); }` passes the
+OUTER `l`, and with none it is "undefined variable 'l'" (every
+initializer since 6.8.1, the user's D3; through 6.8.0 a call returning
+a struct over 8 bytes, a vector, an inline enum or a `dyn` read the
+new, unwritten `l`, silently). In a loop body the declaration is a new
+variable each pass, so `while (..) { var l: P3 = next(l); }` never
+advances. To carry a value declare it before the loop: `l = next(l);`.
+features.cyml `a_declared_name_binds_after_its_initializer_v681`.
+
 A prior constant ZERO counts since 6.7.12 (D30): `var a = 0;
 var a = 5;` warns as every differing pair does (through 6.7.11
 it was silent — two files' `var _shared = 0;` / `= 5;` became
@@ -299,6 +314,12 @@ whose `_fatal_exit(code)` is every stdlib abort's exit: a program's own
 and becomes the exit of `_vec_die`, an arena's ABORT and the rest
 (measured: an out-of-range `vec_get` exits with the program's code);
 one of another parameter count is refused ("disagrees about arity").
+Since 6.8.1 lib/async.cyr and lib/callback.cyr bring lib/freelist.cyr's
+names too, and on Windows lib/syscalls.cyr defines 46 `sys_*` names it
+lacked (`sys_recvmsg`, `sys_fstat`, `sys_getuid`, ..), nearly all
+answering -38: a program's own Windows shim of one now warns, wins only
+if it is defined after the include, and is refused with another
+parameter count. Delete the shim, and test the answer.
 A port's own copy with the same
 signature replaces the stdlib's under the warning; one with another
 return type or parameter count (an `f16_to` that returns an `i64`)
@@ -318,6 +339,15 @@ Three habits that worked through 6.7.21 and do not now:
   `alloc_reset()`.
 `cyrius fuzz --poison` finds the first two, and a write to a freed
 channel; it does not find a channel nobody freed.
+
+A LIBRARY'S GLOBAL MUST NOT KEEP `alloc()` MEMORY. The program may call
+`alloc_reset()` or run a step under `alloc_push`: the cached pointer
+then reads the program's next data as its own. 6.8.1 repaired that in
+TLS's roots and keys, the process-kill list, the dynamic loader, the
+passwd / group lookups and six folds; the failures were a crash, a
+hang, and `crc32()` answering 4294967295 as a success. Keep what
+outlives a call in `fl_alloc` memory (lib/freelist.cyr) or a mapping
+of its own, and test it across `alloc_reset()`.
 
 == MIXED `&&` / `||` PARSES CORRECTLY (since v6.3.36) ==
 
@@ -376,7 +406,7 @@ found only when `cyrius coverage` reported `0/1097`.
 Existing `str_from(...)`-wrapped callers are byte-identical
 after you add the annotation, so there is no cost.
 
-== RESERVED WORDS ARE A CLASS (119 TOKENS AT 6.7.22) ==
+== RESERVED WORDS ARE A CLASS (119 TOKENS AT 6.7.22 – 6.8.1) ==
 
 You cannot name a variable / field / fn after any builtin
 or intrinsic: `syscall`, `load*`/`store*`, every `f64_*` /
@@ -437,6 +467,11 @@ internally. (This rule used to name `lib/u128.cyr`; that file
 has not existed since the v6.1.25 bayan carve. The `u128_*`
 names survive there as thin aliases over `bayan_u128_*`.)
 
+A DIVISION BY ZERO STOPS ONLY SOME TARGETS (the guide says it for each
+since 6.8.1): x86_64 and cx stop (exit 136 on Linux), aarch64 and
+riscv64 go on with `a / 0` = 0 and `a % 0` = a. A test that passes on
+one is not evidence for the other: check the divisor.
+
 == FUNCTION ORDERING IS RELAXED ==
 
 You can reference a function before its definition. The
@@ -495,6 +530,12 @@ examples. The compiler auto-skips regalloc for fns with
 also can't expect inline asm to combine cleanly with
 regalloc within the same fn.
 
+For a parameter use `param_load(reg, idx)`, not an offset: since 6.8.1
+`idx` counts PARAMETERS in every fn. Through 6.8.0 it counted slots, and
+was one off in a fn that returns a large struct: a `+ 1` written for
+that has to go. On riscv64 slot k is at `-8(k + 1)(s0)`, and tp and gp
+are never yours to change.
+
 Keep no value in a register from one `asm` block to the next — no
 xmm register (no v register on aarch64) carries one. Since 6.7.23 a
 scalar float expression uses xmm0 – xmm5 (d0 – d7 on aarch64; only
@@ -520,11 +561,46 @@ core.cyml `syntax`, INLINE ASM.
 
 == `#ifdef` IS PREPROCESSOR-ONLY, NO RUNTIME QUERY ==
 
-`CYRIUS_ARCH_X86` and `CYRIUS_ARCH_AARCH64` are set during
-preprocessing, NOT at runtime. You CAN'T do
-`if (CYRIUS_ARCH_X86) { ... }` — that's a runtime ident
-lookup that fails. Use `#ifdef CYRIUS_ARCH_X86 ...
+`CYRIUS_ARCH_X86`, `CYRIUS_ARCH_AARCH64` and, since 6.8.1,
+`CYRIUS_ARCH_RISCV64` are set during preprocessing, NOT at
+runtime. You CAN'T do `if (CYRIUS_ARCH_X86) { ... }` — that's a
+runtime ident lookup that fails. Use `#ifdef CYRIUS_ARCH_X86 ...
 #endif` instead.
+
+What a target CAN DO is the other way round: ask a capability in an
+`if`. `THREADS_CONCURRENT` and `CHAN_BLOCKING` are variables, and on
+agnos the kernel's answer at start (6.8.1: 1 from agnos 1.58.0).
+
+== AN ARCHITECTURE LADDER ENDS IN AN `#else` ==
+
+A fn with an `#ifdef CYRIUS_ARCH_X86` arm and an `#ifdef
+CYRIUS_ARCH_AARCH64` arm and nothing after them is EMPTY on riscv64,
+with no message: it returns, and the lock was never taken. 63 of the
+stdlib's 77 ladders did that before 6.8.1. End each with code that
+needs no asm, or with a refusal that names the fn (the tail of one;
+whole in `ifplat_directive`):
+
+    #else
+    #ifndef CYRIUS_TARGET_CX      # cx defines no architecture
+    #assert 0 == 1, "cpu_relax has no arm for this architecture";
+    #endif
+    #endif
+
+Do not let `#else` mean aarch64, and write "not x86" as `#ifndef
+CYRIUS_ARCH_X86`. The same for system calls: use `sys_*` / `SYS_*`, not
+a number per architecture. features.cyml `ifplat_directive`,
+`riscv64_target_v681`.
+
+== A GENERIC NOTHING CALLS IS CHECKED (6.8.1) ==
+
+"It compiled" used to say little of a generic with no caller: most of
+its type errors waited for the first call. Since 6.8.1 (the user's D4)
+what is wrong at every T is reported at the definition — an argument
+count, an unknown field, a `bool` given a number, a wrong `return` — in
+a generic method and in a trait default no impl inherits too. What
+depends on T (`x.a`, `x + 1`, a bound) still waits, so call it once per
+kind of T in a test. features.cyml
+`generics_monomorphization_v639_v6310`.
 
 == INCLUDES ARE INCLUDE-ONCE BY SPELLING ==
 
@@ -550,7 +626,7 @@ and `"a.cyr"` are two spellings). Stick to the conventional
 == A FIXED HEAP MAP, BUT THE LARGE TABLES GROW ==
 
 MOST OF THE COMPILER'S MEMORY IS A FIXED brk/mmap MAP (114 regions
-at 6.7.22 – 6.8.0, 113 at 6.7.20 – 6.7.21, 115 at 6.7.14 – 6.7.19 — 121 at
+at 6.7.22 – 6.8.1, 113 at 6.7.20 – 6.7.21, 115 at 6.7.14 – 6.7.19 — 121 at
 6.7.12 / 6.7.13, before the six IR bands were
 retired for an alloc()'d arena — `sh tests/gates/memory/heapmap.sh`), BUT THE LARGE TABLES
 GROW. fn tables double to 131072, var tables to 1,048,576, the fixup
@@ -694,7 +770,7 @@ section "Test suite (.tcyr)" is the source of truth.
 
 Shell gates live in `tests/gates/<bucket>/*.sh` (9 buckets:
 codegen, concurrency, diagnostics, frontend, ir-opt, memory,
-platform, stdlib, toolchain) — 733 at 6.8.0 (719 at 6.7.23 – 6.7.24, 699 at 6.7.22, 607 at 6.7.19, 578 at
+platform, stdlib, toolchain) — 752 at 6.8.1 (733 at 6.8.0, 719 at 6.7.23 – 6.7.24, 699 at 6.7.22, 607 at 6.7.19, 578 at
 6.7.16, 565 at 6.7.15, 372 at 6.6.19), ALL live, some registered by exact path in
 `programs/checks/main.cyr` and the rest driven from
 `scripts/check.sh`. DERIVE with
@@ -711,6 +787,11 @@ spelling): a language does not gate on other projects.
 
 A NEW GATE, SINCE 6.7.22 (`check_gate_census.sh` ratchets the first
 two at 0):
+- One that runs every compiler takes them from
+  `tests/gates/drivers.inc` (6.8.1): the drivers are src/main*.cyr, each
+  with a row of facts, and one without a row fails the gate. 43 gates
+  had named them by hand, so a new compiler was in none of them. What
+  riscv64 cannot compile yet prints as `NOT YET`, never as a pass.
 - It tests the compiler `$CYCC` names, a relative path read against
   the repo root. 136 gates ran `build/cycc` whatever it said, so a
   mutant compiler was never the one under test.
