@@ -142,6 +142,11 @@
 # last_definition_wins… (enum, var and const; 46 Windows names), generics_since_6_8_0 (an uncalled body is judged, D4,
 # a16: two lines that said otherwise corrected), struct_handles… (the same), thread_is_done… (agnos has threads).
 # 86 entries (DERIVED at 6.8.1).
+# 6.8.2: +1 entry — a_closures_own_names_hide_the_consts_around_them_v682 (the lang lane). Updated:
+# last_definition_wins… (an enum constant and a const of one name: D1; its 6.8.1 table was corrected), a_dyn_holds…
+# (an argument through a `dyn`), struct_values_in_word_slots… (a struct where a number is declared: D4, a7),
+# what_stays_in_registers… (aarch64 vectors), async_await_readable_ms… (a park's answers), sockaddr_ipv4… (a lookup
+# ends by itself). 87 entries (DERIVED at 6.8.2).
 
 [[entries]]
 name = "heap_allocation_patterns"
@@ -882,6 +887,11 @@ a.b.c.d and NOT host-order — passing `0x7F000001` (host-order 127.0.0.1), or
 `htonl`-ing the resolve output before connect, silently connects to the wrong host
 with no error. Same convention across net.cyr's sockaddr builders.
 
+6.8.2 — `async_resolve` ENDS BY ITSELF AND FAILS WITH -1. Two sends, each waited on for 2 s, then -1; through 6.8.1 a
+lost datagram parked the task for ever, and a runtime that could not watch the socket answered 0, which is the address
+0.0.0.0. Test `< 0` before you connect. What it takes for an answer: field_notes/language/stdlib_format.cyml
+a_udp_answer_is_matched_by_what_you_sent_v682.
+
 [[entries]]
 name = "string_literal_to_str_coercion_is_annotation_only"
 description = "A bare `\"...\"` coerces to a `Str` struct ONLY when the receiving param is annotated `: Str`. Into an UNTYPED param it arrives as a raw cstr pointer, and any str_* call then reads `load64(ptr+8)` as garbage — a silent empty/zero result, never an error. Shipped undetected for ~a year across 11 lib/fs.cyr fns; fixed v6.4.72."
@@ -977,6 +987,13 @@ X-3). Measured on macOS arm64 (ecb): a 65536-byte write to a full socket, interr
 about one run in six. A loop or a test that expects -EINTR must also accept 0 < count < requested and continue from the
 count — tests/tcyr/crossos/tls_native_io_eintr.tcyr's witness does. Which calls each target interrupts at all:
 field_notes/language/platform_abi.cyml eintr_signal_handlers_and_pending_connects_per_target_v6719.
+
+6.8.2 — `async_timed_out(rt)` COULD SAY 1 FOR A SOCKET THAT WAS READY. A park with a deadline (`async_wait_fd_ms`,
+`async_wait_writable_ms`, `async_wait_rw_ms`, 6.7.21) ends at the socket or at the time, whichever is first. When
+another task had kept the thread past several deadlines, only the first eight ready sockets (on Windows the first)
+were reported as ready. On 6.7.21 to 6.8.1 ask `fd_wait_ready(fd, 0, 0)` before you give up on one. And in a
+poll-structured task test the park's own answer: `return 0` after one that was refused means "done, result 0".
+CHANGELOG [6.8.2] (the thr lane).
 
 [[entries]]
 name = "i64_min_negation_is_a_noop_and_division_truncates_toward_zero"
@@ -1608,6 +1625,12 @@ the x87 control word around exp/exp2. The PROMISE is <= 1 ulp with IEEE specials
 target — NOT bit-identical results across targets; compare with a ulp bar, never `==`.
 sin/cos/atan get the same treatment in 6.6.9.
 
+6.8.2 — riscv64 has aarch64's results, bit for bit (lib/math.cyr on both): of 1,999 inputs each,
+`f64_exp` differed from x86_64's x87 result in 14, `f64_ln` in 100, `f64_atan` in 35, `f64_log2`
+in 4, by 1 ulp. For one answer everywhere call the `_f64_exp_polyfill` kind yourself: the same
+bits on every target. On both the builtin needs `include "lib/math.cyr"`; x86_64 needs none, so
+a program tested there alone stops at that line.
+
 [[entries]]
 name = "trig_one_ulp_and_x86_off_fsin_since_6_6_9"
 description = "f64_sin/cos/atan are <= 1 ulp with IEEE specials on every target since cycc 6.6.9; x86 no longer uses bare x87 fsin/fcos"
@@ -1774,7 +1797,7 @@ such a method — through a name, a field chain or a call's result — is itself
   the i64 call is refused — "generic 'o' has no i64 instance: it forwards its type parameter to 'gb'", with a note
   naming the impl the chain's end needs. A chain of more than 64 such forwards was refused at a definition through
   6.7.14; since 6.7.15 it is judged at any depth, the CALL that instantiates it held to the nesting bound (about 120
-  forwards; GN-20, GN-20r) — since 6.7.16 to the compiler's stack, ~300 links (GB-2).
+  forwards; GN-20, GN-20r) — since 6.7.16 to the compiler's stack, about 2,300 links at 6.8.2 (GB-2).
 - A bounded method call on a carrier's T field (`b.v.show()`, `b: Box<T>`, `T: Show`) is a TRAIT use, not a struct use:
   it is the bound's call, as on a T-typed name.
 - A struct-using generic given a `*S` LOCAL through `x: T` has no S to bind: a pointer through `x: T` is an i64 now (it
@@ -2112,6 +2135,18 @@ THE CALL'S VALUE CLASS IS THE MEMBER'S DECLARATION. A member declared `: Result`
 member returns one value and a destructure of it is refused. An impl method that returns a `: stack` pair under a
 member declaring one value is refused when the pair is first formed: declare the return as the enum, in the trait
 and the impl. Gate: tests/gates/frontend/dyn_checked.sh. See CHANGELOG [6.7.8].
+
+6.8.2 — AN ARGUMENT THROUGH A `dyn` IS READ AS THE TRAIT WRITES ITS PARAMETER. Through 6.8.1 a call through a `dyn`
+did not see a parameter's pointer, vector or number type, so it differed from the direct call of the same method:
+
+    d.pv(v)      # p: *f64v2, v a vector: crashed. Since 6.8.2 v's address, as the direct call
+    d.n(v)       # n: i64: passed the first lane. Refused now
+    d.ar(s)      # n: i64, s a struct over 8 bytes: passed its first word. Refused, naming 'n' of 'dyn Sh.ar'
+    d.pt(0)      # p: *P: refused. Compiles now
+
+On an older pin pass `&v` to a `*f64v2`, and a null `*P` from a variable (`var n: *P = 0;`). At the pin bump a struct
+or a vector into a pointer of another kind and an array's name into a pointer stop the build: pass `&s`, `&ar`.
+CHANGELOG [6.8.2] a7 (the lang lane).
 
 [[entries]]
 name = "a_slice_is_a_fn_local_and_reads_signed_elements_signed_v678"
@@ -3046,9 +3081,9 @@ f32_writes_round_and_u128_arithmetic_v676. CHANGELOG [6.7.14] FE-26; [6.7.15] FE
 
 [[entries]]
 name = "last_definition_wins_reaches_the_stdlibs_own_callers_v6714"
-description = "A fn or enum constant you define with a stdlib name replaces the stdlib's for EVERY caller when yours binds last — the stdlib's own callers too: a test stub after `include \"lib/ws_server.cyr\"` ran inside ws_server's handshake, and a program's `SYS_POLL = 39` makes `fd_wait_ready` call getpid. The other direction holds too: a later stdlib definition replaces YOURS for every use, above it as well (6.7.16: the agnos cycc_cx's `SYS_*`). And since 6.7.16 every call of a redefined fn is typed by its last definition. The `duplicate fn` / `duplicate symbol` warning is the only signal: read it, and rename yours. (6.8.1: beside an enum member of the name a later `const` LOSES, under a warning that says the last definition wins; beside a `var` it is an error.)"
+description = "A fn or enum constant you define with a stdlib name replaces the stdlib's for EVERY caller when yours binds last — the stdlib's own callers too: a test stub after `include \"lib/ws_server.cyr\"` ran inside ws_server's handshake, and a program's `SYS_POLL = 39` makes `fd_wait_ready` call getpid. The other direction holds too: a later stdlib definition replaces YOURS for every use, above it as well (6.7.16: the agnos cycc_cx's `SYS_*`). And since 6.7.16 every call of a redefined fn is typed by its last definition. The `duplicate fn` / `duplicate symbol` warning is the only signal: read it, and rename yours. (Since 6.8.2 an enum constant and a `const` of one name have one value too, the last definition's, in every place that reads it; through 6.8.1 the enum member won in an expression. Beside a `var` a top-level const is an error.)"
 category = "cyrius"
-tags = ["v6.7.14", "v6.7.16", "v6.8.1", "const", "enum member", "var", "windows", "sys_fstat", "last definition wins", "duplicate fn", "duplicate symbol", "stdlib", "SYS_POLL", "SYS_EPOLL_WAIT", "SYS_OPEN", "epoll_event_set", "ws_server", "io.cyr", "process.cyr", "stubs", "agnos", "cycc_cx", "v6.7.22", "regex_compile_a", "fl_alloc", "chan_free", "sys_clock_monotonic_ns", "iv_and", "v6.7.23", "f64_fma", "f16_to", "tz_load_a", "v6.8.0", "_fatal_exit", "fatal.cyr"]
+tags = ["v6.7.14", "v6.7.16", "v6.8.1", "const", "enum member", "var", "windows", "sys_fstat", "last definition wins", "duplicate fn", "duplicate symbol", "stdlib", "SYS_POLL", "SYS_EPOLL_WAIT", "SYS_OPEN", "epoll_event_set", "ws_server", "io.cyr", "process.cyr", "stubs", "agnos", "cycc_cx", "v6.7.22", "regex_compile_a", "fl_alloc", "chan_free", "sys_clock_monotonic_ns", "iv_and", "v6.7.23", "f64_fma", "f16_to", "tz_load_a", "v6.8.0", "_fatal_exit", "fatal.cyr", "v6.8.2", "enum constant", "case label", "E.NAME", "D1", "a2", "a3", "a4"]
 ---
     include "lib/ws_server.cyr"
     fn sandhi_server_find_header(..) { .. }   # warning: duplicate fn 'sandhi_server_find_header' (last definition wins;
@@ -3148,17 +3183,37 @@ out-of-range vec index, an overflow, an ABORT arena). Rename yours. CHANGELOG [6
 library and the second in the program that includes it:
 
     var ZQ = 3;          const ZQ = 7;      # error: 'ZQ' is already declared as a top-level const
-    enum E { ZQ = 3; }   const ZQ = 7;      # the duplicate-symbol warning, and ZQ is 3: the enum member stays
+    enum E { ZQ = 3; }   const ZQ = 7;      # the duplicate-symbol warning; ZQ is 7 since 6.8.2, 3 through 6.8.1
     enum E { ZQ = 3; }   var ZQ = 7;        # the warning, and ZQ is 7
 
 - IN A LIBRARY SPELL A NEW CONSTANT AS AN ENUM MEMBER. A `var` makes every program that has a `const` of the name stop
   compiling at its next pin bump.
-- THE SECOND LINE'S WARNING IS WRONG: it says `last definition wins`, and the last one lost. Filed for the user's choice
-  (6.8.2): which of the two is to happen is not decided. Rename the program's constant.
+- THE SECOND LINE'S WARNING WAS WRONG through 6.8.1: it says `last definition wins`, and in an expression the last one
+  lost. Settled in 6.8.2, below.
 - 46 `sys_*` NAMES ARE NEW ON WINDOWS (`sys_fstat`, `sys_recvmsg`, `sys_getuid`, ..). A shim of your own under `#ifdef
   CYRIUS_TARGET_WIN` still wins after the include, with the `duplicate fn` warning; ABOVE it the library's -38 wins;
   with another parameter count or return type the build stops. Keep it, below the include, or give it a name of its own.
 CHANGELOG [6.8.1] (the proc lane).
+
+6.8.2 — ONE NAME, ONE VALUE: THE LAST DEFINITION'S, WHEREVER IT IS READ (the user's D1; a2, a3). Probed, exit codes of
+`ZQ * 10 + E.ZQ`:
+
+    enum E { ZQ = 3; }  const ZQ = 7;      # 73 since 6.8.2, 33 on 6.8.1
+    const ZQ = 7;  enum E { ZQ = 3; }      # 33 on both: ZQ is the enum's. `case ZQ:` matched 7 on 6.8.1 and matches 3 now
+
+- `E.ZQ` REACHES THE ENUM'S, whatever stands beside it. Write it when you mean the enum's.
+- THE WARNING IS THE SIGN THAT A VALUE CHANGED at the pin bump: `duplicate symbol 'ZQ' redefined with conflicting
+  value (last definition wins)`, once, at the later of the two names. No warning came before for a string or float
+  const beside an enum constant of 0, or a `true` beside a 1.
+- THREE READS GO IN SOURCE ORDER and keep a const that stands above the enum: an enum value (`enum D { DD = ZQ; }`), a
+  top-level array's size, and the array size of a struct's or a union's field.
+- A `private` FILE'S const AFTER ANOTHER FILE'S ENUM CONSTANT: the other file's bare read is refused, *'ZQ' is private
+  to its file* (a3). Write `E.ZQ` there.
+- A MATCH ARM THAT CALLS A VARIANT (`ZQ(v) =>`) under a later `var` or `const` of the name is refused; it never
+  matched. Write `E.ZQ =>`.
+- A const AND A `var` OF ONE TOP-LEVEL NAME ARE AN ERROR ON BOTH SIDES OF THE FIRST STATEMENT (a4): `const y = 7; q =
+  2; var y = 2;` compiled, `y` read 2 and `case y:` matched 7.
+CHANGELOG [6.8.2] D1, a2 - a4 (the lang lane).
 
 [[entries]]
 name = "generics_since_6_7_15"
@@ -3226,7 +3281,7 @@ offset (address 5 + offset: a fault), passing `a` where ANOTHER struct is expect
 
 A FORWARDING CHAIN MAY BE ANY LENGTH (GN-20). The judgement of a chain of forwards to a bounded generic is memoised, and
 the 64-forward cap is gone; a CALLED chain was still held to the instance-nesting bound in 6.7.15 — about 120 forwards,
-then "nesting too deep (over 256 levels)"; since 6.7.16 the compiler's stack bounds it, ~300 links (GB-2:
+then "nesting too deep (over 256 levels)"; since 6.7.16 the compiler's stack bounds it, about 2,300 links at 6.8.2 (GB-2:
 diagnostics_caps.cyml live_compiler_capacity_ceilings). A T-typed value passed whole into a stub's carrier position
 makes the forwarder a stub (GN-17).
 
@@ -3570,7 +3625,7 @@ scalar T too. ⚠ `v.other<Nope>(1)` with Nope declared nowhere is no type list:
 every call is refused. A bounded generic's closure calling the bound's member on a captured T at a scalar T, and `self`
 captured in a trait default for a scalar type, compile (GB-13). Every bound-contract refusal of a compile prints (GB-3).
 
-A FORWARDING CHAIN of generics compiles to ~300 links (it was refused at ~122): diagnostics_caps.cyml
+A FORWARDING CHAIN of generics compiles to about 2,300 links at 6.8.2 (it was refused at ~122): diagnostics_caps.cyml
 live_compiler_capacity_ceilings (GB-2).
 See CHANGELOG [6.7.16] (GS-1 .. GS-18, GS-5r, GS-7r, GS-11r, GS-13r; GB-1 .. GB-24, GB-5r, GB-13r, GB-19r; FF-40 –
 FF-42, FF-45, FF-49; FB-2, FB-2r, FB-2r2; SS-41 – SS-43, SS-46) and docs/development/ecosystem-migration.md § 6.7.16.
@@ -3889,7 +3944,7 @@ for the `iv_*` verbs on bytes — and a dot added the products past `n`. Tests t
 only the first `n` elements, did not see it; cx was exact. Since 6.7.19 every target stops at `n`, and code that padded
 its buffers keeps working. The value divergences that remain between targets (language/features.cyml
 f64v_simd_primitives, f32v4_packed_single_simd, f32v8_avx2_256bit_simd): `f64v` fmadd / dot / axpy are FUSED on aarch64
-and `f32v8_fma` is fused on x86; a float dot sums in its target's order.
+and `f32v8_fma` is fused on x86; a float dot sums in its target's order. riscv64 (6.8.2) does all three as x86_64 does.
 
 `iv_dp8` IS ONE VALUE ON EVERY TARGET (the dp8 lane; a5, an agent default). The exact u8 · i8 dot as an i32: x86 no
 longer clamps adjacent pair sums at ±32767 (sixteen 255 × 127 read 262136 on x86 and 518160 elsewhere), and cx no longer
@@ -4253,7 +4308,7 @@ language/features.cyml f64_named_type_and_operators (TYPED COPIES). CHANGELOG [6
 
 [[entries]]
 name = "a_times_b_plus_c_is_not_an_fma_v6723"
-description = "`a * b + c` rounds twice on every target, and nothing fuses it. `f64v_fmadd` rounds once on aarch64 and twice on x86_64, so it is no portable substitute. Since 6.7.23 `f64_fma(a, b, c)` (lib/math.cyr, the user's D22) rounds once everywhere, with the same bits, and can answer -0 where `a * b + c` answers +0."
+description = "`a * b + c` rounds twice on every target, and nothing fuses it. `f64v_fmadd` rounds once on aarch64 and twice on x86_64 and riscv64, so it is no portable substitute. Since 6.7.23 `f64_fma(a, b, c)` (lib/math.cyr, the user's D22) rounds once everywhere, with the same bits, and can answer -0 where `a * b + c` answers +0."
 category = "cyrius"
 tags = ["v6.7.23", "f64_fma", "fma", "mul_add", "rounding", "f64v_fmadd", "-0.0", "NaN", "portable", "D22", "FM-1"]
 ---
@@ -4296,7 +4351,7 @@ what_stays_in_registers_in_a_hot_loop_v680. CHANGELOG [6.7.23] a1 (the inline la
 
 [[entries]]
 name = "build_a_vector_lane_by_lane_in_order_v6723"
-description = "On x86_64 since 6.7.23 a fn that declares a vector, stores each lane once, in order, and returns it builds the vector in registers. Out of order, with a lane left out, a statement between, or the vector's own name in a lane's value it gives the same vector through memory, which costs more than the instruction count shows. Since 6.8.0 aarch64 builds it in registers too (`ins`, and one `dup` for one value in every lane); cx keeps the loads and stores."
+description = "On x86_64 since 6.7.23 a fn that declares a vector, stores each lane once, in order, and returns it builds the vector in registers. Out of order, with a lane left out, a statement between, or the vector's own name in a lane's value it gives the same vector through memory, which costs more than the instruction count shows. Since 6.8.0 aarch64 builds it in registers too (`ins`, and one `dup` for one value in every lane); riscv64 does since 6.8.2; cx keeps the loads and stores."
 category = "cyrius"
 tags = ["v6.7.23", "v6.8.0", "SIMD", "vectors", "f64v2", "f64v4", "f32v4", "value-form", "lanes", "performance", "store forwarding", "#inline", "x86_64", "aarch64", "ins", "dup"]
 ---
@@ -4308,16 +4363,17 @@ tags = ["v6.7.23", "v6.8.0", "SIMD", "vectors", "f64v2", "f64v4", "f32v4", "valu
 - ONE VALUE IN EVERY LANE is a broadcast, and a written 0 is free.
 - READING A LANE, `load64(&v + 8)` of a vector local, is one load: an inlined lane reader copies nothing.
 - AARCH64 SINCE 6.8.0 builds a vector written lane by lane in v0 (v1 for 32 bytes) with `ins`, and one value in every
-  lane with one `dup` (`f32v4_splat` 42 -> 11 instructions); inlining such a body stays x86's (`*_make` / `*_splat` are
-  `#inline` on x86 alone). cx keeps the loads and stores. What a vector costs once built, per target:
-  what_stays_in_registers_in_a_hot_loop_v680.
+  lane with one `dup` (`f32v4_splat` 42 -> 11 instructions); riscv64 gathers it in registers since 6.8.2. Inlining
+  such a body was x86's alone until 6.8.2, when the five splats `f64v2_splat`, `f64v4_splat`, `f32v4_splat`,
+  `i32v4_splat` and `i64v2_splat` became `#inline` on aarch64 and riscv64 too. cx keeps the loads and stores. What a
+  vector costs once built, per target: what_stays_in_registers_in_a_hot_loop_v680.
 language/features.cyml typed_simd_value_type_abi. CHANGELOG [6.7.23] (the inline lane); [6.8.0] PF-4 (the perf lane).
 
 [[entries]]
 name = "what_stays_in_registers_in_a_hot_loop_v680"
-description = "Since 6.8.0 a struct or float value in a hot loop costs what the same values in plain locals cost, while nothing else reaches it: an 8-byte field of a struct local is one load or store at its slot (every backend), a struct's i64 words take rbx / r12 - r15 and its f64 words xmm6 - xmm15 on x86 (its f64 words v16 - v31 on aarch64), and on x86 System V a 16-byte vector moved whole stays in xmm6+. `&d`, a by-value pass, a whole copy, a return, a literal initialiser or a lane read keeps it in memory. On aarch64 the f32v4 value forms still cost more than scalar f32 code."
+description = "Since 6.8.0 a struct or float value in a hot loop costs what the same values in plain locals cost, while nothing else reaches it: an 8-byte field of a struct local is one load or store at its slot (every backend), a struct's i64 words take rbx / r12 - r15 and its f64 words xmm6 - xmm15 on x86 (its f64 words v16 - v31 on aarch64), and on x86 System V a 16-byte vector moved whole stays in xmm6+. `&d`, a by-value pass, a whole copy, a return, a literal initialiser or a lane read keeps it in memory. Since 6.8.2 aarch64 keeps a 16-byte vector in v16 - v31 too, and a value form there is one NEON instruction (through 6.8.1 a loop that cost more than scalar f32 code)."
 category = "cyrius"
-tags = ["v6.8.0", "performance", "struct", "struct local", "field", "f64", "vector", "f32v4", "f64v2", "register", "xmm6", "v16", "rbx", "#inline", "operator", "hot loop", "x86_64", "aarch64", "pe", "a2", "a25", "a26"]
+tags = ["v6.8.0", "performance", "struct", "struct local", "field", "f64", "vector", "f32v4", "f64v2", "register", "xmm6", "v16", "rbx", "#inline", "operator", "hot loop", "x86_64", "aarch64", "pe", "a2", "a25", "a26", "v6.8.2", "NEON", "v31", "a12", "CYRIUS_REGALLOC_PICKER_CAP"]
 ---
     #inline fn V3_sub(a: V3, b: V3): V3 { .. }       # mark the operator fn: an unmarked one is a call
     #inline fn len2(d: V3): f64 { .. }
@@ -4340,13 +4396,21 @@ tags = ["v6.8.0", "performance", "struct", "struct local", "field", "f64", "vect
   not stored (a26, an agent default kept on the integration's interleaved timing). A lane read (`f32v4_lane1(v)` is a 4-byte load: lanes 1 - 3 have no x86-64 baseline register form),
   `var b: f32v4 = a;` (two 8-byte moves), `f64v2_hi(v)`, `&v` or a call in its interval keeps it in memory: read lanes
   after the loop. On Windows a fn's own vector locals stay in memory (a vector is passed by address there).
-- ON aarch64 THE f32v4 VALUE FORMS COST MORE THAN SCALAR f32 CODE (through 6.8.1; placed at 6.8.2): each `f32v4_mul` /
-  `_add` is a 4-lane loop through three addresses, so the 4 x 4 column product is 2,334 instructions against the scalar
-  one's 1,744 (153 against 57.7 ms on a Raspberry Pi 4). A hot aarch64 kernel runs faster on f32 locals today; the
-  values are the same either way.
+- VECTORS ON aarch64 (Linux and macOS, since 6.8.2; a12, an agent default). An add, sub or mul of vector locals (and an
+  f64 div) is one NEON instruction for 16 bytes, and a 16-byte vector local, or each half of a 32-byte one, stays in v16 - v31 from its
+  first write to its last read. `&v`, a lane read, a copy word by word, a call in its interval or a place more than
+  256 bytes into the frame keeps it in memory. Through 6.8.1 each value form was a loop of one turn through three
+  addresses, and the 4 x 4 column product cost more than its scalar form (153 against 57.7 ms on a Raspberry Pi 4,
+  2,334 instructions against 1,744); a kernel written on f32 locals for that reason can go back to vectors. Counted
+  under qemu the product runs 672 instructions now, the scalar one 1,722.
+- TWO MEASURED LOOPS ARE SLOWER THAN WITH THE VECTORS IN MEMORY (neither than 6.8.1): `f64` locals passed to a call beside vector work, 6 % on the Raspberry Pi 4,
+  and twelve vectors live in one loop, 1 % on the M5 Pro. `CYRIUS_REGALLOC_PICKER_CAP=0` turns the registers off,
+  `CYRIUS_REGALLOC_DUMP=1` lists them. The values are the same bits either way.
+- riscv64 KEEPS NO FLOAT AND NO VECTOR IN A REGISTER between statements. There an add, subtract, multiply
+  or divide of float vector locals runs no loop: its lanes are loaded, worked on and stored. Integer vectors, `abs`, `sqrt` and a dot loop.
 The asm side of the same registers: platform_abi.cyml a_float_register_does_not_carry_a_value_between_asm_blocks_v6723.
 language/features.cyml inline_directive_v6563, typed_simd_value_type_abi; language/tooling.cyml (REGALLOC PEEPHOLE).
-CHANGELOG [6.8.0] IL-1 – IL-8 (the inl lane), PF-2, PF-3, PF-6 (the perf lane).
+CHANGELOG [6.8.0] IL-1 – IL-8 (the inl lane), PF-2, PF-3, PF-6 (the perf lane); [6.8.2] a12 (the neon lane).
 
 [[entries]]
 name = "struct_values_in_word_slots_and_operators_since_6_8_0"
@@ -4385,6 +4449,18 @@ tags = ["v6.8.0", "struct", "word slot", "parentheses", "field", "operator", "op
 language/features.cyml struct_value_operands_and_parentheses_v676, struct_copies_returns_and_operator_results_v6711,
 secret_var_compound_ops; parser_syntax.cyml parentheses_pair_calls_and_callptr_forms_v6713 (the wrap). CHANGELOG [6.8.0]
 TY-1, TY-2, TY-5 (the typing lane: D1, a11), TR-1, TR-2 (the typing3 lane: a17, a18).
+
+6.8.2 — A STRUCT WHERE A NUMBER IS DECLARED IS REFUSED WHEREVER THE CALL STANDS (the user's D4; a7). A plain fn
+refused `f(s)` into `n: i64` for a struct over 8 bytes. Four calls let it through and handed over the first word: a
+generic's (`g(1, s)` with `fn g<U>(x: U, n: i64)`), a fn called above its definition, a call through a `dyn`, and `s +
+t` where the operator fn's second parameter is a number (that one passed an address, another number on each run).
+Probed: `g(1, GL)` exits 9, `GL.a`, on 6.8.1, and is *a struct value cannot be passed to an integer parameter - 'GL'
+is the struct 'P3', passed to parameter 'n' of 'g'* on 6.8.2.
+- A PARAMETER `: U` STILL TAKES A STRUCT. One that the call makes an i64 takes the first word (`g<i64>(s)`, a8), one
+  it makes an f64 or f32 refuses it.
+- WHAT TO WRITE: the field that is meant (`s.a`), or the parameter as `: U`, as the struct or as a `*S`. An untyped
+  parameter takes the first word.
+CHANGELOG [6.8.2] D4, a7, a8 (the lang lane).
 
 [[entries]]
 name = "struct_handles_and_struct_pointer_slots_since_6_8_0"
@@ -4646,3 +4722,31 @@ tags = ["v6.8.1", "signed", "unsigned", "comparison", "<", "u64", "address", "se
   by the wrong amount until 6.8.1.
 `>>` is logical, the other half of the subject: parser_syntax.cyml the_logical_shift_trap. CHANGELOG [6.8.1] (the proc
 lane).
+
+[[entries]]
+name = "a_closures_own_names_hide_the_consts_around_them_v682"
+description = "Since 6.8.2 a closure's parameter, variable or const, and a `var` in a top-level block, hide a const of the same name around them. Through 6.8.1 the closure `|y| y + 1` inside a block with `const y = 7;` read 7 for its own parameter: 8 where 11 is right, with no message. On an older pin give a closure's names and the consts around it different names. At the pin bump a const context that reads such a name is an error."
+category = "cyrius"
+tags = ["v6.8.2", "closure", "const", "scope", "shadowing", "case", "top-level block", "for in", "lane lang"]
+---
+    fn f(): i64 {
+        var r = 0;
+        if (1 == 1) {
+            const y = 7;
+            var g = |y| y + 1;
+            r = callptr(g, 10);          # 11 since 6.8.2; 8 on 6.8.1: `y` was the const
+        }
+        return r;
+    }
+    if (q == 1) { const y = 7; { var y = 2; q = y; } }      # at top level: 2 since 6.8.2, 7 on 6.8.1
+
+- WHO WAS HIT: a closure in a block that has a const (in a fn's outermost scope the parameter was right), and an inner
+  block, a destructure or a `for x in` variable at top level. Nothing warned.
+- WHAT ELSE WAS WRONG THERE, AND IS RIGHT NOW: a `var y` or `const y` in a closure was refused where the fn around it
+  had a `const y`; a closure's const stayed declared after the closure; a block inside a closure made the enclosing
+  block's consts undefined below it.
+- WHAT STOPS COMPILING: `case y:`, an array size or an `#assert` that names a variable which hides a const (*'y' is a
+  variable*, as a fn always said); a closure's const read after the closure; `var y; const y` in one top-level block;
+  a top-level block's `var` read after its `}` where a closure stood in the block.
+One name in ONE scope is another matter: parser_syntax.cyml no_var_redecl_same_scope (6.8.2). CHANGELOG [6.8.2] (the
+lang lane).
