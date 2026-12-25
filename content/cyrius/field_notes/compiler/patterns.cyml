@@ -8,6 +8,8 @@
 # For non-obvious internal traps see gotchas.cyml.
 # For full backstory + retrospective context see retros/.
 #
+# 20 entries at 6.8.4 (DERIVED; +one_body_for_a_module_and_its_platform_files_v684; the questions that only the word
+# backends' dead-code pass asks went INTO shared_code_asks_a_backend…).
 # 19 entries at 6.8.3 (DERIVED; none added: what a peer sends in parts is gathered in memory that can be given back went
 # INTO an_allocator_aware_path_is_only_as_arena_clean_as_its_deepest_callee).
 # 19 entries at 6.8.2 (DERIVED; none added: how riscv64's list of unwritten emitters ended went INTO
@@ -942,6 +944,57 @@ fatal_exit_one_definition.sh. The agnos side: gotchas.cyml
 agnos_is_an_x86_host_that_is_not_linux_and_the_predefines_do_not_say_so (6.8.0). CHANGELOG [6.8.0] BS-4.
 
 [[entries]]
+name = "one_body_for_a_module_and_its_platform_files_v684"
+description = "6.8.4 merged what lib/ modules and their platform files had copies of (896 lines). The public fn stays in its file as one line and calls a private body; the body goes into a sub-module, not behind a `#define`; a platform file that needs its parent asks for a name the parent defines. And a lib/ whose files come from two versions stops working in ways it did not before."
+category = "cyrius"
+tags = ["v6.8.4", "stdlib", "refactor", "duplicate code", "platform peer", "lib/thread_chan.cyr", "lib/utf16.cyr", "include-once", "#define", "api-surface", "CHAN_SIZE", "vendoring", "mutants", "a20", "lane refac"]
+---
+THE SHAPE. The public fn stays in each platform file, one line: `fn chan_new(cap): i64 { return _chan_new_rt(cap); }`. A
+plain move would be shorter, but docs/api-surface.snapshot names `module::fn`, so every move reads as a removal and an
+addition (retros/resolved_traps.cyml stdlib_mutex_single_owner_sync_cyr); with the one-line form the snapshot does not
+change at all.
+WHERE THE BODY GOES.
+- In the file that all of them include already, if there is one (lib/syscalls_linux_common.cyr, lib/io.cyr,
+  lib/mmap.cyr): no new include.
+- Else in a sub-module of its own (lib/thread_chan.cyr), or a leaf that includes nothing (lib/utf16.cyr;
+  a_shared_stdlib_helper_on_the_seed_path_is_a_leaf_that_includes_nothing_v680). NOT in the parent behind a guard with a
+  new name: a build has 16 `#define` and flag entries in all, the builtins among them, and each program that includes
+  the module pays for the guard. The first version did that, and coverage_exec_hits.sh S9 (lib/sandhi.cyr and four
+  `#define`s of the user) was red.
+- A platform file that must also compile by itself includes its parent at its END, under `#ifndef` of a name that the
+  parent already defines (lib/async_macos.cyr: `CYRIUS_ASYNC_FUTURES`). Include-once goes by the spelling: a program that
+  wrote `./lib/async.cyr` would else get every fn and const of the parent twice (field_notes/language/parser_syntax.cyml
+  include_once_is_by_the_whole_spelling_v6715).
+WHAT STAYS TWICE. The same text with another meaning (`sigset_new` and process.cyr's empty envp). A body whose answer
+differs for one input (agnos's `_async_step` finishes a task whatever its state word says). The uncontended path of a
+lock (`mutex_lock`: a shared body puts a call into it). A pair that would need fns passed as arguments to become one.
+WHAT IT COSTS. In time, a call for each public fn that hands its work on: 12 user instructions for a `chan_send` or a
+`chan_recv` on x86_64. In size, a page (4 KB) either way on x86_64, riscv64 and Intel macOS, 16 KB on arm64 macOS;
+`CYRIUS_DCE=1` takes the uncalled fns out, but a page's edge can still be crossed (a riscv64 program with thread and
+async, 58,344 B and 62,432). cx emits every fn, so each new private fn is in every .cyx that includes the file: 3.8 KB
+more with thread and async, 1.2 KB with lib/syscalls.cyr alone, 1.0 KB less with lib/fmt.cyr alone.
+WHAT STOPS SEEING. A gate that derives its list from the source's text loses what changes its shape without a word. `var
+CHAN_SIZE = _CHAN_MTX;` was no twin for a rule that looks for `var X = _X;`, so a read of the public size in lib/ passed
+(lib_buffers_sized_by_const.sh refuses a const of another name now). lib_mutants_killed.sh, whose floor nobody had
+raised, stayed green with both new mutant lists taken away.
+⚠ A lib/ OF TWO VERSIONS. More files need each other's private fns now. An older lib/io.cyr or lib/mmap.cyr beside the new
+files breaks the modules that use it on every target. An older args, async or sync builds for Linux and not for Windows;
+`async` and `sync` not for macOS. A new lib/pwd.cyr beside an old lib/io.cyr is `undefined variable '_io_match_id'`, and
+the hint to list `io` in `[deps] stdlib` is no help: the leaf is there, in the wrong version. Take the whole lib/ of one
+version. `cyrius lib sync` without `--full` copies the listed modules and the files named `<module>_*` alone, so a leaf
+with a name of its own (lib/utf16.cyr) stays out until `cyrius deps` or `cyrius build` resolves the includes; a
+sub-module named `thread_chan` comes along.
+⚠ A FILE THAT IS MISSING IS NOT ALWAYS MISSED. A lib/ kept by hand without the two new files builds on a Linux machine
+that has the version installed, for the compiler reads its own store's copy, and stops with `cannot open include file:
+lib/utf16.cyr` in a clean container, and always with a compiler that runs on Windows or macOS. Test a hand-kept lib/ with
+`HOME` and `CYRIUS_HOME` at an empty directory.
+THE PROOF. Every test file built with the old and the new lib/ and, where the bytes differ, both run: the same output and
+exit code on x86_64, aarch64, riscv64, Windows and cx. For a body that no test had looked at closely, rows and mutants
+came with the merge (tests/data/mutants/peer_bodies.txt, module_bodies.txt). The private fns that nothing called went in
+the same release: methodology.cyml an_identical_differential_proves_only_what_its_corpus_reaches_v680 #12. CHANGELOG
+[6.8.4]; docs/development/ecosystem-migration.md § 6.8.4.
+
+[[entries]]
 name = "a_new_backend_defines_every_emitter_and_the_unwritten_ones_refuse_by_name_v681"
 description = "6.8.1's riscv64 backend was brought up with every contract emitter defined from the first day, and the ones with no code yet refuse by name. An emitter that returns 0 builds, and drops its instruction from a program that then runs. An unwritten one writes a word no core executes, records its name and place, and FIXUP names it at its first reachable use: exit 1, no image. The worklist is then the compiler's own answer over the corpus."
 category = "cyrius"
@@ -994,12 +1047,15 @@ next port writes both again, from 6.8.1's src/backend/riscv64/emit.cyr. CHANGELO
 name = "shared_code_asks_a_backend_named_questions_with_no_default_v681"
 description = "6.8.1. Shared code asked one thing of a backend, `_AARCH64_BACKEND`, which was 0 on x86 and on cx, so `== 0` was no x86 test and neither value was right for a third architecture. Now each line asks what it means (does the code buffer hold x86 instructions? does the hidden pointer have a register of its own?), every backend answers every question in its own file, and one it leaves out does not build."
 category = "cyrius"
-tags = ["v6.8.1", "backend", "_AARCH64_BACKEND", "_BACKEND_X86_CODE", "_BACKEND_RETPTR_REG", "_BACKEND_JUMP_TABLE", "_backend_ft_fn", "_backend_ft_var", "target.cyr", "foreign_shims.cyr", "drivers.inc", "no default", "lane seam"]
+tags = ["v6.8.1", "backend", "_AARCH64_BACKEND", "_BACKEND_X86_CODE", "_BACKEND_RETPTR_REG", "_BACKEND_JUMP_TABLE", "_backend_ft_fn", "_backend_ft_var", "target.cyr", "foreign_shims.cyr", "drivers.inc", "no default", "lane seam", "v6.8.4", "_backend_code_moved", "_BACKEND_CORO"]
 ---
 THE PATTERN. A fact shared code needs about a backend is a named question, listed with its meaning in
 src/backend/common/target.cyr and answered in each backend's emit.cyr (the native ones, about fixup types and the ELF
-writer's modes, in its fixup.cyr). There are 11 values and `_backend_exit_nr(n)`, plus three questions for the native
-backends and one only the word sweep asks.
+writer's modes, in its fixup.cyr). There are 12 values and `_backend_exit_nr(n)`, plus three questions for the native
+backends and, since 6.8.4, six that only the dead-code pass of the word backends asks (it was one, `_backend_jump_at`).
+The sixth, `_backend_code_moved`, has an empty answer on aarch64: it is there so that the next backend that keeps a code
+offset of its own is asked about it. A question's place moves with its askers: where a coroutine's slot lives was x86's
+own until 6.8.4 and is in common/runtime.cyr now, and `_BACKEND_CORO` is 0 on cx alone.
 NO DEFAULT, ON PURPOSE. A default is an answer nobody gave. Without one a new backend that forgets a question stops at
 *undefined variable '_BACKEND_CORO'*, with the line that asks it (probed by deleting riscv64's answer).
 tests/gates/platform/backend_questions_answered.sh holds the list and the answers together and refuses a new test of the

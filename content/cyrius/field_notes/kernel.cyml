@@ -1,5 +1,5 @@
 # Cyrius Field Notes — Kernel Experiences
-# Lessons from building and hardening the AGNOS kernel in Cyrius.
+# Lessons from building and hardening the AGNOS kernel in Cyrius, and what a kernel image meets on riscv64.
 
 [[entries]]
 name = "freestanding_tls_fork_not_threads"
@@ -100,11 +100,58 @@ build-report that prints it must read the SAME source of truth — a hardcoded
 is exactly the drift the report existed to prevent. Make the report base-aware in
 the same slot.
 
+6.8.4: BASE-AWARE WAS NOT ENOUGH. The CLI worked the line out from the manifest, and
+the compiler had other sources: the shell's `CYRIUS_KERNEL_BASE`, `--pie`, a base it
+does not take (`"0X200000"`, which builds at the default without a word on x86_64 and
+aarch64). Since 6.8.4 the line is read from the ELF that was written. Report what came
+out, not what was asked for.
+
 ALSO LANDED v6.3.3 #6: the last missing x86 inline-asm primitives — the memory
 fences mfence/lfence/sfence (0F AE F0/E8/F8). cli/sti/hlt/cpuid/port-I-O/wrmsr/lgdt
 shipped at .27/.28; aarch64's dmb/dsb/isb were already there. Fences are
 UNPRIVILEGED, so unlike cli/sti they get a tcyr that EXECUTES them (real encoding
 proof), not just a compile check.
+
+[[entries]]
+name = "riscv64_kernel_image_v684"
+description = "A riscv64 kernel image (cyrius 6.8.4): which file for which loader, what the entry must set up, why `syscall(..)` is an `ebreak` there and never an `ecall`, and what QEMU does not show"
+category = "cyrius"
+tags = ["v6.8.4", "riscv64", "kernel;", "bare metal", "OpenSBI", "SBI", "lib/sbi.cyr", "U-Boot", "booti", "ebreak", "ecall", "sret", "stvec", "sepc", "scause", "QEMU", "CYRIUS_KERNEL_FLAT", "D2", "D9", "a15", "a16"]
+---
+    cyrius build --target=riscv64-bare-metal-elf programs/boot_sbi.cyr boot_sbi.elf     # a loader that reads an ELF
+    cyrius build --target=riscv64-bare-metal-bin programs/boot_sbi.cyr boot_sbi.bin     # U-Boot's `booti`
+    qemu-system-riscv64 -M virt -nographic -kernel boot_sbi.elf                         # QEMU takes either one
+
+1. TWO FILES, ONE IMAGE. No address in the code is absolute, so one flat file runs wherever it is loaded: QEMU puts it
+   at 0x80200000, U-Boot at the start of RAM + 0x200000. `booti <image> - <device tree>`: without the tree it refuses.
+2. QEMU ENTERS AN ELF AT ITS LOWEST LOADED ADDRESS and does not read `e_entry`. The first loaded byte must be an
+   instruction, so the ELF headers stay outside the segment.
+3. A STACK IS NOT ENOUGH AT THE ENTRY. `tp` holds the firmware's value, the float unit may be off, `stvec` points
+   anywhere, an interrupt may be enabled, and a loader of a flat file does not clear `.bss`. The compiler's entry sets
+   each.
+4. AN `ecall` IN SUPERVISOR MODE CALLS THE FIRMWARE, which reads Linux's numbers as its own: 8, `getxattr`, powers the
+   machine off. So `syscall(..)` is an `ebreak` there (the user's D2 of 6.8.4): `scause` is 3, the arguments are in
+   a0 - a5 and the number in a7. The handler writes a0, moves `sepc` on by 4 and returns with `asm { sret; }`. The core
+   does not step over an `ebreak` by itself. An assembler may write the 2-byte form: a handler that adds 4 then skips an
+   instruction.
+5. NO HANDLER, NO MESSAGE. The first `syscall` stops the core, and `panic` writes its message with one. Serve 64
+   (write), or print through lib/sbi.cyr. An exit stops the core too, without a trap.
+6. THE FIRMWARE PICKS THE CORE, and under QEMU with several it differs from run to run. Do not take it for 0:
+   `sbi_boot_hart()` has it.
+7. FOR A TRAP ON PURPOSE USE `ebreak`. Whether an address faults depends on the machine: a load from 0x200000 faults on
+   QEMU's `virt`, where there is no RAM; a board has the image there.
+8. A GLOBAL THAT SOMETHING OUTSIDE THE PROGRAM FILLS IN BEFORE THE START IS AN ARRAY OF ONE. A top-level `var x = C;`
+   below the first statement is stored again when the program gets there; an array's values are in the image and no code
+   stores them.
+9. WHAT QEMU DOES NOT SHOW. Its riscv64 takes every unaligned plain load and store, so a boot there does not show that
+   the code has none; aarch64 with the MMU off faults on each. And a test of copies needs bytes with bit 7 set: over
+   1, 2, 3, .. a shift that keeps the sign gives right answers.
+10. NOBODY HAS RUN AN IMAGE ON A BOARD (6.8.4): all of this was seen on QEMU, `booti` too. programs/boot_sbi.cyr prints
+    each line when its step is done, so on a board the last line says how far it came.
+The control registers have no names in `asm`: write the four bytes in small `#naked` fns, as programs/boot_sbi.cyr does.
+The firmware's calls: language/stdlib_modules.cyml sbi_module_v684. An ordinary riscv64 Linux program:
+field_notes/language/platform_abi.cyml riscv64_linux_from_a_programs_side_v681. Gate:
+tests/gates/platform/riscv64_kernel_boots.sh. CHANGELOG [6.8.4] D2, D9, a15, a16.
 
 [[entries]]
 name = "the_143kb_lie"
