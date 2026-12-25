@@ -4,7 +4,7 @@
 > describes how the two fit together and how the program runs at startup,
 > per-command, and per-HTTP-request.
 >
-> Last updated: v2.3.5.
+> Last updated: v3.0.1.
 
 ## Two Layers
 
@@ -56,8 +56,8 @@ src/
                        # json_*_response builders. Included by
                        # main.cyr and by both test entry points.
 
-lib/                   # Vendored Cyrius stdlib snapshot (62 modules).
-                       # Rehydrate with `cyrius lib sync` then
+lib/                   # Vendored Cyrius stdlib snapshot (80 entries at
+                       # cyrius 6.7.24). Rehydrate with `cyrius lib sync` then
                        # `cyrius deps`. Sandhi and sakshi are the
                        # load-bearing service-layer modules:
 ├── sandhi.cyr         # HTTP/TLS/discovery service stdlib
@@ -71,19 +71,24 @@ lib/                   # Vendored Cyrius stdlib snapshot (62 modules).
                        # cyml), fnptr, args, regex, net, fs, io, ...
 
 tests/
-├── vidya.tcyr         # 96 tests — language enum, TOML loading,
-│                      # registry, file discovery, content scanning,
-│                      # JSON builder goldens, escaping, corpus sweep
-├── vidya.bcyr         # 11 benchmarks — load_concept, load_all,
+├── vidya.tcyr         # 223 tests — language enum, TOML loading,
+│                      # registry, file discovery, content layout,
+│                      # JSON builder goldens, escaping, corpus sweep,
+│                      # memory across requests and reloads, hot reload
+├── vidya.bcyr         # 12 benchmarks — load_concept, load_all,
 │                      # reg_get, search, JSON builders, field escape
 └── fixtures/          # json_golden + json_hostile concepts backing
                        # the JSON goldens. They sit outside content/
                        # on purpose: load_all and the content gate
                        # never see them.
+
+fuzz/                  # fuzz_http, fuzz_search, fuzz_toml (.fcyr):
+                       # random requests, searches and TOML against
+                       # vidya_core.cyr and bayan's parser
 ```
 
 Build: `cyrius build src/main.cyr build/vidya`. Test: `cyrius test`.
-Bench: `cyrius bench`.
+Fuzz: `cyrius fuzz`. Bench: `cyrius bench`.
 
 ## Data Flow
 
@@ -220,18 +225,27 @@ set (`_reg_entries_next`, `_reg_index_next`, `_groups_next`)
 by running `scan_content` in strict mode. All-or-nothing: any
 group whose `group.toml` fails to load, or topic whose
 `concept.toml` fails (including an `id` that is not its path),
-aborts the reload, leaks the partial staging set (the bump
-allocator can't free it, but next reload allocates a fresh
-one), and leaves the live registry untouched. Directories
+aborts the reload, leaves the partial staging set on its arena
+(the next reload empties it), and leaves the live registry
+untouched. Directories
 without a `group.toml` / `concept.toml` are skipped silently,
 the same filter `load_all` uses.
 
-**Swap.** `swap_registry()` is three pointer assignments
-(`_reg_entries`, `_reg_index` and `_groups` take the staging set).
+**Memory.** Each registry is built on one of two growable arenas
+(3.0.1): `reg_scope_open` empties the one the live registry is not on and
+routes `alloc()` to it, bayan's `toml_parse` included, and
+`reg_arena_flip` makes the other one next once the new registry is live.
+So nothing may keep a pointer into the registry from one request to the
+next, and whatever must outlive a registry (the read buffer) is allocated
+before the scope opens. A reload's log lines and watch paths go on the
+request arena. The `reload_memory` test holds both.
+
+**Swap.** `swap_registry()` flips the arenas and makes three pointer
+assignments (`_reg_entries`, `_reg_index` and `_groups` take the staging set).
 Single-threaded means it's atomic by construction; no barrier
 or lock. The next request reads the new pair.
 
-**Re-watch.** After a successful swap, `inotify_init_watches()`
+**Re-watch.** After every reload, successful or not, `inotify_init_watches()`
 runs again — closes the prior fd and re-adds watches against
 the now-current topic set. New topic dirs added by the reload
 get watched; deleted ones stop being watched. The init is
@@ -239,7 +253,7 @@ idempotent (closes the prior fd first).
 
 **Observability.** Every reload emits a sakshi event:
 - `INFO reload OK: <n> topics in <ns>ns (reload #<count>)`
-- `WARN reload aborted: a concept failed to load (failure #<count>); live registry untouched`
+- `WARN reload aborted: a group or concept failed to load (failure #<count>); live registry untouched`
 
 Verified end-to-end at v2.3.6 across five scenarios: baseline,
 add a topic dir, remove a topic dir, corrupt a concept.toml
@@ -250,22 +264,26 @@ at 2.9.2 and 17–22ms at 60 topics.
 
 ### Known limits (serve mode)
 
-- **What still accumulates.** The bump allocator never frees, and two
-  things still land on it (2.9.3, resident memory):
-  - **Each hot reload, ~9.4 MB**: the replaced registry, 6.3 MB of it
-    the corpus files. It was ~77 MB before the loader sized its reads.
-    Freeing it needs the registry on an arena, which waits on an
-    allocator-taking bayan `toml_parse`.
-  - **Each `/code` request, ~29–119 KB**: vyakarana's tokenizer stream,
-    which has no reuse or allocator API. It was 154–688 KB before the
-    request arena.
-
-  Every other request leaves nothing behind (startup 13.4 MB, flat
-  after that). A server that runs for days under heavy `/code` traffic
-  or frequent edits still wants a periodic restart.
-- **Single-threaded accept.** Sandhi 1.0.0's `sandhi_server_run`
+- **Memory is flat after warm-up** (3.0.1, resident, 80 topics): 12 to
+  15 MB at startup, and 23 to 26 MB from the first hot reload on (two
+  registries). `/code` takes a stream and a token buffer and grows the
+  request arena, and all three keep the size they grew to: 0.2 to 0.7 MB
+  after `fundamentals/strings` in Rust, 2 to 6 MB after all 880. The
+  kernel's transparent huge pages make these vary from run to run; with
+  those off they are 12.1, 23.1, 0.7 and 3.2 to 4.0 MB. The 19 reloads
+  after the first added 4 KB at most, and 300 `/code` requests for one
+  example and a second round of all 880 nothing. Through 3.0.0 each reload
+  left the registry it replaced and each `/code` request its tokenizer
+  stream.
+- **Single-threaded accept.** Sandhi's `sandhi_server_run`
   serves one connection at a time. Adequate for the local
-  agnoshi/hoosh use case; not for public exposure.
+  agnoshi/hoosh use case; not for public exposure, and it does listen
+  on every interface (`INADDR_ANY`). A client that connects and sends
+  nothing holds up the others for 30 seconds, sandhi's idle limit.
+- **The method is not looked at.** `http_route` gets the path only, so a
+  POST, HEAD or DELETE is answered as a GET is, body included. sandhi
+  answers a malformed request itself (400, or 413 over 64 KiB), before
+  `handle_request` and so without an access-log line.
 - **Reload is triggered by the next request, not immediately.**
   Because the drain runs in `handle_request`, content changes
   during an idle period don't reload until the next HTTP hit.

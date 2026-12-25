@@ -1,0 +1,186 @@
+# Fuzz: HTTP request parsing and the routes with a path or query argument
+# Verify invariants: malformed, truncated and binary requests never crash the
+# parser or a response builder, a path has no space in it, and every body is
+# a complete JSON object or array
+#
+# Run: cyrius fuzz   (from the repository root)
+
+include "src/vidya_core.cyr"
+
+fn say(s) { return sys_write(1, s, strlen(s)); }
+
+# LCG PRNG
+var _fz_state = 77777;
+
+fn _fz_rand() {
+    _fz_state = _fz_state * 6364136223846793005 + 1442695040888963407;
+    return _fz_state >> 1;       # a logical shift: never negative
+}
+
+# A number from 0 to n - 1. The lowest bits of an LCG repeat early, so they
+# are divided away.
+fn _fz_below(n) { return _fz_rand() / 65536 % n; }
+
+# Piece `k` of a request line, 0-23 (2 to 6 are the routes that take an
+# argument). Most are valid, so that a request gets past the first check
+# often enough to reach the code behind it.
+fn _fz_piece(k) {
+    if (k == 0) { return "GET "; }
+    if (k == 1) { return " HTTP/1.1\r\n"; }
+    if (k == 2) { return "/info/"; }
+    if (k == 3) { return "/code/"; }
+    if (k == 4) { return "/search?q="; }
+    if (k == 5) { return "/list?group="; }
+    if (k == 6) { return "/compare?topic="; }
+    if (k == 7) { return "&left="; }
+    if (k == 8) { return "&right="; }
+    if (k == 9) { return "fundamentals/strings"; }
+    if (k == 10) { return "quantum/fundamentals"; }
+    if (k == 11) { return "fundamentals"; }
+    if (k == 12) { return "/rust"; }
+    if (k == 13) { return "python"; }
+    if (k == 14) { return "/openqasm"; }
+    if (k == 15) { return "%"; }
+    if (k == 16) { return "%2"; }
+    if (k == 17) { return "%22%5c%00"; }
+    if (k == 18) { return "/"; }
+    if (k == 19) { return "?"; }
+    if (k == 20) { return "="; }
+    if (k == 21) { return "\"\\\x01"; }
+    if (k == 22) { return "\xc3\xa9\xff"; }
+    return " ";
+}
+
+# 0 unless `body` (a Str) is one complete JSON value: every string closed,
+# every bracket matched, no control byte inside a string.
+fn _fz_json_ok(body) {
+    var p = str_data(body);
+    var n = str_len(body);
+    if (n < 2) { return 0; }
+    var depth = 0;
+    var in_str = 0;
+    var i = 0;
+    while (i < n) {
+        var c = load8(p + i);
+        if (in_str == 1) {
+            if (c < 32) { return 0; }
+            if (c == 92) { i = i + 1; }
+            elif (c == 34) { in_str = 0; }
+        } else {
+            if (c == 34) { in_str = 1; }
+            elif (c == 123 || c == 91) { depth = depth + 1; }
+            elif (c == 125 || c == 93) { depth = depth - 1; }
+            if (depth <= 0 && i != n - 1) { return 0; }
+        }
+        i = i + 1;
+    }
+    return depth == 0 && in_str == 0;
+}
+
+# Every builder that takes an argument from the request. The number of
+# bodies checked, or -1 at the first one that is not JSON.
+fn _fz_routes(path) {
+    var a = rq_alloc();
+    var bodies: i64[6];
+    var n = 0;
+    var q = sandhi_server_get_param_a(a, path, "q");
+    if (q != 0) { store64(&bodies, json_search_response(q)); n = 1; }
+    var group = sandhi_server_get_param_a(a, path, "group");
+    if (group != 0) { store64(&bodies + n * 8, json_list_response(group)); n = n + 1; }
+    var topic = sandhi_server_get_param_a(a, path, "topic");
+    var left = sandhi_server_get_param_a(a, path, "left");
+    var right = sandhi_server_get_param_a(a, path, "right");
+    if (topic != 0 && left != 0 && right != 0) {
+        store64(&bodies + n * 8, json_compare_response(topic, left, right));
+        n = n + 1;
+    }
+    if (memeq(path, "/info/", 6) == 1) {
+        var id = path_rest_a(a, path, 6);
+        if (id != 0) { store64(&bodies + n * 8, json_info_response(id)); n = n + 1; }
+    }
+    if (memeq(path, "/code/", 6) == 1) {
+        var cid = path_rest_a(a, path, 6);
+        if (cid != 0) {
+            var lang = split_last_segment(cid);
+            if (lang != 0) { store64(&bodies + n * 8, json_code_response(cid, lang)); n = n + 1; }
+        }
+    }
+    var checked = 0;
+    var i = 0;
+    while (i < n) {
+        var body = load64(&bodies + i * 8);
+        # 0 is "not found" and -1 "bad request".
+        if (body != 0 && body != 0 - 1) {
+            if (_fz_json_ok(body) == 0) { return 0 - 1; }
+            checked = checked + 1;
+        }
+        i = i + 1;
+    }
+    return checked;
+}
+
+fn main() {
+    alloc_init();
+    args_init();
+
+    var iters = 20000;
+    if (argc() > 1) {
+        var arg = argv(1);
+        iters = 0;
+        var ai = 0;
+        while (load8(arg + ai) != 0) {
+            iters = iters * 10 + load8(arg + ai) - 48;
+            ai = ai + 1;
+        }
+    }
+
+    reg_init();
+    if (load_all() == 0) { println("FAIL: no topics; run from the repository root"); return 1; }
+
+    var bodies = 0;
+    for (var iter = 0; iter < iters; iter = iter + 1) {
+        rq_enter();
+        var buf = alloc_via(rq_alloc(), 512);
+        var len = 0;
+        # Three in four requests start the way a real one does.
+        var next = _fz_below(24);
+        if (_fz_below(4) != 0) {
+            memcpy(buf, "GET ", 4);
+            len = 4;
+            next = 2 + _fz_below(5);
+        }
+        var pieces = _fz_below(9);
+        while (pieces > 0) {
+            var piece = _fz_piece(next);
+            next = _fz_below(24);
+            var plen = strlen(piece);
+            if (_fz_below(8) == 0) { plen = _fz_below(plen + 1); }
+            memcpy(buf + len, piece, plen);
+            len = len + plen;
+            pieces = pieces - 1;
+        }
+        if (_fz_below(3) != 0) { memcpy(buf + len, " HTTP/1.1", 9); len = len + 9; }
+        if (len > 0 && _fz_below(4) == 0) { store8(buf + _fz_below(len), _fz_below(256)); }
+
+        var path = sandhi_server_get_path_a(rq_alloc(), buf, len);
+        var i = 0;
+        while (load8(path + i) != 0) {
+            if (load8(path + i) == 32) { println("FAIL: a space in the path"); return 1; }
+            i = i + 1;
+        }
+        if (i > len) { println("FAIL: the path is longer than the request"); return 1; }
+        var got = _fz_routes(path);
+        if (got < 0) { say("FAIL: a body that is not JSON for "); println(path); return 1; }
+        bodies = bodies + got;
+        rq_leave();
+    }
+    if (bodies == 0) { println("FAIL: no request reached a response"); return 1; }
+
+    print_num(iters);
+    say(" HTTP fuzz iterations passed (");
+    print_num(bodies);
+    println(" bodies checked)");
+    return 0;
+}
+var r = main();
+syscall(SYS_EXIT, r);

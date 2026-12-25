@@ -7,8 +7,10 @@ type: reference
 # Ecosystem GitHub Action Pins
 
 > **Surveyed**: 2026-08-22, during the vidya 2.8.4 dependency cut.
-> **Status**: vidya migrated. The other five repos are **unmigrated** — this
-> file is the write-up, not a change to them.
+> **Status** (checked 2026-12-25): vidya, vyakarana and sandhi are on the new
+> majors, and sakshi pins by commit SHA. sit and hoosh are **unmigrated**.
+> This file is the write-up, not a change to them. The tables below are the
+> survey of 2026-08-22.
 >
 > This is a **cross-repo** note living in vidya only because vidya is where the
 > survey happened. Each repo owns its own workflows; nothing here has been

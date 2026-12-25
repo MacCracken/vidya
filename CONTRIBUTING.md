@@ -6,7 +6,8 @@
 2. Clone the repo
 3. Build: `cyrius build src/main.cyr build/vidya`
 4. Test: `cyrius test`
-5. Bench: `cyrius bench`
+5. Fuzz: `cyrius fuzz`
+6. Bench: `cyrius bench`
 
 ## Adding a Topic
 

@@ -101,8 +101,8 @@ vidya code <topic> <lang>
 Prints the source for `(topic, lang)` with ANSI token coloring via vyakarana — keyword=blue, string=green, number=cyan, comment=dim, operator=magenta, preprocessor=yellow, error=red-bg. Falls back to plain source for languages without a registered grammar (OpenQASM through vyakarana 2.2.1).
 
 ```sh
-vidya code quantum_computing rust
-vidya code lexing_and_parsing cyrius
+vidya code quantum/fundamentals rust
+vidya code compilers/lexing_and_parsing cyrius
 ```
 
 ### Compare implementations
@@ -162,6 +162,7 @@ Corpus summary:
 
 ```
 === Vidya Corpus Stats ===
+  Groups:     14
   Topics:     80
   Complete:   80 (all 11 languages)
   Examples:   880
@@ -171,10 +172,10 @@ Corpus summary:
 ### HTTP service
 
 ```sh
-vidya serve <port>     # 0 = ephemeral port (logged)
+vidya serve [port]     # default 8390; 0 takes a free port, which the log does not name
 ```
 
-Memory-resident HTTP service for programmatic consumers (agnoshi, hoosh). Loads the corpus once at startup; routes:
+Memory-resident HTTP service for programmatic consumers (agnoshi, hoosh). Loads the corpus once at startup, and again when a file under `content/` changes (at the next request). Plain HTTP without authentication, on every interface: see [`SECURITY.md`](../SECURITY.md). Routes:
 
 | Route | Returns |
 |---|---|
@@ -190,6 +191,10 @@ Memory-resident HTTP service for programmatic consumers (agnoshi, hoosh). Loads 
 | `GET /gaps` | Coverage gaps JSON |
 
 Paths in responses (`path` in `/compare` and `/code`) are relative to `content/`: `fundamentals/strings/rust.rs`.
+
+The server does not look at the method. A `POST`, `DELETE` or `HEAD` to a route gets the same answer as a `GET`, body included, and a request body is read and ignored. No request changes the corpus.
+
+sandhi, the HTTP server in the Cyrius stdlib, answers a malformed request itself: 400 with an empty body, and no line in the access log. An `HTTP/1.1` request must have a `Host` header (`HTTP/1.0` need not), and a space in a query is sent as `%20` or `+`. A request over 64 KiB is answered 413. `serve` takes one connection at a time, and one that sends nothing is closed with 408 after 30 seconds.
 
 ## Tracing
 
@@ -211,7 +216,13 @@ Error messages always display:
 cyrius test
 ```
 
-Auto-discovers `.tcyr` files in `tests/`. Tests cover: language enum, TOML loading, section parsing, gotcha field validation, registry operations, file discovery, content scanning.
+Auto-discovers `.tcyr` files in `tests/`. Tests cover: language enum, TOML loading, section parsing, gotcha field validation, registry operations, file discovery, the content layout and its counts, search, the JSON builders and their escaping, memory use across requests and reloads, and hot reload.
+
+```sh
+cyrius fuzz
+```
+
+Runs `fuzz/*.fcyr`: random requests, searches and TOML, a fixed seed each.
 
 ## Benchmarks
 
@@ -253,6 +264,6 @@ See [`development/content-format.md`](development/content-format.md) for the ful
 
 - **Build**: `cyrius` (Cyrius toolchain pinned in `cyrius.cyml`)
 - **Runtime**: none (static ELF binary)
-- **Vendored stdlib**: 62 modules in `lib/` (a gitignored build artifact — rehydrate with `cyrius lib sync` then `cyrius deps`; **not** `cyrius update`, which ignores the pin under wrapper drift)
+- **Vendored stdlib**: `lib/` (a gitignored build artifact; its size is in [`development/state.md`](development/state.md) — rehydrate with `cyrius lib sync` then `cyrius deps`; **not** `cyrius update`, which ignores the pin under wrapper drift)
 - **Git deps**: vyakarana (tokenizer) only — see `[deps.vyakarana]` in `cyrius.cyml`. sakshi is **not** a git dep: cyrius folds it into the stdlib snapshot as of 6.5.24, so it is declared in `[deps] stdlib`
 - **Validate (full)**: requires each language's toolchain (rustc, python3, gcc, go, npx/tsx, bash, zig, aarch64-linux-gnu binutils, qemu-user-static, qiskit, cyrius). Missing toolchains are skipped by `validate-content.sh`.

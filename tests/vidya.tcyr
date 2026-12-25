@@ -107,8 +107,12 @@ fn json_value_of(json, key) {
     var needle = str_data(str_builder_build(kb));
     var at = cstr_find(json, needle);
     if (at < 0) { return 0; }
+    return json_unescape(json, at + strlen(needle));
+}
 
-    var i = at + strlen(needle);
+# The value of the JSON string whose first byte is json[i] (the one after
+# its opening quote), up to the closing quote.
+fn json_unescape(json, i) {
     var out = str_builder_new();
     var done = 0;
     while (done == 0) {
@@ -135,6 +139,79 @@ fn json_value_of(json, key) {
         else { str_builder_add_byte(out, c); i = i + 1; }
     }
     return str_data(str_builder_build(out));
+}
+
+# One number for everything the registry holds: every topic's /info body and
+# each example's path, explanation and source, in order (xor and multiply per
+# byte, as FNV-1a does it).
+# A registry that lost a byte to reused memory hashes differently.
+fn hash_bytes(h, p, n) {
+    var i = 0;
+    while (i < n) {
+        h = (h ^ load8(p + i)) * 1099511628211;
+        i = i + 1;
+    }
+    return h;
+}
+
+fn registry_hash() {
+    var h = 1469598103934665603;
+    var entries = reg_list();
+    var i = 0;
+    while (i < vec_len(entries)) {
+        var c = vec_get(entries, i);
+        rq_enter();
+        var body = json_info_response(to_cstr_a(rq_alloc(), concept_id(c)));
+        if (body != 0) { h = hash_bytes(h, str_data(body), str_len(body)); }
+        rq_leave();
+        var exs = concept_examples(c);
+        var k = 0;
+        while (k < vec_len(exs)) {
+            var ex = vec_get(exs, k);
+            h = hash_bytes(h, str_data(example_path(ex)), str_len(example_path(ex)));
+            h = hash_bytes(h, str_data(example_explanation(ex)), str_len(example_explanation(ex)));
+            h = hash_bytes(h, str_data(example_code(ex)), str_len(example_code(ex)));
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    return h;
+}
+
+# Write the cstring `text` to `path`, replacing what is there.
+fn put_file(path, text) {
+    return file_write_all(path, text, strlen(text));
+}
+
+# 1 when alloc() takes from the global heap, 0 while a scope is open.
+fn on_global_heap() {
+    var before = alloc_used();
+    alloc(8);
+    return alloc_used() > before;
+}
+
+# Remove the content tree the hot_reload group builds.
+fn hot_reload_clean() {
+    xunlink("/tmp/vidya_tcyr_reload/g/a/concept.toml");
+    xunlink("/tmp/vidya_tcyr_reload/g/b/concept.toml");
+    xunlink("/tmp/vidya_tcyr_reload/g/c/concept.toml");
+    xunlink("/tmp/vidya_tcyr_reload/g/group.toml");
+    xrmdir("/tmp/vidya_tcyr_reload/g/a");
+    xrmdir("/tmp/vidya_tcyr_reload/g/b");
+    xrmdir("/tmp/vidya_tcyr_reload/g/c");
+    xrmdir("/tmp/vidya_tcyr_reload/g");
+    xrmdir("/tmp/vidya_tcyr_reload");
+    return 0;
+}
+
+# Every /code body of one topic, on the request arena.
+fn code_round(topic) {
+    var l = 0;
+    while (l < LANG_COUNT) {
+        json_code_response(topic, lang_stem(l));
+        l = l + 1;
+    }
+    return 0;
 }
 
 # Finish a str_builder and hand back its bytes. Goldens below are
@@ -299,7 +376,10 @@ fn main() {
       "a topic's id is its last two path components");
     assert_eq(topic_id_for_dir(str_from("strings")), 0, "a path with no group has no id");
     var cl_groups = subdirs_with(str_from("content"), "group.toml");
-    assert(vec_len(cl_groups) >= 10, "content/ has its groups");
+    # Exact counts, because a lost directory fails nothing else: 3.0.0 was
+    # released without content/build/ (an ignore rule hid it), and its CI
+    # was green on the other 77 topics. Update them with the corpus.
+    assert_eq(vec_len(cl_groups), 14, "content/ has its 14 groups");
     # A concept.toml anywhere but content/<group>/<topic>/ is never loaded,
     # so a 2.x-style content/<topic>/ or a group without group.toml would
     # vanish without a word. Count both.
@@ -326,7 +406,7 @@ fn main() {
     }
     assert_eq(cl_stray, 0, "no concept.toml directly under content/ (the 2.x layout)");
     assert_eq(cl_orphan, 0, "every topic sits in a group that has a group.toml");
-    assert(cl_raw >= 35, "the groups hold the topics");
+    assert_eq(cl_raw, 80, "the groups hold the 80 topics");
     assert_eq(load_concept(str_from("tests/fixtures/wrong_id")), 0, "a concept.toml whose id is not its path is refused");
 
     # A concept.toml with no `id`, beside an example file, must come back as
@@ -464,6 +544,16 @@ fn main() {
     assert_eq(split_last_segment(path_rest_a(default_alloc(), "/code/openqasm", 6)), 0, "/code with no topic is refused");
     assert_eq(split_last_segment(path_rest_a(default_alloc(), "/code/quantum/", 6)), 0, "/code with no language is refused");
 
+    # The access log carries the request's own method. Through 3.0.0 it said
+    # GET for a POST too.
+    test_group("access_log");
+    var al_req = "POST /search?q=x HTTP/1.1\r\nHost: x\r\n\r\n";
+    var al_path = sandhi_server_get_path_a(default_alloc(), al_req, strlen(al_req));
+    assert_streq(to_cstr(serve_log_line_a(default_alloc(), al_req, strlen(al_req), al_path, 200, 51234)),
+      "POST /search?q=x -> 200 (51234ns)", "method, path with its query, status, latency");
+    assert_streq(to_cstr(serve_log_line_a(default_alloc(), "GET  HTTP/1.1\r\n\r\n", 17, "", 400, 7)),
+      "GET (no-path) -> 400 (7ns)", "an empty path is named");
+
     # --- vec_count: the root cause of the /info count bug ---
     test_group("vec_count");
     assert_eq(vec_count(0), 0, "null vec counts 0");
@@ -576,6 +666,19 @@ fn main() {
     # quotes must arrive escaped, never raw.
     assert(cstr_contains(str_data(g_code), "print(\\\"json golden fixture\\\")") == 1,
       "/code escapes quotes in source");
+    # The whole token list of the 130-byte fixture: two comment lines, then
+    # a call with one string, the offsets counted from the file's bytes.
+    var want_tok = str_builder_new();
+    str_builder_add_cstr(want_tok, "\"tokens\":[{\"kind\":\"comment\",\"start\":0,\"len\":66},");
+    str_builder_add_cstr(want_tok, "{\"kind\":\"whitespace\",\"start\":66,\"len\":1},");
+    str_builder_add_cstr(want_tok, "{\"kind\":\"comment\",\"start\":67,\"len\":33},");
+    str_builder_add_cstr(want_tok, "{\"kind\":\"whitespace\",\"start\":100,\"len\":1},");
+    str_builder_add_cstr(want_tok, "{\"kind\":\"ident\",\"start\":101,\"len\":5},");
+    str_builder_add_cstr(want_tok, "{\"kind\":\"punctuation\",\"start\":106,\"len\":1},");
+    str_builder_add_cstr(want_tok, "{\"kind\":\"string\",\"start\":107,\"len\":21},");
+    str_builder_add_cstr(want_tok, "{\"kind\":\"punctuation\",\"start\":128,\"len\":1},");
+    str_builder_add_cstr(want_tok, "{\"kind\":\"whitespace\",\"start\":129,\"len\":1}]}");
+    assert(cstr_contains(str_data(g_code), built(want_tok)) == 1, "/code token golden");
 
     # --- Query-string injection (/search) ---
     test_group("json_search_injection");
@@ -747,24 +850,26 @@ fn main() {
     assert(json_wellformed(str_data(json_groups_response())) == 1, "corpus /groups well-formed");
     assert(json_wellformed(str_data(json_gaps_response())) == 1, "corpus /gaps well-formed");
 
-    # json_escape_a must write exactly what sandhi_json_escape writes,
-    # because the 2.8.2 injection fix rests on those rules. Checked on
-    # every single byte, a string mixing every escaped class, and every
-    # example in the corpus.
-    test_group("json_escape_matches_sandhi");
+    # Every escaped string must read back as the bytes that went in, and be
+    # sound JSON: the 2.8.2 injection fix rests on that. Checked with this
+    # file's own reader (json_unescape, json_wellformed) on every single
+    # byte, a string mixing every escaped class, and every example in the
+    # corpus. The strings come from sandhi_json_escape_a.
+    test_group("json_escape_roundtrip");
     var em_one = alloc(2);
     var em_bad = 0;
     var em_b = 1;
     while (em_b < 256) {
         store8(em_one, em_b);
         store8(em_one + 1, 0);
-        if (streq(json_escape_a(default_alloc(), em_one), sandhi_json_escape(em_one)) == 0) { em_bad = em_bad + 1; }
+        var em_lit = escaped_cstr(em_one);
+        if (json_wellformed(em_lit) == 0) { em_bad = em_bad + 1; }
+        if (streq(json_unescape(em_lit, 1), em_one) == 0) { em_bad = em_bad + 1; }
         em_b = em_b + 1;
     }
-    assert_eq(em_bad, 0, "every byte 1-255 escapes as sandhi escapes it");
-    assert_streq(json_escape_a(default_alloc(), ""), sandhi_json_escape(""), "empty string matches sandhi");
-    var em_mix = "q\"b\\s\x08t\tn\nf\x0cr\rc\x01\x1f d\x7f u\xc3\xa9 </script>";
-    assert_streq(json_escape_a(default_alloc(), em_mix), sandhi_json_escape(em_mix), "mixed string matches sandhi");
+    assert_eq(em_bad, 0, "every byte 1-255 reads back as itself");
+    assert_streq(escaped_cstr("q\"b\\s\x08t\tn\nf\x0cr\rc\x01\x1f d\x7f u\xc3\xa9 </script>"),
+      "\"q\\\"b\\\\s\\bt\\tn\\nf\\fr\\rc\\u0001\\u001f d\x7f u\xc3\xa9 </script>\"", "every escaped class, by hand");
     var em_src_bad = 0;
     var em_src_n = 0;
     var em_ci = 0;
@@ -773,15 +878,23 @@ fn main() {
         var em_ei = 0;
         while (em_exs != 0 && em_ei < vec_len(em_exs)) {
             var em_src = to_cstr(example_code(vec_get(em_exs, em_ei)));
-            var em_mine = json_escape_a(default_alloc(), em_src);
-            if (streq(em_mine, sandhi_json_escape(em_src)) == 0) { em_src_bad = em_src_bad + 1; }
+            var em_mine = escaped_cstr(em_src);
+            if (json_wellformed(em_mine) == 0) { em_src_bad = em_src_bad + 1; }
+            if (streq(json_unescape(em_mine, 1), em_src) == 0) { em_src_bad = em_src_bad + 1; }
             em_src_n = em_src_n + 1;
             em_ei = em_ei + 1;
         }
         em_ci = em_ci + 1;
     }
-    assert(em_src_n > 800, "the corpus sweep saw every example");
-    assert_eq(em_src_bad, 0, "every corpus example escapes as sandhi escapes it");
+    assert_eq(em_src_n, 880, "the corpus sweep saw every example");
+    assert_eq(em_src_bad, 0, "every corpus example reads back as itself");
+    # The escaper answers 0 when its allocator refuses. That renders as an
+    # empty string; passed on, it would be read as a pointer.
+    var em_sb = str_builder_new();
+    _rq_alloc = fail_after_n_allocs(0);
+    json_add_cstr(em_sb, "refused");
+    _rq_alloc = default_alloc();
+    assert_streq(built(em_sb), "\"\"", "a refused escape renders as an empty string");
 
     # Under the request arena a response leaves nothing on the global
     # heap: rq_leave reclaims it. One warm-up round runs first, so the
@@ -798,20 +911,169 @@ fn main() {
     assert_eq(alloc_used() - rq_u0, 0, "20 rounds of every non-/code response leave the global heap flat");
     assert(rq_alloc() == default_alloc(), "rq_leave hands back the default allocator");
 
-    # /code still leaves vyakarana's per-render stream on the global heap
-    # (vyakarana has no allocator-taking or reusable stream), but no
-    # longer the response, the escaped source or the token buffer. The
-    # second render also exercises the token-buffer reuse.
+    # /code: one token stream and one token buffer serve every render, so
+    # after the first round nothing more is taken from the global heap.
+    # Through 3.0.0 each render left its stream there, 29-119 KB. Every
+    # language of a topic, so the stream changes grammar on each reset.
     test_group("rq_arena_code");
-    rq_enter(); json_code_response("fundamentals/strings", "rust"); rq_leave();
-    var rc_u0 = alloc_used();
-    rq_enter(); var rc_body = json_code_response("fundamentals/strings", "rust");
-    var rc_ok = 0;
-    if (rc_body != 0 && rc_body != 0 - 1) { rc_ok = json_wellformed(str_data(rc_body)); }
+    rq_enter();
+    var rc_first = to_cstr(json_code_response("fundamentals/strings", "rust"));
     rq_leave();
-    var rc_used = alloc_used() - rc_u0;
-    assert_eq(rc_ok, 1, "a second /code render is well-formed");
-    assert(rc_used < 40000, "a /code render leaves under 40 KB on the global heap (~154 KB through 2.9.2)");
+    rq_enter(); code_round("fundamentals/strings"); rq_leave();
+    var rc_u0 = alloc_used();
+    rq_enter(); code_round("fundamentals/strings"); rq_leave();
+    assert_eq(alloc_used() - rc_u0, 0, "a second round of every /code response leaves the global heap flat");
+    rq_enter();
+    assert_streq(str_data(json_code_response("fundamentals/strings", "rust")), rc_first, "a reused stream renders what a new one did");
+    rq_leave();
+    assert_eq(json_wellformed(rc_first), 1, "a /code render is well-formed");
+    assert_eq(render_tokens("no_such_grammar", "x", 1), 0, "a stem without a grammar has no tokens");
+    assert(render_tokens("rust", "fn", 2) != 0, "and the stream still works after it");
+    # An input over vyakarana's window is refused before the stream is
+    # finished, so the next render must not go on with that stream.
+    assert_eq(render_tokens("rust", "fn", VYK_STREAM_CAP + 1), 0, "an input the stream refuses has no tokens");
+    assert_eq(render_tokens("no_such_grammar", "x", 1), 0, "nor has the unknown stem after it");
+
+    # Out of memory at each allocation of a first render in turn: no tokens,
+    # or all of them, never part of them.
+    var rc_ok = 0;
+    var rc_part = 0;
+    var rc_n = 0;
+    while (rc_n < 40) {
+        _render_tb = 0;
+        _render_stream = 0;
+        alloc_push(fail_after_n_allocs(rc_n));
+        var rc_tb = render_tokens("rust", "fn f() {}", 9);
+        alloc_pop();
+        if (rc_tb != 0) {
+            rc_ok = rc_ok + 1;
+            if (tokenbuf_count(rc_tb) != 8) { rc_part = rc_part + 1; }
+        }
+        rc_n = rc_n + 1;
+    }
+    assert_eq(rc_part, 0, "a render that runs out of memory gives no partial answer");
+    assert(rc_ok > 0 && rc_ok < 40, "the sweep saw both a refusal and an answer");
+    _render_tb = 0;
+    _render_stream = 0;
+
+    # A reload builds the next registry on the arena the live one is not on,
+    # and its own strings on the request arena. Through 3.0.0 each reload
+    # left ~9.4 MB on the global heap.
+    test_group("reload_memory");
+    reg_init();
+    load_all();
+    assert_eq(on_global_heap(), 1, "after a load alloc() is back on the global heap");
+    var rm_want = registry_hash();
+    var rm_topics = reg_count();
+    do_reload();
+    do_reload();
+    assert_eq(_reload_count, 2, "both reloads succeed");
+    assert_eq(on_global_heap(), 1, "after a reload alloc() is back on the global heap");
+    assert_eq(registry_hash(), rm_want, "a reloaded registry holds the same corpus");
+    # Fill the arena the next reload will use. The live registry must not be
+    # on it, and the next load must not count on zeroed memory.
+    var rm_spare = load64(&_reg_arenas + _reg_arena_next * 8);
+    reset_via(rm_spare);
+    var rm_k = 0;
+    while (rm_k < 12) {
+        memset(alloc_via(rm_spare, REG_ARENA_CHUNK), 0xAA, REG_ARENA_CHUNK);
+        rm_k = rm_k + 1;
+    }
+    assert_eq(registry_hash(), rm_want, "the live registry is not on the arena the next reload empties");
+    do_reload();
+    var rm_u0 = alloc_used();
+    do_reload();
+    do_reload();
+    do_reload();
+    do_reload();
+    assert_eq(alloc_used() - rm_u0, 0, "four more reloads leave the global heap flat");
+    assert_eq(registry_hash(), rm_want, "and the corpus as it was");
+    assert_eq(reg_count(), rm_topics, "with every topic");
+    assert_eq(load64(&_load_rb + 8), LOAD_FILE_MAX, "the read buffer never grew");
+    # Without memory for the read buffer or for the arena there is no scope,
+    # and the load falls back to the global heap.
+    var rm_rb = load64(&_load_rb);
+    store64(&_load_rb, 0);
+    store64(&_load_rb + 8, 0);
+    alloc_push(fail_after_n_allocs(0));
+    var rm_no_buf = reg_scope_open();
+    alloc_pop();
+    assert_eq(rm_no_buf, 0, "no read buffer, no arena scope");
+    store64(&_load_rb, rm_rb);
+    store64(&_load_rb + 8, LOAD_FILE_MAX);
+    var rm_slot = &_reg_arenas + _reg_arena_next * 8;
+    var rm_arena = load64(rm_slot);
+    store64(rm_slot, 0);
+    REG_ARENA_CHUNK = ALLOC_MAX + 1;
+    assert_eq(reg_scope_open(), 0, "no arena, no arena scope");
+    REG_ARENA_CHUNK = 1048576;
+    store64(rm_slot, rm_arena);
+
+    # Hot reload end to end, on a content tree of its own. The first reload
+    # reads one topic that changed and one that fails to load, so the live
+    # registry has to keep the old title: that needs it on the other arena
+    # and not swapped. Then the repair and two more edits are seen: one in a
+    # topic that was there all along, one in the topic a reload has added.
+    # Each edit is checked through _reload_pending, because do_reload() reads
+    # the tree whether or not the watch saw anything.
+    test_group("hot_reload");
+    assert_eq(_hot_reload_mask(), 970, "modify, close-write, moved from / to, create, delete");
+    var hr_dir = "/tmp/vidya_tcyr_reload";
+    var hr_a = "/tmp/vidya_tcyr_reload/g/a/concept.toml";
+    var hr_b = "/tmp/vidya_tcyr_reload/g/b/concept.toml";
+    var hr_c = "/tmp/vidya_tcyr_reload/g/c/concept.toml";
+    hot_reload_clean();      # what a killed run left behind
+    xmkdir_p("/tmp/vidya_tcyr_reload/g/a", 0x1ED);
+    put_file("/tmp/vidya_tcyr_reload/g/group.toml", "id = \"g\"\ntitle = \"G\"\norder = 1\n");
+    put_file(hr_a, "id = \"g/a\"\ntitle = \"One\"\n");
+    reg_init();
+    _content_dir = str_from(hr_dir);
+    _reload_count = 0;
+    _reload_failures = 0;
+    assert_eq(load_all(), 1, "the test tree has one topic");
+    inotify_init_watches();
+    assert(_inotify_fd >= 0, "the content watch opens on this architecture");
+    inotify_drain();
+    assert_eq(_reload_pending, 0, "no edit, no reload");
+    put_file(hr_a, "id = \"g/a\"\ntitle = \"Two\"\n");
+    xmkdir_p("/tmp/vidya_tcyr_reload/g/b", 0x1ED);
+    put_file(hr_b, "id = \"g/wrong\"\ntitle = \"B\"\n");
+    inotify_drain();
+    assert_eq(_reload_pending, 1, "an edit asks for a reload");
+    do_reload();
+    assert_eq(_reload_pending, 0, "which the reload answers");
+    assert_eq(_reload_failures, 1, "a topic with a wrong id fails it");
+    assert_eq(on_global_heap(), 1, "after a failed reload alloc() is back on the global heap");
+    assert_eq(reg_count(), 1, "the live registry stays");
+    assert_streq(to_cstr(concept_title(reg_get("g/a"))), "One", "as it was before the failed reload");
+    put_file(hr_b, "id = \"g/b\"\ntitle = \"B\"\n");
+    inotify_drain();
+    assert_eq(_reload_pending, 1, "the repair of the failed topic is seen");
+    do_reload();
+    assert_eq(_reload_count, 1, "and the reload succeeds");
+    assert_eq(reg_count(), 2, "with the repaired topic");
+    assert_streq(to_cstr(concept_title(reg_get("g/a"))), "Two", "and the edit that came with it");
+    put_file(hr_a, "id = \"g/a\"\ntitle = \"Three\"\n");
+    inotify_drain();
+    assert_eq(_reload_pending, 1, "an edit after a good reload is seen");
+    xmkdir_p("/tmp/vidya_tcyr_reload/g/c", 0x1ED);
+    put_file(hr_c, "id = \"g/c\"\ntitle = \"C\"\n");
+    inotify_drain();
+    do_reload();
+    assert_streq(to_cstr(concept_title(reg_get("g/a"))), "Three", "and served");
+    assert_eq(reg_count(), 3, "with the topic added meanwhile");
+    inotify_drain();
+    assert_eq(_reload_pending, 0, "no edit since, no reload");
+    put_file(hr_c, "id = \"g/c\"\ntitle = \"Four\"\n");
+    inotify_drain();
+    assert_eq(_reload_pending, 1, "an edit in a topic that a good reload added is seen");
+    do_reload();
+    assert_streq(to_cstr(concept_title(reg_get("g/c"))), "Four", "and served too");
+    sys_close(_inotify_fd);
+    _inotify_fd = 0 - 1;
+    hot_reload_clean();
+    reg_init();
+    load_all();
 
     # `serve` recalibrates sakshi's clock once CLOCK_RECAL_NS (an hour)
     # has passed since the last calibration, and not before.
@@ -856,7 +1118,7 @@ fn main() {
     # as -1. That collides with validate_one's VALIDATE_SKIP sentinel, so
     # validate_one maps rc < 0 to a FAIL: a crashing example must never
     # be silently counted as skipped.
-    assert_eq(exec_cmd("kill -SEGV $$"), 0 - 1, "exec_cmd: signal death is -1");
+    assert_eq(exec_cmd("ulimit -c 0; kill -SEGV $$"), 0 - 1, "exec_cmd: signal death is -1");
 
     # Toolchain probes: present → 0, absent → non-zero (a SKIP, not a FAIL).
     assert_eq(exec_cmd("command -v sh >/dev/null 2>&1"), 0, "probe: sh present");
@@ -882,4 +1144,4 @@ fn main() {
 }
 
 var exit_code = main();
-syscall(60, exit_code);
+syscall(SYS_EXIT, exit_code);

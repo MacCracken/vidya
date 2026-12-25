@@ -77,6 +77,9 @@ build/vidya serve 8080                            # HTTP: GET /groups, /info/{gr
 # Run the Cyrius test suite for the CLI itself
 cyrius test
 
+# Run the fuzz harnesses (requests, searches, TOML)
+cyrius fuzz
+
 # Run benchmarks
 cyrius bench
 ```

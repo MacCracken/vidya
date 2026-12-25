@@ -422,8 +422,23 @@ fn extract_explanation(code, prefix) {
 var LOAD_FILE_MAX = 1048576;
 
 # The read buffer every load shares, as file_read_whole_into's { ptr, cap }
-# pair. It grows to the largest file once and is then reused.
+# pair. load_buffer makes it at the size of the largest file the loader
+# accepts, so no read ever grows it: a growth inside a registry's scope
+# would put this buffer on an arena that a later reload empties. Only the
+# pages a file reaches become resident.
 var _load_rb: i64[2];
+
+# Make the read buffer, once. Returns 0 when there is no memory for it.
+# The test is on its size, because a file read before the first registry
+# (load_concept on its own) has made a smaller one.
+fn load_buffer() {
+    if (load64(&_load_rb + 8) >= LOAD_FILE_MAX) { return 1; }
+    var p = alloc(LOAD_FILE_MAX + 1);
+    if (p == 0) { return 0; }
+    store64(&_load_rb, p);
+    store64(&_load_rb + 8, LOAD_FILE_MAX);
+    return 1;
+}
 
 # memcpy, 8 bytes at a time. lib/string.cyr's memcpy copies one byte
 # per iteration, and the loader copies the whole corpus (6.3 MB) on
@@ -701,7 +716,7 @@ fn load_group(group_dir, name) {
     if (id == 0) { return 0; }
     if (str_eq(id, name) == 0) { return 0; }
     var g = group_new(id, bayan_toml_get_by_cstr(pairs, "title"),
-                      bayan_toml_get_by_cstr(pairs, "description"));
+      bayan_toml_get_by_cstr(pairs, "description"));
     var order = bayan_toml_get_by_cstr(pairs, "order");
     if (order != 0) { store64(g + 24, str_to_int(order)); }
     return g;
@@ -768,10 +783,50 @@ fn scan_content(groups, entries, index, strict) {
     return 1;
 }
 
+# ================================================================
+# Registry arenas — the memory a load is built on
+# ================================================================
+# Each load builds its registry on one of two arenas, and a load that
+# becomes the live registry makes the other arena the next one. So a
+# reload uses the memory of the registry before last again, and `serve`
+# holds two registries (~9 MB each) however often content/ is edited.
+# Through 3.0.0 every reload left its predecessor on the bump heap.
+#
+# alloc_push routes every alloc() in between to the arena, bayan's
+# toml_parse included, which takes no allocator. Whatever must outlive the
+# registry has to exist before the scope opens: that is only the read
+# buffer (load_buffer).
+var REG_ARENA_CHUNK = 1048576;
+var _reg_arenas: i64[2];
+var _reg_arena_next = 0;    # never the arena the live registry is on
+
+# Empty the arena the next registry goes on, and route alloc() to it.
+# Returns 1, or 0 when there is no memory for the arena or the read buffer:
+# the load then uses the bump heap. Pair a 1 with alloc_pop.
+fn reg_scope_open() {
+    if (load_buffer() == 0) { return 0; }
+    var slot = &_reg_arenas + _reg_arena_next * 8;
+    if (load64(slot) == 0) { store64(slot, arena_allocator_growable(REG_ARENA_CHUNK)); }
+    var al = load64(slot);
+    if (al == 0) { return 0; }
+    reset_via(al);
+    return alloc_push(al) == 0;
+}
+
+# The registry just built is the live one: the next load gets the other
+# arena.
+fn reg_arena_flip() {
+    _reg_arena_next = 1 - _reg_arena_next;
+    return 0;
+}
+
 # Load all groups and topics from content/
 fn load_all() {
     sakshi_span_enter("load_all", 8);
+    var scoped = reg_scope_open();
     scan_content(_groups, _reg_entries, _reg_index, 0);
+    if (scoped == 1) { alloc_pop(); }
+    reg_arena_flip();
     sakshi_span_exit();
     return reg_count();
 }
@@ -785,33 +840,35 @@ fn load_all() {
 # All-or-nothing: a partial-reload failure (one bad concept.toml)
 # leaves the live registry untouched.
 #
-# Bump-allocator note: the replaced registry is never freed. Since
-# 2.9.3 the loader reads each file at its own size, so a reload costs
-# ~9.4 MB (6.3 MB of it the corpus files), down from ~77 MB. Freeing the
-# old registry needs it built on an arena, and bayan's toml_parse takes
-# no allocator (roadmap, "Waiting on a trigger").
+# Memory: the next registry is built on the arena the live one is not on
+# ("Registry arenas" above), and a reload's log lines and watch paths on
+# the request arena, so repeated reloads take nothing more from the heap.
 
-# IN_NONBLOCK + watch mask constants — referenced numerically because
-# the cyrius stdlib's InotifyEvent enum is in syscalls_x86_64_linux
-# (peer module, not directly visible here without per-arch wiring).
-# Mask = IN_MODIFY|IN_CLOSE_WRITE|IN_MOVED_FROM|IN_MOVED_TO|IN_CREATE|IN_DELETE
-#      = 2|8|64|128|256|512 = 970
-fn _hot_reload_mask() { return 970; }
-fn _hot_reload_in_nonblock() { return 2048; }
+fn _hot_reload_mask() {
+    return IN_MODIFY | IN_CLOSE_WRITE | IN_MOVED_FROM | IN_MOVED_TO | IN_CREATE | IN_DELETE;
+}
 
 # Open inotify fd in non-blocking mode and add watches on content/
 # root + every group and topic dir. Idempotent: closes any prior fd first.
-# Called once at serve start (cmd_serve) and again after each
-# successful reload (so newly-added topic dirs get watched).
+# Called once at serve start (cmd_serve) and again after each reload, good
+# or failed (so newly-added topic dirs get watched).
 fn inotify_init_watches() {
     if (_inotify_fd >= 0) {
         sys_close(_inotify_fd);
         _inotify_fd = 0 - 1;
     }
-    # syscall(294) = SYS_inotify_init1 on x86_64 + aarch64.
-    var fd = syscall(294, _hot_reload_in_nonblock());
+    # Through 3.0.0 this was a raw syscall(294), inotify_init1 on x86_64
+    # but kexec_file_load on aarch64: no aarch64 release could hot-reload.
+    var fd = sys_inotify_init();
     if (fd < 0) {
         sakshi_warn("inotify_init1 failed; hot-reload disabled", 41);
+        return 0;
+    }
+    # inotify_drain reads until there is nothing left, which on a blocking
+    # fd would stop the server.
+    if (fd_set_nonblocking(fd) < 0) {
+        sys_close(fd);
+        sakshi_warn("inotify fd stays blocking; hot-reload disabled", 46);
         return 0;
     }
     _inotify_fd = fd;
@@ -868,20 +925,24 @@ fn inotify_drain() {
 # failure (live registry untouched in either case — the caller
 # swaps only on success).
 fn build_next_registry() {
+    var scoped = reg_scope_open();
     _reg_entries_next = vec_new();
     _reg_index_next = map_new();
     _groups_next = vec_new();
-    # A malformed group.toml or concept.toml mid-reload leaks the partial
-    # staging registry; the live one is unaffected.
-    return scan_content(_groups_next, _reg_entries_next, _reg_index_next, 1);
+    # A malformed group.toml or concept.toml mid-reload leaves a partial
+    # staging registry on the spare arena, which the next reload empties;
+    # the live one is unaffected.
+    var ok = scan_content(_groups_next, _reg_entries_next, _reg_index_next, 1);
+    if (scoped == 1) { alloc_pop(); }
+    return ok;
 }
 
-# Atomic swap — two pointer assignments under the single accept
-# thread. The next request reads the new pair; older response
-# allocations referencing the old vec/map stay valid for as long as
-# anything still points at them (vec/map are heap-resident, never
-# freed by the bump allocator).
+# Atomic swap — pointer assignments under the single accept thread,
+# between two requests. The registry it replaces stays readable until the
+# next reload builds on its arena, so nothing may keep a pointer into the
+# registry from one request to the next.
 fn swap_registry() {
+    reg_arena_flip();
     _reg_entries = _reg_entries_next;
     _reg_index = _reg_index_next;
     _groups = _groups_next;
@@ -892,11 +953,13 @@ fn swap_registry() {
 }
 
 # Orchestrator: build, swap on success, log timing + outcome.
-# Re-installs inotify watches after a successful swap so that
-# newly-added topic dirs get covered.
+# Re-installs the inotify watches either way, so that newly-added
+# topic dirs get covered.
 fn do_reload() {
     var t0 = _sk_now_ns();
     var ok = build_next_registry();
+    if (ok == 1) { swap_registry(); }
+    var scoped = rq_scope_open();
     if (ok != 1) {
         _reload_failures = _reload_failures + 1;
         var sb1 = str_builder_new();
@@ -910,9 +973,9 @@ fn do_reload() {
         # triggered nothing: the reload that would watch it never ran.
         inotify_init_watches();
         _reload_pending = 0;
+        rq_scope_close(scoped);
         return 0;
     }
-    swap_registry();
     inotify_init_watches();
     _reload_count = _reload_count + 1;
     var dt = _sk_now_ns() - t0;
@@ -927,6 +990,7 @@ fn do_reload() {
     var line = str_builder_build(sb);
     sakshi_info(str_data(line), str_len(line));
     _reload_pending = 0;
+    rq_scope_close(scoped);
     return 0;
 }
 
@@ -1160,13 +1224,8 @@ fn cmd_compare(topic_id, lang1_str, lang2_str) {
 # `lang_stem(l)` ("rust", "python", "asm_x86_64", "cyrius", …)
 # matches the names vyakarana registers its grammars under, for
 # all 11 languages (OpenQASM since vyakarana 2.3.5). Both call
-# sites still ask `has_grammar()` first, and for a stem it does
+# sites tokenize through render_tokens, and for a stem vyakarana does
 # not know they return the plain source with no tokens.
-#
-# 2.7.1: migrated from 1.x `tokenize_source(src, lang)` to the
-# 2.x streaming API (`tokenize_stream_new` / `_feed` / `_finish`
-# / `_free`) per vyakarana ADR 0017. Same observable output;
-# the dance is captured at each call site.
 
 # ANSI SGR opener for a vyakarana kind name. Empty string for
 # kinds that should render in the terminal default. Reset with
@@ -1182,24 +1241,30 @@ fn ansi_open_for_kind(kname) {
     return "";
 }
 
-# One token buffer for every /code render, emptied before use and
-# kept at its high-water capacity. It lives on the default allocator.
-# A fresh tokenbuf per request left its arrays on the bump heap, ~45 %
-# of what a /code request still leaves (24–98 KB a request, measured
-# at 2.9.3). The stream itself is still new per render, because
-# vyakarana has no way to reuse one or to take an allocator.
-#
-# ⚠ `tokenbuf_drop_front` is exported and documented, but it is not on
-# vyakarana's public-API list. The rq_arena_code test renders twice,
-# so a rename shows up there as a failure on the bump.
+# One token stream and one token buffer serve every render, reset before
+# each and kept at the size of the largest example rendered so far. The
+# default allocator frees nothing, so through 3.0.0 the new stream of each
+# /code request stayed on the bump heap (29–119 KB a request). They must
+# live there: vyakarana also fills caches on first use, which is why a
+# render is never run inside an alloc_push scope.
 var _render_tb = 0;
+var _render_stream = 0;
 
-fn render_tokenbuf() {
-    if (_render_tb == 0) {
-        _render_tb = tokenbuf_new();
-        return _render_tb;
+# The tokens of `src` (`n` bytes) in the grammar `stem`, or 0 when
+# vyakarana has no such grammar or refuses the input. They stay valid until
+# the next call. This is the streaming API's whole-input form (vyakarana
+# ADR 0017): one feed, then finish.
+fn render_tokens(stem, src, n) {
+    if (_render_tb == 0) { _render_tb = tokenbuf_new(); }
+    if (_render_stream == 0) {
+        _render_stream = tokenize_stream_new(stem);
+    } elif (tokenize_stream_reset(_render_stream, stem) == 0) {
+        return 0;
     }
-    tokenbuf_drop_front(_render_tb, tokenbuf_count(_render_tb));
+    tokenbuf_reset(_render_tb);
+    # Refused for a missing stream too, i.e. an unknown stem or no memory.
+    if (tokenize_stream_feed(_render_stream, src, n) != VYK_OK) { return 0; }
+    tokenize_stream_finish(_render_stream, _render_tb);
     return _render_tb;
 }
 
@@ -1231,24 +1296,13 @@ fn cmd_code(topic_id, lang_str) {
     var stem = lang_stem(l);
     var src_len = strlen(src);
 
-    # No vyakarana grammar for this stem — print plain.
-    if (has_grammar(stem) == 0) {
+    # No tokens (no vyakarana grammar for this stem) — print plain.
+    var tb = render_tokens(stem, src, src_len);
+    if (tb == 0) {
         sys_write(1, src, src_len);
         if (src_len > 0 && load8(src + src_len - 1) != 10) { println(""); }
         return 0;
     }
-
-    # vyakarana 2.x streaming API (ADR 0017): new → feed → finish → free.
-    var stream = tokenize_stream_new(stem);
-    if (stream == 0) {
-        sys_write(1, src, src_len);
-        if (src_len > 0 && load8(src + src_len - 1) != 10) { println(""); }
-        return 0;
-    }
-    var tb = tokenbuf_new();
-    tokenize_stream_feed(stream, src, src_len);
-    tokenize_stream_finish(stream, tb);
-    tokenize_stream_free(stream);
 
     var n = tokenbuf_count(tb);
     var i = 0;
@@ -1569,6 +1623,21 @@ fn rq_leave() {
     return 0;
 }
 
+# The request arena for code that allocates with plain alloc(), str_* and
+# vec_*: a reload's log lines and watch paths. Everything allocated before
+# rq_scope_close dies there. Returns what rq_scope_close must be given: 1,
+# or 0 when there is no arena and alloc() stays on the bump heap.
+fn rq_scope_open() {
+    rq_enter();
+    return alloc_push(_rq_arena) == 0;
+}
+
+fn rq_scope_close(scoped) {
+    if (scoped == 1) { alloc_pop(); }
+    rq_leave();
+    return 0;
+}
+
 # ================================================================
 # Clock recalibration — `serve` only
 # ================================================================
@@ -1597,11 +1666,11 @@ fn clock_recal_due(now) {
 # ================================================================
 # JSON emission helpers
 # ================================================================
-# Every user- and content-derived string goes out through
-# json_escape_a (sandhi_json_escape's rules, on the request allocator;
-# see below). It returns a *fully quoted* JSON string literal (it emits
-# its own surrounding quotes), so callers must not wrap the result in
-# quotes of their own.
+# Every user- and content-derived string goes out through json_add_cstr
+# or json_add_str, which escape it with sandhi_json_escape_a on the
+# request allocator. That returns a *fully quoted* JSON string literal (it
+# emits its own surrounding quotes), so callers must not add quotes of
+# their own.
 #
 # Skipping this is a structure-injection hole, not a cosmetic one:
 # sandhi percent-decodes query params before we ever see them
@@ -1616,74 +1685,13 @@ fn clock_recal_due(now) {
 # the escaper would allocate once per element on /list and /gaps.
 #
 # cstr variant — input must be NUL-terminated (query params, static
-# literals). 0 renders as an empty JSON string.
+# literals). 0 renders as an empty JSON string, and so does a string whose
+# escaped copy the allocator refuses.
 fn json_add_cstr(sb, c) {
     var a = rq_alloc();
-    if (c == 0) { return str_builder_add_cstr_a(a, sb, "\"\""); }
-    return str_builder_add_cstr_a(a, sb, json_escape_a(a, c));
-}
-
-# Escaped length of one byte, under sandhi_json_escape's rules.
-fn _json_esc_len(c) {
-    if (c == 34 || c == 92) { return 2; }
-    if (c == 8 || c == 9 || c == 10 || c == 12 || c == 13) { return 2; }
-    if (c < 32) { return 6; }
-    return 1;
-}
-
-# `c` as a fully quoted JSON string literal, allocated from `a`: the
-# same bytes as sandhi_json_escape(c), which the json_escape_matches_sandhi
-# test checks. vidya has its own because sandhi_json_escape_a (sandhi
-# 1.13.7) builds its result with a plain str_builder_new(), i.e. on the
-# global bump heap whatever `a` is. Under a request arena that left
-# every escaped string behind, ~19 KB per /list. This sizes the output
-# first and fills one allocation from `a`.
-fn json_escape_a(a, c) {
-    var n = 2;
-    var i = 0;
-    while (load8(c + i) != 0) {
-        n = n + _json_esc_len(load8(c + i));
-        i = i + 1;
-    }
-    var out = alloc_via(a, n + 1);
-    if (out == 0) { return "\"\""; }
-    store8(out, 34);
-    var o = 1;
-    i = 0;
-    while (load8(c + i) != 0) {
-        var b = load8(c + i);
-        if (b == 34 || b == 92) {
-            store8(out + o, 92); store8(out + o + 1, b); o = o + 2;
-        } elif (b == 8) {
-            store8(out + o, 92); store8(out + o + 1, 98); o = o + 2;
-        } elif (b == 9) {
-            store8(out + o, 92); store8(out + o + 1, 116); o = o + 2;
-        } elif (b == 10) {
-            store8(out + o, 92); store8(out + o + 1, 110); o = o + 2;
-        } elif (b == 12) {
-            store8(out + o, 92); store8(out + o + 1, 102); o = o + 2;
-        } elif (b == 13) {
-            store8(out + o, 92); store8(out + o + 1, 114); o = o + 2;
-        } elif (b < 32) {
-            # \u00XX, lowercase hex, as sandhi writes it (RFC 8259).
-            var hi = (b >> 4) & 0xF;
-            var lo = b & 0xF;
-            var h1 = 48 + hi;
-            if (hi >= 10) { h1 = 87 + hi; }
-            var h2 = 48 + lo;
-            if (lo >= 10) { h2 = 87 + lo; }
-            store8(out + o, 92); store8(out + o + 1, 117);
-            store8(out + o + 2, 48); store8(out + o + 3, 48);
-            store8(out + o + 4, h1); store8(out + o + 5, h2);
-            o = o + 6;
-        } else {
-            store8(out + o, b); o = o + 1;
-        }
-        i = i + 1;
-    }
-    store8(out + o, 34);
-    store8(out + o + 1, 0);
-    return out;
+    var lit = sandhi_json_escape_a(a, c);
+    if (lit == 0) { lit = "\"\""; }
+    return str_builder_add_cstr_a(a, sb, lit);
 }
 
 # Str variant — a Str is a borrowed (data, len) pair and is NOT
@@ -1802,6 +1810,28 @@ fn split_last_segment(s) {
     if (load8(s + cut + 1) == 0) { return 0; }
     store8(s + cut, 0);
     return s + cut + 1;
+}
+
+# One access-log line, as a Str on allocator `a`:
+#   <method> <path> -> <status> (<elapsed_ns>ns)
+# The method is read from the request. http_route does not look at it, so a
+# POST to a route is answered as a GET is, and only the log tells them
+# apart. Through 3.0.0 the line said GET for every request.
+fn serve_log_line_a(a, buf, blen, path, status, elapsed_ns) {
+    var sb = str_builder_new_a(a);
+    str_builder_add_cstr_a(a, sb, sandhi_server_get_method_a(a, buf, blen));
+    str_builder_add_cstr_a(a, sb, " ");
+    if (load8(path) != 0) {
+        str_builder_add_cstr_a(a, sb, path);
+    } else {
+        str_builder_add_cstr_a(a, sb, "(no-path)");
+    }
+    str_builder_add_cstr_a(a, sb, " -> ");
+    str_builder_add_int_a(a, sb, status);
+    str_builder_add_cstr_a(a, sb, " (");
+    str_builder_add_int_a(a, sb, elapsed_ns);
+    str_builder_add_cstr_a(a, sb, "ns)");
+    return str_builder_build_a(a, sb);
 }
 
 # GET /groups — every group with its title, description and topic count.
@@ -1995,33 +2025,26 @@ fn json_code_response(topic_id, lang_str) {
     str_builder_add_cstr_a(a, sb, ",\"path\":");
     json_add_str(sb, example_path(ex));
     str_builder_add_cstr_a(a, sb, ",\"source\":");
-    # json_escape_a returns a fully quoted JSON string literal.
-    str_builder_add_cstr_a(a, sb, json_escape_a(a, src));
+    json_add_cstr(sb, src);
     str_builder_add_cstr_a(a, sb, ",\"tokens\":[");
 
-    if (has_grammar(stem) == 1) {
-        var stream = tokenize_stream_new(stem);
-        if (stream != 0) {
-            var tb = render_tokenbuf();
-            tokenize_stream_feed(stream, src, strlen(src));
-            tokenize_stream_finish(stream, tb);
-            tokenize_stream_free(stream);
-            var n = tokenbuf_count(tb);
-            var i = 0;
-            while (i < n) {
-                if (i > 0) { str_builder_add_cstr_a(a, sb, ","); }
-                var k  = tokenbuf_kind(tb, i);
-                var s  = tokenbuf_start(tb, i);
-                var lt = tokenbuf_len(tb, i);
-                str_builder_add_cstr_a(a, sb, "{\"kind\":\"");
-                str_builder_add_cstr_a(a, sb, kind_name(k));
-                str_builder_add_cstr_a(a, sb, "\",\"start\":");
-                str_builder_add_int_a(a, sb, s);
-                str_builder_add_cstr_a(a, sb, ",\"len\":");
-                str_builder_add_int_a(a, sb, lt);
-                str_builder_add_cstr_a(a, sb, "}");
-                i = i + 1;
-            }
+    var tb = render_tokens(stem, src, strlen(src));
+    if (tb != 0) {
+        var n = tokenbuf_count(tb);
+        var i = 0;
+        while (i < n) {
+            if (i > 0) { str_builder_add_cstr_a(a, sb, ","); }
+            var k  = tokenbuf_kind(tb, i);
+            var s  = tokenbuf_start(tb, i);
+            var lt = tokenbuf_len(tb, i);
+            str_builder_add_cstr_a(a, sb, "{\"kind\":\"");
+            str_builder_add_cstr_a(a, sb, kind_name(k));
+            str_builder_add_cstr_a(a, sb, "\",\"start\":");
+            str_builder_add_int_a(a, sb, s);
+            str_builder_add_cstr_a(a, sb, ",\"len\":");
+            str_builder_add_int_a(a, sb, lt);
+            str_builder_add_cstr_a(a, sb, "}");
+            i = i + 1;
         }
     }
 

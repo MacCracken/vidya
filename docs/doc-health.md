@@ -6,7 +6,7 @@ type: state
 
 # Documentation Health — vidya
 
-> **Last refresh**: 2026-10-28 (the v3.0.0 reorganization, then the v2.9.6, v2.9.5, v2.9.4, v2.9.3 and v2.9.2 ships; the 2026-10-27 roadmap cleanup and v2.9.1 ship below them). Before that, 2026-10-23 (v2.9.0, plus the 2.8.7 and 2.8.6 blocks from the same day). 2.8.5 shipped without a sweep, so its state was back-filled in the 2.8.6 block.
+> **Last refresh**: 2026-12-25 (v3.0.1). Before that, 2026-10-28 (the v3.0.0 reorganization, then the v2.9.6, v2.9.5, v2.9.4, v2.9.3 and v2.9.2 ships; the 2026-10-27 roadmap cleanup and v2.9.1 ship below them). Before that, 2026-10-23 (v2.9.0, plus the 2.8.7 and 2.8.6 blocks from the same day). 2.8.5 shipped without a sweep, so its state was back-filled in the 2.8.6 block.
 >
 > **Previous refresh**: 2026-05-16 (v2.7.1 ship — first scaffold + first sweep + standards-conformance pass). **Sweep fixes**: `BENCHMARKS.md` (v2.1.0 / 35 topics → v2.7.1 / 74 topics), `docs/usage.md` (added `code` + `serve`, 36 → 74 topics), `docs/sources.md` (Cyrius row added), `docs/development/learning-paths.md` (5 → 12 paths, 65 verified topic IDs). **Standards-conformance additions**: `CODE_OF_CONDUCT.md` (required), `docs/adr/` tier (template + README + 2 ADRs covering Rust→Cyrius port and vyakarana streaming migration — the latter retires `content-expansion-2026-04-08.md` into ADR 0001), `docs/architecture/README.md` (index), `docs/guides/getting-started.md` (zero-to-CLI), `docs/examples/README.md` (placeholder for consumer-integration examples), `docs/development/state.md` (volatile-state ledger — cyrius pin moved out of CLAUDE.md per first-party-documentation §"CLAUDE.md"). | **Refresh cadence**: when docs are touched, update the affected row.
 >
@@ -17,6 +17,20 @@ type: state
 This is a **ledger**, not a one-time audit. Rewrite-in-place as docs change.
 
 ---
+
+## 2026-12-25 (v3.0.1) — the lost group, flat memory, cyrius 6.7.24
+
+| Doc | Change |
+|---|---|
+| `CHANGELOG.md` | 3.0.1 entry. |
+| `docs/architecture/overview.md` | The reload's memory (two arenas), "Known limits" (nothing accumulates after warm-up; the server listens on every interface, takes any method, and waits 30 s for a silent client), the re-watch after a failed reload, `fuzz/`, test and `lib/` counts. The "last updated" line said v2.3.5. |
+| `docs/usage.md` | Two `vidya code` examples used 2.x ids; the stats block lacked `Groups`; `serve 0` does not log its port, as the page said; what `serve` does with other methods and with malformed requests; the fuzz harnesses. |
+| `SECURITY.md` | `vidya serve`, its `INADDR_ANY` and that it takes any method, which the file did not name; the 3.x line. |
+| `docs/development/roadmap.md` | Three trigger rows shipped (leak-free reload, `/code`, sandhi's escaper); the Zig pin row removed, since CI has taken Arch's `zig` from 2.9.4 on; the other rows re-checked at cyrius 6.7.24, Zig 0.17.1 and qiskit-qasm3-import 0.6.0. |
+| `docs/development/state.md` | Version, pins, sizes, gates, `lib/` count, the 3.0.1 posture line, the zugot row. |
+| `docs/development/ecosystem-action-pins.md` | Status re-checked: sit and hoosh are the two left. |
+| `BENCHMARKS.md` | 3.0.0 against 3.0.1. |
+| `README.md`, `CONTRIBUTING.md`, `CLAUDE.md`, `docs/sources.md` | `cyrius fuzz`, the pinned corpus counts, the toolchain version. |
 
 ## 2026-10-28 (v3.0.0) — the content reorganization
 

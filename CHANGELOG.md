@@ -7,6 +7,168 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.0.1] — 2026-12-24
+
+Three topics that were missing from 3.0.0, a server whose memory stays
+flat, and cyrius 6.7.24.
+
+### Fixed — the `build` group was missing from 3.0.0
+
+The 3.0.0 release has 13 groups, 77 topics and 847 examples, not 14, 80 and
+880. `build/build_systems`, `build/package_resolution` and
+`build/reproducible_builds` were in the working tree, and the 3.0.0 entry
+counts them, but `.gitignore`'s `build/` rule also matches `content/build/`,
+so the commit left the group out. CI was green on the 77 topics it had. The
+group is back, its examples as in 2.9.6 and its three `concept.toml` files
+with the ids that the 3.0.0 entry lists.
+
+- `.gitignore`'s directory rules (`build/`, `lib/`, `coverage/`,
+  `criterion/`) now start with a slash, so they match at the repo root only.
+- `cyrius test` pins the corpus at 14 groups, 80 topics and 880 examples. It
+  asked for at least 10 and 35, which 77 topics pass.
+
+### Fixed — `vidya serve`
+
+- **A hot reload leaves no memory behind.** Each registry is built on one of
+  two arenas, and a reload empties the one that is not live. Through 3.0.0
+  every reload kept the registry it replaced. Resident memory of `serve`
+  over 20 edits: 3.0.0 goes from 14.9 to 234 MB; 3.0.1 from 15.3 to 24.5 MB
+  at the first reload, and stays there.
+- **`/code` leaves no memory behind.** One vyakarana stream and one token
+  buffer serve every render (`tokenize_stream_reset`, vyakarana 2.10.1).
+  Through 3.0.0 each request left its stream, 29–119 KB. 300 requests for
+  `fundamentals/strings` in Rust add 8 MB to 3.0.0; in 3.0.1 the first adds
+  0.2 to 0.7 MB and the others nothing. All 880 examples add 2 to 6 MB, and
+  a second round of them nothing. The kernel's transparent huge pages make
+  it vary from run to run: with those off it is 3.2 to 4.0 MB.
+- **Hot reload works on aarch64.** The watch was opened with the raw syscall
+  number 294, which is `inotify_init1` on x86_64 and `kexec_file_load` on
+  aarch64, so the aarch64 binary logged "inotify_init1 failed; hot-reload
+  disabled". It now calls the stdlib's `sys_inotify_init`. Checked under
+  `qemu-aarch64`: an edit is reloaded, and all 223 tests pass there. That
+  number had been there since hot reload arrived in 2.3.6.
+- **The access log names the request's method.** `serve` does not look at the
+  method, and answers a `POST` or `DELETE` as it answers a `GET`. The log
+  wrote `GET` for all of them.
+
+### Fixed — content, tests and CI
+
+- **`networking/fundamentals/cyrius.cyr` wrote past its port table.** The
+  table is indexed by port, 0 to 65535, but 2.9.5 had cut it to 8,192
+  entries while `net_init` still cleared 65,536. The 458,752 bytes past its
+  end went unnoticed at cyrius 6.7.18 and crash the example at 6.7.24. The
+  table has 65,536 entries again, and `connect` refuses a port outside them
+  as `bind` already did. A scan of the other Cyrius examples for a `memset`
+  or `memcpy` of a constant size beyond its array found none.
+- **The fuzz harnesses run again, on vidya's own code.** Two of the three did
+  not compile (they included `lib/toml.cyr`, which cyrius 6.1 dropped), the
+  third fuzzed a copy of a parser that vidya no longer has, and as `.cyr`
+  files `cyrius fuzz` did not find any of them. They are `.fcyr` now:
+  requests against the real path parser and response builders, where every
+  body must be complete JSON; searches against a separate field-by-field
+  scan; and TOML. CI runs them.
+- **CI's smoke test shows a topic.** It ran `info strings | head -5`. Since
+  3.0.0 the id is `fundamentals/strings`, so that printed "topic not found",
+  and the pipe hid the failure.
+- **CI builds the aarch64 binary** and fails when the compiler reports a raw
+  syscall number that means another call there.
+- **CI and the release download cyrius's installer first and then run it.**
+  Piped into `sh`, a failed download was an empty script that succeeded.
+- `cyrius test` no longer writes a core file into the repo, from the child
+  that it crashes on purpose.
+- `SECURITY.md` lists `vidya serve`, which listens on every interface and
+  answers every method, and the 3.x line. Comments in `src/main.cyr` called
+  the server localhost-only.
+
+### Changed
+
+- **Toolchain: cyrius 6.7.18 → 6.7.24**, with bayan 1.11.7, sandhi 1.14.10,
+  sigil 3.14.9 and sakshi 2.7.1 from its stdlib. vidya's own source needed no
+  change for it.
+- **vyakarana 2.10.0 → 2.10.2.** Its grammar fixes colour 101 of the 880
+  examples differently in `vidya code` and `/code` (typescript 34, c 17,
+  cyrius 17, zig 17, shell 6, rust 5, python 4, x86_64 assembly 1): C23's
+  `static_assert` and TypeScript's `constructor` are keywords, shell's
+  `$'…'` is one string, Zig's `.*` is an operator. The text is the same in
+  every one.
+- **`vidya serve` refuses malformed requests.** sandhi checks a request
+  before vidya sees it since 1.14.1, and answers 400 with an empty body; such
+  a request is not in the access log. **A client that sends `HTTP/1.1`
+  without a `Host` header got its answer from 3.0.0, and gets 400 now.** Add
+  the header, or send `HTTP/1.0`, which needs none. Also 400 now, and
+  answered by 3.0.0:
+  - a space or a control character in the path or query. 3.0.0 cut
+    `/search?q=a b` at the space and searched for `a`; send `%20` or `+`;
+  - a header line without a colon, with a space before the colon, continued
+    on the next line, ended by a bare line feed, or with a NUL in it;
+  - a `Host` that is not `host[:port]`, a `Content-Length` that is not a
+    number, a malformed method or version, an empty line before the request.
+
+  An empty path was 400 before too, and loses its JSON body.
+- **Other answers of `serve` that differ, also from sandhi:**
+  - In a query, `%00` and a `%` before something other than two hex digits
+    stay as written. 3.0.0 read a wrong digit as 0, so `%zz` was a NUL, which
+    ends the value: `/search?q=%zz` was the empty search, which finds every
+    topic, and now looks for `%zz`.
+  - A request body sent as `Transfer-Encoding: chunked` is read, and the
+    request answered; it was refused with 501. A malformed one, one in an
+    `HTTP/1.0` request, or `gzip` alone is 400 instead of 501.
+    `Expect: 100-continue` is answered.
+  - A client that connects and sends nothing gets 408 after 30 seconds, not
+    60. The server takes one connection at a time, so the others wait for
+    that long.
+- Everything else compared is answered as by 3.0.0: 201 well-formed `GET`
+  requests with a `Host` header (every route, group and topic), the text of
+  all 880 `/code` answers, and 114 command lines.
+- **The binary is 27 % smaller**: 2,953,928 → 2,156,752 bytes on x86_64 and
+  3,477,904 → 2,660,544 on aarch64. Of the 797,176 bytes on x86_64, the new
+  compiler takes 760,016.
+- JSON strings are escaped by sandhi's `sandhi_json_escape_a` again. vidya
+  had its own copy since 2.9.3, because sandhi's ignored the allocator it was
+  given; sandhi 1.14.10's does not.
+- The Cyrius reference in `content/cyrius/` follows the compiler from 6.7.19
+  to 6.8.3: the language, stdlib, tooling, types, dependency and ecosystem
+  entries, and new field notes.
+
+### Performance
+
+3.0.0 at cyrius 6.7.18 against 3.0.1 at 6.7.24, both over the same 80 topics:
+the lowest average of 12 alternating runs of `tests/vidya.bcyr` each, on one
+core of a loaded machine.
+
+| Benchmark | 3.0.0 | 3.0.1 | Change |
+|---|---|---|---|
+| `reg_get_miss` | 140 ns | 86 ns | −39 % |
+| `reg_get_hit` | 313 ns | 127 ns | −59 % |
+| `field_raw_splice` | 1.31 μs | 0.39 μs | −70 % |
+| `field_escaped` | 6.74 μs | 2.53 μs | −62 % |
+| `toml_sections` | 4.44 μs | 2.18 μs | −51 % |
+| `search_text` | 23.5 μs | 12.2 μs | −48 % |
+| `search_text_exact` | 37.2 μs | 23.2 μs | −38 % |
+| `json_info_response` | 18.2 μs | 7.9 μs | −56 % |
+| `load_concept` | 140.6 μs | 81.8 μs | −42 % |
+| `json_list_response` | 245 μs | 107 μs | −56 % |
+| `json_search_response` | 646 μs | 387 μs | −40 % |
+| `load_all` | 23.5 ms | 12.4 ms | −47 % |
+
+Nearly all of it is the toolchain. 3.0.0's source with only the pin and
+vyakarana moved is within 4 % of the 3.0.1 column, except that 3.0.1's own
+changes take 15 % more off `json_info_response` and 12 % off the two
+`field_*` rows. A cold `vidya stats` takes 46.4 ms, from 59.1 (the fastest of
+60 alternating runs).
+
+### Tests
+
+- `cyrius test`: 182 → 223. New groups: `reload_memory`; `hot_reload` (an
+  edit, a topic that fails to load, its repair, a later edit, and an edit in
+  a topic that a reload added, on a content tree of its own); `access_log`;
+  and `json_escape_roundtrip`, which reads every byte 1–255 and every
+  example in the corpus back from its escaped form. It replaces the
+  comparison with sandhi's escaper. `json_golden` checks a
+  whole token list, and `rq_arena_code` now asks that a second round of
+  renders in all 11 languages take nothing from the heap.
+- Content gate: 880 of 880, strict.
+
 ## [3.0.0] — 2026-10-28
 
 The content reorganization. `content/` is now 14 groups, and a topic's id

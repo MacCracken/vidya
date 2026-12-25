@@ -9,7 +9,7 @@
 #   vidya compare <topic> <l1> <l2>  — compare implementations
 #   vidya validate [topic]           — compile/run examples
 #   vidya stats                      — corpus statistics
-#   vidya serve [port]               — HTTP JSON API on localhost
+#   vidya serve [port]               — HTTP JSON API (port 8390, every interface)
 
 include "lib/string.cyr"
 include "lib/fmt.cyr"
@@ -32,8 +32,8 @@ include "lib/net.cyr"
 include "lib/fnptr.cyr"
 include "lib/sandhi.cyr"
 
-# Sakshi — tracing, errors, spans (stderr-only profile; sakshi 2.4.10, folded into the
-# cyrius stdlib snapshot as of 6.5.24 — see [deps] stdlib in cyrius.cyml)
+# Sakshi — tracing, errors, spans (stderr-only profile; folded into the cyrius
+# stdlib snapshot as of 6.5.24 — see [deps] stdlib in cyrius.cyml)
 # NOTE: calling sakshi_info/debug before argv() corrupts args (same class as fmt_int clobber bug)
 # Safe to call on error paths after args are consumed.
 include "lib/sakshi.cyr"
@@ -349,7 +349,8 @@ fn cmd_gaps() {
 }
 
 # ================================================================
-# HTTP Server — localhost JSON API
+# HTTP Server — JSON API. Plain HTTP with no authentication, and it listens
+# on every interface: sandhi_server_run gets INADDR_ANY.
 # ================================================================
 # Plumbing (request parse, header build, accept loop, query/path
 # helpers) lives in lib/sandhi.cyr (cyrius 5.7.0+). This module owns
@@ -382,7 +383,9 @@ fn send_400(cfd) {
       body, strlen(body), 0);
 }
 
-# Route a parsed path to a JSON response
+# Route a parsed path to a JSON response. Every route only reads, and the
+# method is not looked at: a POST, HEAD or DELETE gets what a GET gets, body
+# included.
 fn http_route(cfd, path) {
     # GET /stats — and root alias
     if (streq(path, "/stats") == 1 || streq(path, "/") == 1) {
@@ -458,24 +461,11 @@ fn http_route(cfd, path) {
     return send_404(cfd);
 }
 
-# Format and emit a single-line structured access log via sakshi:
-#   GET <path> -> <status> (<elapsed_ns>ns)
-# Status routes the level: 2xx = info, 4xx = warn, 5xx/other = error.
-fn _serve_log(path, plen, status, elapsed_ns) {
-    var a = rq_alloc();
-    var sb = str_builder_new_a(a);
-    str_builder_add_cstr_a(a, sb, "GET ");
-    if (plen > 0) {
-        str_builder_add_cstr_a(a, sb, path);
-    } else {
-        str_builder_add_cstr_a(a, sb, "(no-path)");
-    }
-    str_builder_add_cstr_a(a, sb, " -> ");
-    str_builder_add_int_a(a, sb, status);
-    str_builder_add_cstr_a(a, sb, " (");
-    str_builder_add_int_a(a, sb, elapsed_ns);
-    str_builder_add_cstr_a(a, sb, "ns)");
-    var line = str_builder_build_a(a, sb);
+# Emit the request's access-log line (serve_log_line_a, src/vidya_core.cyr)
+# via sakshi. Status routes the level: 2xx = info, 4xx = warn, 5xx/other =
+# error. A request that sandhi refuses never gets here, so it is not logged.
+fn _serve_log(buf, blen, path, status, elapsed_ns) {
+    var line = serve_log_line_a(rq_alloc(), buf, blen, path, status, elapsed_ns);
     var data = str_data(line);
     var dlen = str_len(line);
     if (status >= 200 && status < 300) {
@@ -489,7 +479,7 @@ fn _serve_log(path, plen, status, elapsed_ns) {
 }
 
 # Connection handler — signature required by sandhi_server_run.
-# P0B-3: structured access log (path + status + latency) per request.
+# P0B-3: structured access log (method, path, status, latency) per request.
 # P0B-4: drain pending inotify events; if any, full-rebuild + swap
 # the registry inline before serving. The swap happens between two
 # requests so the in-flight one always sees a consistent registry.
@@ -505,13 +495,12 @@ fn handle_request(ctx, cfd, buf, blen) {
     _serve_status = 0;
     var rc = 0;
     var path = sandhi_server_get_path_a(rq_alloc(), buf, blen);
-    var plen = strlen(path);
-    if (plen == 0) {
+    if (load8(path) == 0) {
         rc = send_400(cfd);
     } else {
         rc = http_route(cfd, path);
     }
-    _serve_log(path, plen, _serve_status, _sk_now_ns() - t0);
+    _serve_log(buf, blen, path, _serve_status, _sk_now_ns() - t0);
     rq_leave();
     if (clock_recal_due(_sk_now_ns()) == 1) { serve_recalibrate(); }
     return rc;
@@ -527,12 +516,14 @@ fn serve_recalibrate() {
         sakshi_warn("clock recalibration found no window; previous calibration kept", 62);
         return 0;
     }
+    var scoped = rq_scope_open();
     var sb = str_builder_new();
     str_builder_add_cstr(sb, "clock recalibrated: ");
     str_builder_add_int(sb, hz);
     str_builder_add_cstr(sb, " Hz");
     var line = str_builder_build(sb);
     sakshi_info(str_data(line), str_len(line));
+    rq_scope_close(scoped);
     return 0;
 }
 

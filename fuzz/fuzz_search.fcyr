@@ -1,0 +1,122 @@
+# Fuzz: search with random query strings over the real corpus
+# Verify invariants: search never crashes, and it returns exactly the topics
+# a plain field-by-field scan finds, in registry order
+#
+# Run: cyrius fuzz   (from the repository root)
+
+include "src/vidya_core.cyr"
+
+fn say(s) { return sys_write(1, s, strlen(s)); }
+
+# LCG PRNG
+var _fz_state = 98765;
+
+fn _fz_rand() {
+    _fz_state = _fz_state * 6364136223846793005 + 1442695040888963407;
+    return _fz_state >> 1;       # a logical shift: never negative
+}
+
+# A number from 0 to n - 1. The lowest bits of an LCG repeat early, so they
+# are divided away.
+fn _fz_below(n) { return _fz_rand() / 65536 % n; }
+
+# A query of 1-6 letters, digits, '-', '/' and ' ', in either case. Half are
+# cut out of a topic title, so that a good share of them match.
+fn _fz_query() {
+    var len = _fz_below(6) + 1;
+    var buf = alloc_via(rq_alloc(), len + 1);
+    var title = concept_title(vec_get(reg_list(), _fz_below(reg_count())));
+    var from_title = _fz_below(2);
+    var at = _fz_below(str_len(title));
+    var alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-/ ";
+    var i = 0;
+    while (i < len) {
+        var c = load8(alphabet + _fz_below(65));
+        if (from_title == 1 && at + i < str_len(title)) { c = load8(str_data(title) + at + i); }
+        store8(buf + i, c);
+        i = i + 1;
+    }
+    store8(buf + len, 0);
+    return buf;
+}
+
+fn _fz_lower(c) {
+    if (c >= 65 && c <= 90) { return c + 32; }
+    return c;
+}
+
+# The reference: does the Str `s` hold `q`, ASCII case aside?
+fn _fz_has(s, q) {
+    if (s == 0) { return 0; }
+    var at = 0;
+    while (at < str_len(s)) {
+        var k = 0;
+        while (load8(q + k) != 0 && at + k < str_len(s)
+          && _fz_lower(load8(str_data(s) + at + k)) == _fz_lower(load8(q + k))) { k = k + 1; }
+        if (load8(q + k) == 0) { return 1; }
+        at = at + 1;
+    }
+    return 0;
+}
+
+fn _fz_matches(c, q) {
+    if (_fz_has(concept_id(c), q) == 1) { return 1; }
+    if (_fz_has(concept_title(c), q) == 1) { return 1; }
+    if (_fz_has(concept_desc(c), q) == 1) { return 1; }
+    var tags = concept_tags(c);
+    var i = 0;
+    while (i < vec_len(tags)) {
+        if (_fz_has(vec_get(tags, i), q) == 1) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    args_init();
+
+    var iters = 2000;
+    if (argc() > 1) {
+        var arg = argv(1);
+        iters = 0;
+        var ai = 0;
+        while (load8(arg + ai) != 0) {
+            iters = iters * 10 + load8(arg + ai) - 48;
+            ai = ai + 1;
+        }
+    }
+
+    reg_init();
+    if (load_all() == 0) { println("FAIL: no topics; run from the repository root"); return 1; }
+
+    var hits = 0;
+    for (var iter = 0; iter < iters; iter = iter + 1) {
+        rq_enter();
+        var query = _fz_query();
+        var results = search(query);
+        var ri = 0;
+        var i = 0;
+        while (i < reg_count()) {
+            var c = vec_get(reg_list(), i);
+            if (_fz_matches(c, query) == 1) {
+                if (ri >= vec_len(results)) { say(query); println(": FAIL, a match is missing"); return 1; }
+                if (vec_get(results, ri) != c) { say(query); println(": FAIL, wrong topic or order"); return 1; }
+                ri = ri + 1;
+            }
+            i = i + 1;
+        }
+        if (ri != vec_len(results)) { say(query); println(": FAIL, a result does not match"); return 1; }
+        hits = hits + ri;
+        rq_leave();
+    }
+    if (hits == 0) { println("FAIL: no query matched anything"); return 1; }
+
+    print_num(iters);
+    say(" search fuzz iterations passed (");
+    print_num(hits);
+    println(" matches)");
+    return 0;
+}
+var r = main();
+syscall(SYS_EXIT, r);

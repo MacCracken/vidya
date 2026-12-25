@@ -1,8 +1,36 @@
 # Vidya Benchmarks
 
-> **Last run**: 2026-08-20 | **Version**: 2.8.2 | **Platform**: x86_64 Linux | **Cyrius**: 6.5.29
+> **Last run**: 2026-12-24 | **Version**: 3.0.1 | **Platform**: x86_64 Linux | **Cyrius**: 6.7.24
 >
-> Vidya binary: 2,563,160 B static ELF (77 topics × 11 languages = 847 examples in the corpus)
+> Vidya binary: 2,156,752 B static ELF (80 topics × 11 languages = 880 examples in the corpus)
+
+## 3.0.0 against 3.0.1
+
+3.0.0 at cyrius 6.7.18 and 3.0.1 at 6.7.24, over the same 80 topics. Each
+figure is the lowest per-run average of 12 runs of `tests/vidya.bcyr`; the two
+binaries took turns, on one core of a machine that was busy with other work.
+Read the change, not the absolute numbers: they do not compare with the 2.8.2
+table below, which came from an idle machine.
+
+| Benchmark | 3.0.0 | 3.0.1 | Change |
+|---|---|---|---|
+| `reg_get_miss` | 140 ns | 86 ns | −39 % |
+| `reg_get_hit` | 313 ns | 127 ns | −59 % |
+| `field_raw_splice` | 1.31 μs | 0.39 μs | −70 % |
+| `field_escaped` | 6.74 μs | 2.53 μs | −62 % |
+| `toml_sections` | 4.44 μs | 2.18 μs | −51 % |
+| `search_text` | 23.5 μs | 12.2 μs | −48 % |
+| `search_text_exact` | 37.2 μs | 23.2 μs | −38 % |
+| `json_info_response` | 18.2 μs | 7.9 μs | −56 % |
+| `load_concept` | 140.6 μs | 81.8 μs | −42 % |
+| `json_list_response` | 245 μs | 107 μs | −56 % |
+| `json_search_response` | 646 μs | 387 μs | −40 % |
+| `load_all` | 23.5 ms | 12.4 ms | −47 % |
+
+Nearly all of it is the toolchain: 3.0.0's source with only the cyrius pin and
+vyakarana moved is within 4 % of the 3.0.1 column. The exceptions are
+`json_info_response` (3.0.1's own changes take 15 % off) and the two `field_*`
+rows (12 %).
 
 > ⚠ **These numbers are not comparable to anything this file published before 2.8.1.**
 > Four of the six benchmarks — `reg_get_hit`, `reg_get_miss`, `search_text`,
@@ -15,7 +43,7 @@
 > cheaper than a miss, and today it is (136 ns vs 398 ns). Fixed in 2.8.1;
 > `load_concept` and `load_all` were always measuring real input.
 
-## Current results
+## Results at 2.8.2 (2026-08-20)
 
 `cyrius bench tests/vidya.bcyr`, 3 runs at cyrius 6.5.29 against the 77-topic
 corpus, on an otherwise-idle box. **Mean** is the median of the 3 per-run
@@ -144,7 +172,7 @@ This table **predates** the empty-input harness bug described at the top, and it
 
 - Cyrius benchmarks use `lib/bench.cyr` (nanosecond precision via `clock_gettime(CLOCK_MONOTONIC_RAW)`).
 - Rust v1.5.0 numbers were collected with criterion (statistical, N=100+ iterations with warmup).
-- Cyrius source: `src/main.cyr` 598 lines (CLI plumbing, routes, `main()`) + `src/vidya_core.cyr` 1,537 lines (domain + JSON layer), split at v2.8.2 so the suite and the benchmarks run the same code the binary serves.
+- Cyrius source: `src/main.cyr` (CLI plumbing, routes, `main()`) + `src/vidya_core.cyr` (domain + JSON layer), split at v2.8.2 so the suite and the benchmarks run the same code the binary serves.
 - Binary size (85 KB at v2.0 → ~1.1 MB at v2.7.1 → 14.66 MB at v2.8.0 → 2.56 MB at v2.8.1 → **2,563,160 B at v2.8.2**) is driven by content parsing, the bundled vyakarana tokenizer, and the sandhi HTTP stdlib. The v2.8.0 spike was ~13 MB of sigil parallel-crypto static data linked through sandhi's TLS transitive; cyrius 6.5.x no longer places it that way. Current size is tracked in [`docs/development/state.md`](docs/development/state.md).
 - Raw history in `target/bench-history/` (per-snapshot via `scripts/bench-history.sh`). Rust baseline frozen in `bench-history-rust.csv`.
 

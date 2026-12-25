@@ -65,12 +65,13 @@ Vidya has two distinct surfaces, each with its own toolchain. Do not cross the s
 
 | Action | Command | Notes |
 |---|---|---|
-| Sync stdlib | `cyrius lib sync` | Vendors the `[deps] stdlib` subset from the pinned snapshot into `lib/`. As of 6.5.29 (still true at 6.6.20) this **does** overwrite a stale `lib/<mod>.cyr` (verified 2.8.1 by staging a 6.4.2 `fmt.cyr` into a 6.5.29 tree — both `lib sync` and `deps` restored it). The older "treats an existing file as satisfied and never refreshes" behavior — which vyakarana's 2.3.0 entry documented at 6.5.4 — no longer applies. ⚠ **But a pin bump needs a clean rehydrate again as of 6.6.20**: `rm -rf lib cyrius.lock && cyrius lib sync && cyrius deps`. In place, `lib sync` refreshes only the declared subset and re-locks at the new pin, then `cyrius deps` refuses every transitive leaf still holding the old pin's content ("cyrius.lock and the pinned stdlib snapshot DISAGREE" — 15 leaves at 6.6.2 → 6.6.20). `cyrius deps --relock` gets past it but leaves an orphaned old-pin module (`assert.cyr`) vendored and locked. Rehydrate with those commands, not `cyrius update`: it ignored the manifest pin under wrapper drift when last checked, and has not been re-checked at 6.7.18 |
+| Sync stdlib | `cyrius lib sync` | Vendors the `[deps] stdlib` subset from the pinned snapshot into `lib/`. As of 6.5.29 (still true at 6.6.20) this **does** overwrite a stale `lib/<mod>.cyr` (verified 2.8.1 by staging a 6.4.2 `fmt.cyr` into a 6.5.29 tree — both `lib sync` and `deps` restored it). The older "treats an existing file as satisfied and never refreshes" behavior — which vyakarana's 2.3.0 entry documented at 6.5.4 — no longer applies. ⚠ **But a pin bump needs a clean rehydrate again as of 6.6.20**: `rm -rf lib cyrius.lock && cyrius lib sync && cyrius deps`. In place, `lib sync` refreshes only the declared subset and re-locks at the new pin, then `cyrius deps` refuses every transitive leaf still holding the old pin's content ("cyrius.lock and the pinned stdlib snapshot DISAGREE" — 15 leaves at 6.6.2 → 6.6.20). `cyrius deps --relock` gets past it but leaves an orphaned old-pin module (`assert.cyr`) vendored and locked. Rehydrate with those commands, not `cyrius update`: it ignored the manifest pin under wrapper drift when last checked, and has not been re-checked at 6.7.24 |
 | Resolve deps | `cyrius deps` | Reads `cyrius.cyml`, resolves the `[deps.<name>]` git deps (vyakarana) alongside the synced stdlib |
 | Verify lock | `cyrius deps --verify` | Checks `cyrius.lock` SHAs. ⚠ **Cannot catch a shadowed stdlib module** — the lock is written *from disk*, so a git dep overlaying a folded module records the overlay's hash and reports clean (this is how sakshi sat downgraded through 2.8.0) |
 | Build binary | `cyrius build src/main.cyr build/vidya` | Output: static ELF — current size in [`docs/development/state.md`](docs/development/state.md) |
 | Run program | `cyrius run <file.cyr>` | Compile + run in one step (also used by content validator for `cyrius.cyr` examples) |
-| Run tests | `cyrius test` | Runs `tests/vidya.tcyr` |
+| Run tests | `cyrius test` | Runs `tests/vidya.tcyr`. It pins the number of groups, topics and examples: update the three counts with the corpus |
+| Run fuzz harnesses | `cyrius fuzz` | Runs `fuzz/*.fcyr` against `src/vidya_core.cyr` (requests, searches) and bayan's TOML parser, a fixed seed each |
 | Run benchmarks | `cyrius bench tests/vidya.bcyr` | No-arg discovery of `tests/*.bcyr` broke in 6.4.x and was **fixed in 6.5.x**. Keep passing the explicit path — unambiguous, and works either side of the fix |
 | Format | `cyrius fmt <file>` | **Per-file in 5.7+** (no recursive sweep flag) |
 | Lint | `cyrius lint <file>` | **Per-file in 5.7+** |
@@ -133,7 +134,7 @@ Vidya has two distinct surfaces, each with its own toolchain. Do not cross the s
 ### P(-1): Scaffold Hardening (before any new features)
 
 0. Read roadmap, CHANGELOG, and open issues — know what was intended before auditing what was built
-1. `cyrius test` + `cyrius bench` sweep of existing tests/benchmarks
+1. `cyrius test` + `cyrius fuzz` + `cyrius bench` sweep of existing tests/benchmarks
 2. Cleanliness check: `cyrius lint src/main.cyr`, `cyrius fmt src/main.cyr` (per-file as needed), `scripts/validate-content.sh` (content)
 3. Get baseline benchmarks (`./scripts/bench-history.sh`)
 4. Internal deep review — gaps, correctness, documentation quality
