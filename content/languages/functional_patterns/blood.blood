@@ -1,0 +1,165 @@
+// Vidya — Functional Patterns in Blood
+//
+// A function with no `needs` does no I/O, so purity is nearly in the
+// signature: only std.perf's counters and clock escape it. Closures are second-class: one that captures can be passed to a
+// call and used during it, but not stored or returned. compose() therefore
+// takes the value as well, and partial application is a small struct with a
+// method. Locals are mutable, so what the caller sees matters more than what
+// a body does: a fold in a loop is still a pure function.
+namespace functional_patterns
+
+// ── 1. Purity ─────────────────────────────────────────────────────────
+
+// It mutates a local, and no caller can tell.
+priv fn mean(xs: [u64]) -> Option<u64> {
+    if xs.is_empty() { return .None }
+    let sum: u64 = 0
+    for x in xs { sum += x }
+    .Some(sum / xs.len())
+}
+
+// ── 2. Higher-order functions and composition ─────────────────────────
+
+// Returning a closure over f and g is refused, so the argument comes too.
+priv fn compose<A, B, C>(x: A, f: A -> B from {}, g: B -> C from {}) -> C { g(f(x)) }
+
+// Functions that capture nothing are values, so a pipeline can be data.
+priv fn pipeline(x: u64, stages: [fn(u64) -> u64]) -> u64 {
+    let value = x
+    for stage in stages { value = stage(value) }
+    value
+}
+
+priv fn double(x: u64) -> u64 { x * 2 }
+
+priv fn increment(x: u64) -> u64 { x + 1 }
+
+// ── 3. Partial application without closures ───────────────────────────
+
+// The captured value is a field, which makes the capture visible.
+@derive(Copy)
+priv struct AddN { n: u64 }
+
+priv fn AddN.call(f: AddN, x: u64) -> u64 { x + f.n }
+
+// ── 4. Capture is by view ─────────────────────────────────────────────
+
+// A closure sees its variable, not a copy from when it was written.
+priv fn call_twice(f: () -> ()) {
+    f()
+    f()
+}
+
+// ── 5. A persistent list with structural sharing ──────────────────────
+
+// Box owns its value alone, so two lists cannot share a tail through it.
+// Nodes in an arena can: a link is an index, and nodes never change.
+priv struct Node {
+    value: u64
+    rest: Option<u64>
+}
+
+priv struct Lists { nodes: Vec<Node> = [] }
+
+// O(1): the new list is one node in front of the old one.
+priv fn Lists.cons(mut a: Lists, value: u64, rest: Option<u64>) -> Option<u64> {
+    a.nodes.push(Node { value, rest })
+    .Some(a.nodes.len() - 1)
+}
+
+priv fn Lists.to_vec(a: Lists, list: Option<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at = list
+    while at is .Some(i) {
+        out.push(a.nodes[i].value)
+        at = a.nodes[i].rest
+    }
+    out
+}
+
+// ── 6. Fold as the general recursion scheme ───────────────────────────
+
+priv fn fold<T, A>(xs: [T], move init: A, step: (move A, T) -> A from { init, step }) -> A {
+    let acc = init
+    for x in xs { acc = step(move acc, x) }
+    acc
+}
+
+// ── 7. Tail recursion and stack depth ─────────────────────────────────
+
+// Blood does not promise tail-call elimination. A stateful loop is the same
+// program with a constant stack: continue(..) is the recursive call.
+priv fn count_down(n: u64) -> u64 {
+    loop (left: u64 = n, steps: u64 = 0) {
+        if left == 0 { break steps }
+        continue(left - 1, steps + 1)
+    }
+}
+
+// ── 8. Memoizing a pure function ──────────────────────────────────────
+
+// Safe only because the answer depends on n and on nothing else.
+priv fn collatz(n: u64, mut memo: Map<u64, u64>, mut misses: u64) -> u64 {
+    if n == 1 { return 0 }
+    if memo.get_cloned(n) is .Some(known) { return known }
+    misses += 1
+    let next = if n % 2 == 0 { n / 2 } else { 3 * n + 1 }
+    let steps = 1 + collatz(next, mut memo, mut misses)
+    memo.insert(n, steps)
+    steps
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // 1. Purity
+    assert mean([2, 4, 9]) == .Some(5)
+    assert mean([]) == .None
+
+    // 2. Composition: order matters
+    assert compose(3u64, double, increment) == 7
+    assert compose(3u64, increment, double) == 8
+    assert compose(3u64, { x => x + 1 }, { x => "n=$x" }) == "n=4"
+    assert pipeline(5, [double, increment, double]) == 22
+
+    // 3. Partial application
+    let add_ten = AddN { n: 10 }
+    assert add_ten.call(5) == 15
+    let shifted: Vec<u64> = [add_ten.call(x) for x in [1u64, 2, 3]]
+    assert shifted == [11, 12, 13]
+
+    // 4. Capture: writes go to the caller's variable
+    let calls: u64 = 0
+    call_twice() { calls += 1 }
+    assert calls == 2
+
+    // 5. Structural sharing: two lists, one tail, three nodes in all
+    let lists = Lists {}
+    let tail = lists.cons(3, .None)
+    let a = lists.cons(1, tail)
+    let b = lists.cons(2, tail)
+    assert lists.to_vec(a) == [1, 3]
+    assert lists.to_vec(b) == [2, 3]
+    assert lists.to_vec(tail) == [3]
+    assert lists.nodes.len() == 3
+
+    // 6. map and reverse are folds
+    let xs: Vec<u64> = [1, 2, 3]
+    let reversed = fold(xs, Vec.new<u64>()) { move acc, x =>
+        let _ = acc.insert(0, x) ?? ()
+        acc
+    }
+    assert reversed == [3, 2, 1]
+    assert fold(xs, 0u64) { move acc, x => acc * 10 + x } == 123
+
+    // 7. A million steps in constant stack
+    assert count_down(1_000_000) == 1_000_000
+
+    // 8. Memoization
+    let memo: Map<u64, u64> = Map.new()
+    let misses: u64 = 0
+    assert collatz(27, mut memo, mut misses) == 111
+    assert misses == 111
+    assert collatz(27, mut memo, mut misses) == 111
+    assert misses == 111
+
+    std.sys.Stdio.write_out("All functional pattern examples passed.\n")?
+}

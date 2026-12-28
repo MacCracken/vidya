@@ -33,7 +33,7 @@ content/{group}/{topic}/
 ├── asm_aarch64.s      # AArch64 Assembly implementation
 ├── openqasm.qasm      # OpenQASM 3.1 quantum circuit
 ├── cyrius.cyr         # Cyrius implementation (primary content language)
-└── blood.blood        # Blood implementation (fundamentals only so far)
+└── blood.blood        # Blood implementation (not in every topic yet)
 ```
 
 ## group.toml
@@ -198,6 +198,8 @@ fn main() { }
   `@derive(Copy)` to an iterator or a timer to silence `unmarked_copy`.
 - Start with `namespace <topic>` under the header comment, and mark helpers
   `priv`, or lint reports them as unwired exports.
+- `main()` belongs in the file's first namespace: that is the one `blood run`
+  starts.
 - A property test must check something on every run. An `assert` that sits only
   inside an `if` is reported as `conditional_assert`.
 - The signatures and the language reference ship with the compiler, under

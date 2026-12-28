@@ -14,7 +14,7 @@ import re
 import subprocess
 import sys
 
-CODE = re.compile(r"\] rejected (\w+)|lint\[(\w+)\]|blood trap: (\w+)")
+CODE = re.compile(r"\] (?:rejected|unsupported) (\w+)|lint\[(\w+)\]|blood trap: (\w+)")
 
 
 def read(path):

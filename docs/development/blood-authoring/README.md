@@ -10,23 +10,28 @@ Use it for every compile of an example, the first draft included.
 
 ## Blood 0.0.25 (2026-12-28, Claude Opus 5.6)
 
-[`0.0.25.jsonl`](0.0.25.jsonl): the 14 `fundamentals` topics, 30 attempts: 28
-until each topic passed, and two revisions afterwards.
+[`0.0.25.jsonl`](0.0.25.jsonl): 23 topics, 59 attempts.
 
-| | |
-|---|---|
-| First draft compiled (`blood check`) | 10 of 14 |
-| First draft passed the whole gate | 4 of 14 (5 under the gate's final lint rule) |
-| Attempts until the gate passed | 28 for 14 topics: 4 took one, 6 took two, 4 took three |
+| | `fundamentals` | `languages` | Both |
+|---|---|---|---|
+| Topics | 14 | 9 | 23 |
+| First draft compiled (`blood check`) | 10 | 2 | 12 |
+| First draft passed the whole gate | 4 | 2 | 6 |
+| Attempts until every topic passed | 28 | 21 | 49 |
+| Most attempts for one topic | 3 | 4 | 4 |
+| Revisions after passing | 2 | 8 | 10 |
+
+`fundamentals` uses Blood the way its manual does. `languages` asks what its
+type system can and cannot express, and that is where the guesses were wrong.
 
 | Topic | First draft compiled | Passed on attempt | What stopped the others |
 |---|---|---|---|
-| algorithms | yes | 1 | (attempt 2 is a stronger test, see below) |
+| algorithms | yes | 1 | |
 | concurrency | yes | 1 | |
 | fixed_point_arithmetic | yes | 1 | |
 | performance | yes | 1 | |
 | error_handling | yes | 2 | lint advice `unmarked_copy` |
-| memory_management | yes | 3 | lint `needless_clone`; a false assertion (attempt 4 corrects a comment) |
+| memory_management | yes | 3 | lint `needless_clone`; a false assertion |
 | security | yes | 2 | lint `conditional_assert` |
 | state_machines | yes | 2 | lint `conditional_assert` |
 | testing | yes | 2 | lint `conditional_assert`, twice |
@@ -35,48 +40,74 @@ until each topic passed, and two revisions afterwards.
 | iterators | **no** | 3 | `syntax_error`; lint advice `unmarked_copy` |
 | design_patterns | **no** | 3 | `moved_read_param`; `view_escapes` |
 | input_output | **no** | 3 | `unreachable_catch_arm`; `linear_not_consumed` |
+| dependent_types | yes | 1 | |
+| macro_systems | yes | 1 | |
+| effect_systems | **no** | 2 | `syntax_error` |
+| functional_patterns | **no** | 2 | `view_escapes`, `convention_mismatch` |
+| ownership_and_borrowing | **no** | 2 | `dot_call` |
+| type_systems | **no** | 2 | `unsupported_type` |
+| pattern_matching | **no** | 3 | unsupported `ownership`, twice |
+| module_systems | **no** | 4 | `unsupported_type`; `view_escapes`; no program to run |
+| trait_and_typeclass_systems | **no** | 4 | `unbound_name`; `trait_call`; lint `unsafe_text_push_byte` |
 
 ### What the errors were
 
-- **Borrowing through a callback.** The result of a stored `fn(str) -> str`
-  counts as a borrow of its argument, so keeping it needs `.clone()`. Two
-  attempts went on this one; cloning the argument did not help.
+- **Keeping what a callback or a match lends.** The most common kind, in four
+  topics. The result of a stored `fn(str) -> str` counts as a borrow of its
+  argument; a closure type must name in `from { .. }` what its result may
+  hold; `match` lends the parts of a value and `match move` hands them over.
+- **Features assumed from other languages.** There is no type alias (`type`
+  always takes a rule), which stopped two topics. `try f() catch { .. }` is not
+  a form, and `try f()` makes a `Result` only when `f` has one failure type.
+- **Types that have to be written.** A layer's `let` needs one, and `.Some(x)`
+  needs the expected type to be known already.
 - **Linear values and `?`.** An open file must be closed on the path that `?`
   takes too, so the close belongs in a `defer`.
-- **`try` and `catch`.** `try f()` makes a `Result` only when `f` has one
-  failure type, and `try f() catch { .. }` is not a form.
 - **Struct literals in a `for` header** do not parse. Bind the value first.
+- **`blood run` starts the first namespace's `main`**, whatever the others hold.
+- **A function that does not exist**, `std.num.to_hex`. It was the only
+  invented name in 23 drafts; signatures were searched for before each batch.
 - **Tests that prove nothing.** Four property tests in three files asserted
   only inside a branch that a run could skip. Lint found every one.
-- **Two wrong beliefs about the library.** Cloning a string literal does not
-  allocate, and a derived `Show` prints `Level.Warn`, not `Warn`.
 
-Compiling is not the same as being right. Of 31 bugs planted in the finished
-examples, 30 were caught. The survivor was an off-by-one in `algorithms`' own
-binary search, which had passed on its first attempt with a property test that
-seldom searched for a value that was there. Attempt 2 is the fix.
+### Passing is not the same as being right
+
+- **Planted bugs.** Of 64 bugs planted in finished examples, 9 got through. One
+  changes nothing for any valid input. The other eight were gaps in the
+  examples' own checks, mostly a rule tested from one side only, and are fixed.
+  Four of the nine were in topics that had passed on their first attempt.
+- **False comments.** The gate cannot read prose. Trying 23 claims from the
+  `languages` comments as small programs found three false ones: that a
+  function without `needs` cannot observe anything outside, that a constant
+  cannot be a pattern, and that `priv` hides a function from other namespaces
+  in the same file. Two more false beliefs had surfaced as failed assertions:
+  cloning a string literal does not allocate, and a derived `Show` prints
+  `Level.Warn`, not `Warn`.
 
 ### What the numbers do not say
 
-- **The language reference was in context.** Claude had read the `SKILL.md`,
-  `language.md` and `traps.md` that ship with 0.0.25, its example programs, and
-  the `concurrency`, `effects` and `testing` guides, and had searched
-  `std.sig` for signatures before each batch. Forking tasks was looked up in
-  Blood's own tests. This measures writing Blood with its manual open, not
-  from memory.
+- **The language reference was in context.** Before `fundamentals`, Claude had
+  read the `SKILL.md`, `language.md` and `traps.md` that ship with 0.0.25, its
+  example programs, and the `concurrency`, `effects` and `testing` guides.
+  Before `languages` it added the `language`, `ownership`, `packages` and
+  `traps` guides. It searched `std.sig` before each batch. Forking tasks,
+  layers with state, and writing a deriver were looked up in Blood's own
+  source, so `macro_systems` had a working deriver to follow. This measures
+  writing Blood with its manual open, not from memory.
 - **The first compiles are not in the log.** Small probe files came before
   the corpus, to learn how `blood run` behaves. The first ones were meant to
   pass, and failed with `untyped_literal` and `service_wiring`. Another probe,
   between attempts, printed the values behind the two false assertions.
-- **The topics are not independent.** They were drafted in batches of five and
-  nine, so the second batch had seen the first one's errors.
+- **The topics are not independent.** They were drafted in batches of five,
+  nine and nine, so each batch had seen the errors of the one before.
 - **The gate changed once.** Until attempt 2 of `iterators`, lint advice failed
   it too. The two attempts that only advice stopped carry
-  `"stopped_by_advice_only": true`.
-- **Two fields were corrected by hand.** The recorder first logged `tracing`
-  attempt 1 as stopped at `lint` (it was `run`), and missed the `syntax_error`
-  code of `iterators` attempt 1. Outputs are as printed.
-- Fourteen topics, one model, one run each.
+  `"stopped_by_advice_only": true`. Under the final rule, one more first draft
+  (`error_handling`) would have passed the whole gate.
+- **Some fields were corrected.** The recorder first logged `tracing` attempt 1
+  as stopped at `lint` (it was `run`), and missed the code of `iterators`
+  attempt 1 and `pattern_matching` attempt 1. Outputs are as printed.
+- 23 topics, one model, one run each.
 
 ## Fields
 

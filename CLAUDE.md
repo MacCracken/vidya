@@ -49,7 +49,7 @@ content/{group}/{topic}/
 ├── asm_aarch64.s      # Tested AArch64 Assembly implementation
 ├── openqasm.qasm      # Tested OpenQASM 3.1 quantum circuit
 ├── cyrius.cyr         # Tested Cyrius implementation
-└── blood.blood        # Tested Blood implementation (fundamentals only so far)
+└── blood.blood        # Tested Blood implementation (not in every topic yet: `vidya gaps`)
 ```
 
 **Cyrius is the primary content language** — vidya itself is written in Cyrius, and the corpus is the live reference for Cyrius/AGNOS patterns. Design the cyrius reference first when adding a new topic, then port to the others.

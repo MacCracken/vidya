@@ -1,0 +1,144 @@
+// Vidya — Type Systems in Blood
+//
+// Types are nominal: two structs with the same fields are different types.
+// Inference works inside a function, and signatures are always written out.
+// Numbers never convert by themselves, except that comparisons and shifts
+// widen unsigned operands. There is no null, no cast operator and no
+// subtyping between structs. A type can also carry a rule (`where`), or a
+// tag that exists only at compile time.
+namespace type_systems
+
+// ── Newtypes: the same bits, not the same type ────────────────────────
+
+@derive(Copy, Eq, Ord, Show)
+priv struct Meters { value: f64 }
+
+@derive(Copy, Eq, Ord, Show)
+priv struct Feet { value: f64 }
+
+priv fn Feet.to_meters(f: Feet) -> Meters { Meters { value: f.value * 0.3048 } }
+
+// Passing Feet here is a type_mismatch, not a lost spacecraft.
+priv fn needs_parachute(altitude: Meters) -> bool { altitude.value < 1500.0 }
+
+// ── Make illegal states unrepresentable ───────────────────────────────
+
+// With `connected: bool` and `session: Option<u64>`, two of the four
+// combinations are nonsense. Here nonsense has no spelling.
+priv enum Link {
+    Down { retries: u64 }
+    Up { session: u64 }
+}
+
+priv fn Link.session(l: Link) -> Option<u64> {
+    match l {
+        .Up(session) => .Some(session)
+        .Down(_) => .None
+    }
+}
+
+// ── Generics ──────────────────────────────────────────────────────────
+
+priv struct Pair<A, B> { first: A, second: B }
+
+priv fn Pair.swap<A, B>(move p: Pair<A, B>) -> Pair<B, A> {
+    let Pair { first, second } = move p
+    Pair { first: second, second: first }
+}
+
+// The bound says what the body may do with a T: compare, and copy.
+priv fn largest<T: Ord + Copy>(xs: [T]) -> Option<T> {
+    if xs.is_empty() { return .None }
+    let best = xs[0]
+    for x in xs { if x > best { best = x } }
+    .Some(best)
+}
+
+// ── A type with a rule ────────────────────────────────────────────────
+
+type Percent = u64 where self <= 100
+
+priv fn apply_discount(cents: u64, off: Percent) -> u64 { cents - cents * off / 100 }
+
+// ── Phantom types: a state machine the checker follows ────────────────
+
+// S appears in no field. It costs nothing at run time and decides which
+// functions accept the value.
+priv struct Draft {}
+
+priv struct Published {}
+
+priv struct Post<S> { title: str, edits: u64 }
+
+priv fn new_post(title: str) -> Post<Draft> { Post<Draft> { title: title.clone(), edits: 0 } }
+
+priv fn edit(mut p: Post<Draft>) { p.edits += 1 }
+
+priv fn publish(move p: Post<Draft>) -> Post<Published> {
+    let Post { title, edits } = move p
+    Post<Published> { title, edits }
+}
+
+// Only a published post has a link, and only a draft can be edited.
+priv fn link(p: Post<Published>) -> str { "/posts/${p.title}?v=${p.edits}" }
+
+// ── Long types are written out ────────────────────────────────────────
+
+// There is no type alias: `type` always takes a rule. Wrap the type in a
+// struct when the name should mean something, and otherwise spell it.
+priv fn index_words(lines: [str]) -> Map<str, Vec<u64>> {
+    let index: Map<str, Vec<u64>> = Map.new()
+    for i in 0..lines.len() {
+        for word in lines[i].split(" ") { index.push_entry(word.clone(), i) }
+    }
+    index
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // Newtypes: free at run time
+    assert needs_parachute(Feet { value: 3000.0 }.to_meters())
+    assert !needs_parachute(Meters { value: 3000.0 })
+    assert std.mem.size_of<Meters>() == std.mem.size_of<f64>()
+
+    // Illegal states
+    assert Link.Up(7).session() == .Some(7)
+    assert Link.Down(2).session() == .None
+
+    // Generics: one definition, several types
+    let swapped = Pair { first: 1u64, second: "one" }.swap()
+    assert swapped.first == "one" && swapped.second == 1
+    assert largest([3u64, 9, 4]) == .Some(9)
+    assert largest([-3i64, -9]) == .Some(-3)
+    assert largest([2.5f64, 1.5]) == .Some(2.5)
+    assert largest(Vec.new<u64>()) == .None
+
+    // A type with a rule
+    assert apply_discount(2000, 25) == 1500
+    assert Percent.check(140).is_none()
+
+    // Conversions are written out, and narrowing keeps the low bits
+    let wide: u64 = 300
+    assert wide.to_u8() == 44
+    let negative: i64 = -1
+    assert negative.to_u64() == std.u64.MAX
+    // Going from a float stops at the limits instead.
+    assert (-1.5f64).to_u64() == 0
+    assert (2.9f64).to_i64() == 2
+    // Comparison widens the narrower unsigned side. Arithmetic does not.
+    let byte: u8 = 200
+    assert byte < wide
+
+    // Phantom types
+    let post = new_post("intro")
+    edit(mut post)
+    edit(mut post)
+    assert link(publish(move post)) == "/posts/intro?v=2"
+    assert std.mem.size_of<Post<Draft>>() == std.mem.size_of<Post<Published>>()
+
+    // Containers of containers
+    let index = index_words(["a b", "b c"])
+    assert index.get_cloned("b") == .Some([0, 1])
+    assert index.get_cloned("z") == .None
+
+    std.sys.Stdio.write_out("All type system examples passed.\n")?
+}

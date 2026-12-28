@@ -1,0 +1,186 @@
+// Vidya — Trait and Typeclass Systems in Blood
+//
+// A trait lists functions over Self, an impl supplies them for a type, and a
+// bound (`T: Describe`) lets generic code call them. Generics are compiled
+// once per type used, so the call is direct. There is no `dyn`: a closed set
+// of types is an enum, and an open one is a service with layers. Coherence
+// is strict: an impl must live with its trait or its type, two impls may not
+// overlap, and a blanket `impl<T> Trait for T` is refused.
+namespace trait_and_typeclass_systems
+
+// ── 1. A trait with a default method ──────────────────────────────────
+
+priv trait Area {
+    fn area(x: Self) -> u64
+    fn is_big(x: Self) -> bool { x.area() > 100 }
+}
+
+@derive(Copy, Eq, Show)
+priv struct Square { side: u64 }
+
+@derive(Copy, Eq, Show)
+priv struct Plot { w: u64, h: u64 }
+
+impl Area for Square {
+    fn area(x: Self) -> u64 { x.side * x.side }
+}
+
+// Overrides the default: for a Plot, big means more than an acre of 43560.
+impl Area for Plot {
+    fn area(x: Self) -> u64 { x.w * x.h }
+    fn is_big(x: Self) -> bool { x.area() > 43_560 }
+}
+
+// ── 2. Static dispatch through a bound ────────────────────────────────
+
+// Compiled separately for Square and for Plot. Every element has the same
+// type, which is what lets the call be direct.
+priv fn total_area<T: Area>(xs: [T]) -> u64 {
+    let sum: u64 = 0
+    for x in xs { sum += x.area() }
+    sum
+}
+
+// Several bounds stand in for a trait that extends others.
+priv fn largest<T: Area + Copy + Show>(xs: [T]) -> str {
+    let best = xs[0]
+    for x in xs { if x.area() > best.area() { best = x } }
+    "$best"
+}
+
+// ── 3. A closed set: an enum instead of a trait object ────────────────
+
+// A mixed list needs one type. The match is the dispatch table, and the
+// compiler checks that no case is missing.
+@derive(Copy)
+priv enum Shape {
+    Square { it: Square }
+    Plot { it: Plot }
+}
+
+impl Area for Shape {
+    fn area(x: Self) -> u64 {
+        match x {
+            .Square(it) => it.area()
+            .Plot(it) => it.area()
+        }
+    }
+}
+
+// ── 4. An open set: a service instead of a trait object ───────────────
+
+// Anyone can add a layer without changing this code.
+priv service Codec {
+    fn encode(text: str) -> str
+}
+
+priv layer Codec.Reverse: Codec {
+    fn encode(text: str) -> str {
+        let words = text.split(" ")
+        words.reverse()
+        std.text.join(words, " ")
+    }
+}
+
+priv layer Codec.Upper: Codec {
+    fn encode(text: str) -> str { std.text.upper(text) }
+}
+
+priv fn send(text: str) -> str needs { Codec } { "<${Codec.encode(text)}>" }
+
+// ── 5. A type parameter where others use an associated type ───────────
+
+// std.Iter<T> names its item as a parameter. Coherence still allows one
+// item type per cursor, so T can be inferred from the iterator.
+@derive(Copy)
+priv struct Countdown { left: u64 }
+
+impl std.Iter<u64> for Countdown {
+    fn next(mut s: Self) -> Option<u64> {
+        if s.left == 0 { return .None }
+        s.left -= 1
+        .Some(s.left + 1)
+    }
+}
+
+priv fn collect<T, I: std.Iter<T>>(move source: I) -> Vec<T> {
+    let out: Vec<T> = []
+    while source.next() is .Some(x) { out.push(x) }
+    out
+}
+
+// ── 6. An impl for a generic type ─────────────────────────────────────
+
+// Allowed because Vec is a head to match on. `impl<T: Area> Area for T`
+// has none, and would overlap every other impl.
+impl<T: Area> Area for Vec<T> {
+    fn area(x: Self) -> u64 { total_area(x) }
+}
+
+// ── 7. The orphan rule, and the newtype around it ─────────────────────
+
+// `impl Show for u64` is refused here: the trait and the type are both
+// std's. A local type can have its own.
+@derive(Copy)
+priv struct Cents { value: u64 }
+
+impl Show for Cents {
+    fn show(x: Self, mut s: str) {
+        let rest = x.value % 100
+        s.push_u64(x.value / 100)
+        s.push(if rest < 10 { ".0" } else { "." })
+        s.push_u64(rest)
+    }
+}
+
+// ── 8. Laws: what an impl promises beyond its types ───────────────────
+
+// The checker cannot test a law. This Eq ignores a field, which is legal,
+// but Map relies on equal keys having equal hashes, so a Hash for this type
+// must ignore it too. Deriving both keeps them in step.
+@derive(Copy)
+priv struct Versioned { id: u64, version: u64 }
+
+impl Eq for Versioned {
+    fn eq(a: Self, b: Self) -> bool { a.id == b.id }
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let small = Square { side: 3 }
+    let field = Plot { w: 20, h: 10 }
+
+    // 1. Default and override
+    assert small.area() == 9 && !small.is_big()
+    assert Square { side: 11 }.is_big()
+    assert field.area() == 200 && !field.is_big()
+
+    // 2. Static dispatch
+    assert total_area([small, small]) == 18
+    assert total_area([field]) == 200
+    assert largest([small, Square { side: 7 }, small]) == "Square { side: 7 }"
+
+    // 3. A mixed list through an enum
+    let mixed: Vec<Shape> = [.Square(small), .Plot(field)]
+    assert total_area(mixed) == 209
+
+    // 4. Dispatch by layer
+    provide { Codec.Reverse } { assert send("a b c") == "<c b a>" }
+    provide { Codec.Upper } { assert send("a b c") == "<A B C>" }
+
+    // 5. The item type follows from the iterator
+    assert collect(Countdown { left: 3 }) == [3, 2, 1]
+
+    // 6. An impl over Vec, used through itself
+    let nested: Vec<Vec<Square>> = [[small], [small, small]]
+    assert nested.area() == 27
+
+    // 7. Newtype
+    assert "${Cents { value: 1905 }}" == "19.05"
+    assert "${Cents { value: 250 }}" == "2.50"
+
+    // 8. Hand-written equality
+    assert Versioned { id: 1, version: 1 } == Versioned { id: 1, version: 2 }
+    assert Versioned { id: 1, version: 1 } != Versioned { id: 2, version: 1 }
+
+    std.sys.Stdio.write_out("All trait and typeclass system examples passed.\n")?
+}

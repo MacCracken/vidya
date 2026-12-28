@@ -1,0 +1,173 @@
+// Vidya — Macro Systems in Blood
+//
+// Blood has no macros that rewrite syntax. Three other features do the
+// work. A deriver is an ordinary function, run by the compiler, that takes
+// a type's schema and returns the bodies of a trait's functions: typed
+// trees, not text. A const can be computed by calling a function. And a
+// trailing closure lets a function read like a new control structure. The
+// last part builds a small macro expander, to show the bugs these avoid.
+namespace macro_systems
+
+// ── 1. A deriver: code generated from a type ──────────────────────────
+
+@deriver(macro_systems.derive_fields)
+priv trait Fields {
+    fn count(x: Self) -> u64
+    fn names(x: Self) -> str from {}
+}
+
+// Runs at compile time. It returns a plan to emit, or refuses with a reason
+// that the compiler reports at the @derive that asked.
+priv fn derive_fields(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let fields = s.fields()
+    if fields.is_empty() {
+        return .Refuse { field: "", reason: "Fields expects a struct with fields" }
+    }
+    let names: Vec<str> = [f.name.clone() for f in fields]
+    let b = std.meta.builder(s)
+    let count = std.meta.u64_lit(mut b, fields.len())
+    let joined = std.meta.str_lit(mut b, std.text.join(names, ","))
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "count", overflow: .Default, body: count },
+        std.meta.ImplFn { name: "names", overflow: .Default, body: joined },
+    ])
+}
+
+// Adding a field changes the generated code. A hand-written list would not
+// notice.
+@derive(Fields, Eq, Show)
+priv struct Config {
+    host: str
+    port: u64
+    debug: bool = false
+}
+
+// ── 2. Compile-time evaluation ────────────────────────────────────────
+
+const SQUARES: [u64; 6] = squares()
+
+priv fn squares() -> [u64; 6] {
+    let table: [u64; 6] = [0, 0, 0, 0, 0, 0]
+    for i in 0..6 { table[i] = i * i }
+    table
+}
+
+// ── 3. A control structure from a closure ─────────────────────────────
+
+// A C macro repeats its argument wherever the parameter appears. Here
+// `value` is evaluated once, before the call, and the body runs only if
+// it is needed.
+priv fn or_compute(value: Option<u64>, fallback: () -> u64) -> u64 {
+    match value {
+        .Some(v) => v
+        .None => fallback()
+    }
+}
+
+// ── 4. Text macros lose precedence, tree macros keep it ───────────────
+
+// Sums of products, which is enough grammar to show the bug.
+priv fn eval_text(source: str) -> u64 {
+    let sum: u64 = 0
+    for term in source.split(" + ") {
+        let product: u64 = 1
+        for factor in term.split(" * ") { product *= std.num.parse_u64(factor) ?? 0 }
+        sum += product
+    }
+    sum
+}
+
+priv enum Tree {
+    Num { value: u64 }
+    Param
+    Add { left: Tree, right: Tree }
+    Mul { left: Tree, right: Tree }
+}
+
+// Expansion replaces the parameter with a whole subtree.
+priv fn expand(body: Tree, argument: Tree) -> Tree {
+    match body {
+        .Num(value) => .Num(value)
+        .Param => argument.clone()
+        .Add { left, right } => .Add { left: expand(left, argument), right: expand(right, argument) }
+        .Mul { left, right } => .Mul { left: expand(left, argument), right: expand(right, argument) }
+    }
+}
+
+priv fn eval_tree(t: Tree) -> u64 {
+    match t {
+        .Num(value) => value
+        .Param => 0
+        .Add { left, right } => eval_tree(left) + eval_tree(right)
+        .Mul { left, right } => eval_tree(left) * eval_tree(right)
+    }
+}
+
+// ── 5. Hygiene ────────────────────────────────────────────────────────
+
+// A swap macro needs a temporary. If the caller's variable has the same
+// name, the unhygienic version swaps nothing.
+priv fn expand_swap(a: str, b: str, temp: str) -> str {
+    "let $temp = $a; $a = $b; $b = $temp"
+}
+
+// A hygienic expander gives each expansion a name no user can write.
+priv fn fresh(name: str, expansion: u64) -> str { "$name#$expansion" }
+
+// ── 6. Recursion needs a limit ────────────────────────────────────────
+
+@derive(Copy, Eq, Show)
+priv struct RecursionLimit { depth: u64 }
+
+const MAX_DEPTH: u64 = 32
+
+// A macro that expands to itself would otherwise never finish.
+priv fn resolve(macros: Map<str, str>, name: str, depth: u64) -> str fails { RecursionLimit } {
+    if depth > MAX_DEPTH { fail RecursionLimit { depth } }
+    match macros.get_cloned(name) {
+        .Some(next) => resolve(macros, next, depth + 1)?
+        .None => name.clone()
+    }
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // 1. Deriver
+    let config = Config { host: "localhost", port: 80 }
+    assert config.count() == 3
+    assert config.names() == "host,port,debug"
+
+    // 2. Compile-time table
+    assert SQUARES[5] == 25
+
+    // 3. The body runs only when it is needed
+    let runs: u64 = 0
+    assert or_compute(.Some(1)) { runs += 1; 9 } == 1
+    assert runs == 0
+    assert or_compute(.None) { runs += 1; 9 } == 9
+    assert runs == 1
+
+    // 4. SQUARE(x) = x * x applied to 1 + 2
+    let text = "x * x".replace("x", "1 + 2")
+    assert text == "1 + 2 * 1 + 2"
+    assert eval_text(text) == 5
+    let body = Tree.Mul { left: .Param, right: .Param }
+    let argument = Tree.Add { left: .Num(1), right: .Num(2) }
+    assert eval_tree(expand(body, argument)) == 9
+    assert eval_tree(expand(body, .Num(4))) == 16
+
+    // 5. Hygiene: the first expansion assigns temp to itself
+    assert expand_swap("temp", "y", "temp") == "let temp = temp; temp = y; y = temp"
+    let safe = expand_swap("temp", "y", fresh("temp", 1))
+    assert safe == "let temp#1 = temp; temp = y; y = temp#1"
+    assert fresh("temp", 1) != fresh("temp", 2)
+
+    // 6. Recursion limit
+    let macros: Map<str, str> = Map.new()
+    macros.insert("A", "B")
+    macros.insert("B", "done")
+    macros.insert("LOOP", "LOOP")
+    assert (try resolve(macros, "A", 0)) == .Ok("done")
+    assert (try resolve(macros, "LOOP", 0)) == .Err(RecursionLimit { depth: 33 })
+
+    std.sys.Stdio.write_out("All macro system examples passed.\n")?
+}

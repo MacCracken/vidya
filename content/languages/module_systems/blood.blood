@@ -1,0 +1,130 @@
+// Vidya — Module Systems in Blood
+//
+// A namespace is a dotted name that applies from its line to the next one,
+// so one file can hold several, and several files can share one. There are
+// no imports: other code writes the full path, which shows every dependency
+// where it is used. `pub` exports a name. A `priv` function is for its file
+// and the other files of its namespace. A `priv` field stops every other
+// namespace, in the same file too, from building the struct. The package
+// is the unit above: its manifest lists what it may depend on.
+namespace module_systems
+
+// `blood run` starts the main of a file's first namespace, so this one is
+// first. Definitions may come in any order.
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // ── Private construction ──────────────────────────────────────────
+    let ten = module_systems.money.Amount.from_cents(1000)
+    assert ten is .Some(a) && a.cents() == 1000
+    // money.Amount { cents: 5 } is refused here: the field is private.
+    assert module_systems.money.Amount.from_cents(1_000_001).is_none()
+
+    // The rule also holds for values made by combining others.
+    let big = module_systems.money.Amount.from_cents(900_000)
+    assert big is .Some(a) && a.add(a).is_none()
+
+    // ── The same short name in two namespaces ─────────────────────────
+    let w = module_systems.weight.Amount { grams: 300 }
+    assert w.add(w).grams == 600
+
+    // ── Through the facade ────────────────────────────────────────────
+    assert module_systems.shop.price(1000) == ten
+
+    // ── Build order ───────────────────────────────────────────────────
+    let deps: Map<str, Vec<str>> = Map.new()
+    deps.insert("app", ["http", "log"])
+    deps.insert("http", ["net", "log"])
+    deps.insert("net", [])
+    let order = try module_systems.graph.build_order(deps, "app")
+    assert order == .Ok(["net", "log", "http", "app"])
+
+    // A cycle is an error with a name in it, not an endless loop.
+    deps.insert("net", ["app"])
+    let broken = try module_systems.graph.build_order(deps, "app")
+    assert broken == .Err(module_systems.graph.Cycle { at: "app" })
+
+    std.sys.Stdio.write_out("All module system examples passed.\n")?
+}
+
+// ── A namespace with something to protect ─────────────────────────────
+
+namespace module_systems.money
+
+// The field is private, so only this namespace can make an Amount, and
+// every Amount came through from_cents or add.
+@derive(Copy, Eq, Show)
+pub struct Amount { priv cents: u64 }
+
+const LIMIT: u64 = 1_000_000
+
+pub fn Amount.from_cents(cents: u64) -> Option<Amount> {
+    if within_limit(cents) { .Some(Amount { cents }) } else { .None }
+}
+
+pub fn Amount.cents(a: Amount) -> u64 { a.cents }
+
+pub fn Amount.add(a: Amount, b: Amount) -> Option<Amount> {
+    Amount.from_cents(a.cents + b.cents)
+}
+
+// An implementation detail. Another file outside this namespace cannot call
+// it. This file still could, by its full path: here the boundary is the file.
+priv fn within_limit(cents: u64) -> bool { cents <= LIMIT }
+
+// ── A second namespace with the same short names ──────────────────────
+
+namespace module_systems.weight
+
+// No clash with money.Amount: the full names differ.
+@derive(Copy, Eq, Show)
+pub struct Amount { pub grams: u64 }
+
+pub fn Amount.add(a: Amount, b: Amount) -> Amount { Amount { grams: a.grams + b.grams } }
+
+// ── A facade ──────────────────────────────────────────────────────────
+
+namespace module_systems.shop
+
+// Blood has no re-export and no type alias, so a facade is functions. A
+// caller of these does not name the function behind them, but the type in
+// the signature still shows where it lives.
+pub fn price(cents: u64) -> Option<module_systems.money.Amount> {
+    module_systems.money.Amount.from_cents(cents)
+}
+
+// ── The module graph ──────────────────────────────────────────────────
+
+namespace module_systems.graph
+
+@derive(Eq, Show)
+pub struct Cycle { pub at: str }
+
+@derive(Copy, Eq)
+priv enum Mark { Active, Done }
+
+// Dependencies first: the order in which a compiler can build modules.
+pub fn build_order(deps: Map<str, Vec<str>>, root: str) -> Vec<str> fails { Cycle } {
+    let marks: Map<str, Mark> = Map.new()
+    let order: Vec<str> = []
+    visit(deps, root.clone(), mut marks, mut order)?
+    order
+}
+
+priv fn visit(
+    deps: Map<str, Vec<str>>,
+    move name: str,
+    mut marks: Map<str, Mark>,
+    mut order: Vec<str>,
+) fails { Cycle } {
+    match marks.get_cloned(name) {
+        .Some(.Done) => return
+        // Reached again while still being visited: it depends on itself.
+        .Some(.Active) => fail Cycle { at: name }
+        .None => {}
+    }
+    marks.insert(name.clone(), .Active)
+    if deps.get_view(name) is .Some(needed) {
+        for d in needed { visit(deps, d.clone(), mut marks, mut order)? }
+    }
+    marks.insert(name.clone(), .Done)
+    order.push(name)
+}

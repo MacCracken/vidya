@@ -1,0 +1,172 @@
+// Vidya — Effect Systems in Blood
+//
+// A Blood signature lists its effects. `needs { S }` names the services a
+// function uses, and `fails { E }` the ways it can stop early. A service is
+// an effect's interface, a layer is a handler, and `provide` installs one
+// for the length of a block. A function with neither row does no I/O and
+// cannot fail, though it can still trap, or read std.perf's counters and
+// clock. Handlers always resume exactly once: a layer's operation returns
+// to its caller. The effect that does not resume is a failure.
+namespace effect_systems
+
+// ── 1. Effects as data, and an interpreter ────────────────────────────
+
+@derive(Eq, Show)
+priv enum Op {
+    Say { text: str }
+    Pay { cents: u64 }
+}
+
+// The program is a value, so it can be inspected before anything happens.
+priv fn total_paid(program: [Op]) -> u64 {
+    let sum: u64 = 0
+    for op in program {
+        if op is .Pay(cents) { sum += cents }
+    }
+    sum
+}
+
+// ── 2. A service, and two handlers for it ─────────────────────────────
+
+priv service Console {
+    fn say(text: str)
+    fn ask(question: str) -> str
+}
+
+priv service Transcript {
+    fn lines() -> Vec<str>
+}
+
+// One layer may handle two services: the second lets a caller look at what
+// the first one recorded.
+priv layer Console.Scripted(move answer: str): Console, Transcript {
+    let said: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    fn say(text: str) { said.with { mut v => v.push(text.clone()) } }
+    fn ask(question: str) -> str {
+        said.with { mut v => v.push("? $question") }
+        answer.clone()
+    }
+    fn lines() -> Vec<str> { said.with { mut v => v.clone() } }
+}
+
+// A handler over another handler: it changes `say` and passes on the rest.
+priv layer Console.Shout: Console needs { Console } {
+    fn say(text: str) { Console.say(std.text.upper(text)) }
+    ..
+}
+
+// The program names the effect, never a handler.
+priv fn greet() needs { Console } {
+    let name = Console.ask("name")
+    Console.say("hello $name")
+}
+
+// ── 3. An effect that does not resume ─────────────────────────────────
+
+@derive(Copy, Eq, Show)
+priv struct Overdrawn { short_by: u64 }
+
+priv fn withdraw(balance: u64, cents: u64) -> u64 fails { Overdrawn } {
+    if cents > balance { fail Overdrawn { short_by: cents - balance } }
+    balance - cents
+}
+
+// The second withdrawal never runs if the first fails.
+priv fn withdraw_both(balance: u64, a: u64, b: u64) -> u64 fails { Overdrawn } {
+    withdraw(withdraw(balance, a)?, b)?
+}
+
+// ── 4. State as an effect ─────────────────────────────────────────────
+
+priv service Ids {
+    fn next() -> u64
+}
+
+// The state belongs to the handler, and is gone when its block ends.
+priv layer Ids.From(move start: u64): Ids {
+    let cell: std.cell.Cell<u64> = std.cell.Cell.new(start)
+    fn next() -> u64 { cell.replace(cell.get() + 1) }
+}
+
+priv fn label(name: str) -> str needs { Ids } { "$name-${Ids.next()}" }
+
+// ── 5. Only the effects a function was given ──────────────────────────
+
+// This may read files and nothing else. Printing here does not compile
+// (service_wiring), because the signature does not ask for the console.
+priv fn configured_limit() -> u64 needs { std.sys.Fs } {
+    std.num.parse_u64((std.sys.Fs.read_text("/limit") ?? "").trim()) ?? 10
+}
+
+// ── 6. Functional core, imperative shell ──────────────────────────────
+
+// Pure: every decision is in the returned value, and tests need no handler.
+priv fn plan(balance: u64, bills: [u64]) -> Vec<Op> {
+    let left = balance
+    let ops: Vec<Op> = []
+    for bill in bills {
+        if bill <= left {
+            left -= bill
+            ops.push(.Pay(bill))
+        } else {
+            ops.push(.Say("cannot pay $bill"))
+        }
+    }
+    ops
+}
+
+// The shell performs the plan and decides nothing.
+priv fn perform(ops: [Op]) needs { Console } {
+    for op in ops {
+        match op {
+            .Say(text) => Console.say(text)
+            .Pay(cents) => Console.say("paid $cents")
+        }
+    }
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // 1. Effects as data
+    assert total_paid([.Pay(5), .Say("thanks"), .Pay(7)]) == 12
+
+    // 2. The same program under two handlers
+    provide { Console.Scripted("ada") } {
+        greet()
+        assert Transcript.lines() == ["? name", "hello ada"]
+    }
+    provide { Console.Scripted("bob"), Console.Shout } {
+        greet()
+        assert Transcript.lines() == ["? name", "HELLO BOB"]
+    }
+
+    // 3. Early exit
+    assert (try withdraw_both(100, 30, 50)) == .Ok(20)
+    assert (try withdraw_both(100, 130, 50)) == .Err(Overdrawn { short_by: 30 })
+    assert (try withdraw_both(100, 60, 50)) == .Err(Overdrawn { short_by: 10 })
+
+    // 4. State, fresh in each block, and inner handlers win
+    provide { Ids.From(1) } {
+        assert label("a") == "a-1"
+        assert label("b") == "b-2"
+        provide { Ids.From(100) } { assert label("c") == "c-100" }
+        assert label("d") == "d-3"
+    }
+
+    // 5. A handler for a system service
+    provide { std.sys.MemFs } {
+        assert configured_limit() == 10
+        let wrote = try std.sys.write_text("/limit", "25\n")
+        assert wrote.is_ok()
+        assert configured_limit() == 25
+    }
+
+    // 6. Core and shell
+    let ops = plan(100, [60, 50, 40])
+    assert ops == [.Pay(60), .Say("cannot pay 50"), .Pay(40)]
+    provide { Console.Scripted("") } {
+        perform(ops)
+        assert Transcript.lines() == ["paid 60", "cannot pay 50", "paid 40"]
+    }
+
+    std.sys.Stdio.write_out("All effect system examples passed.\n")?
+}

@@ -1,0 +1,190 @@
+// Vidya — Ownership and Borrowing in Blood
+//
+// Every value has one owner. A plain parameter borrows, `mut` borrows
+// exclusively, `move` takes. There is no lifetime syntax: the checker works
+// out which storage each view came from and ends a loan at its last use.
+// Plain types are affine (used at most once by move, dropped if unused),
+// @derive(Copy) types copy, and a `linear` type must be used exactly once.
+// The last section builds a small borrow checker over a list of events.
+namespace ownership_and_borrowing
+
+// ── 1. Moves ──────────────────────────────────────────────────────────
+
+priv fn consume(move names: Vec<str>) -> u64 { names.len() }
+
+// ── 2. Shared and exclusive borrows ───────────────────────────────────
+
+priv fn longest(names: Vec<str>) -> u64 {
+    let best: u64 = 0
+    for n in names { best = std.num.max(best, n.len()) }
+    best
+}
+
+priv fn add_name(mut names: Vec<str>, name: str) { names.push(name.clone()) }
+
+// ── 3. Views carry their origin ───────────────────────────────────────
+
+// The result borrows from one of two arguments. `from` says so, where Rust
+// would write a lifetime on all three.
+priv fn longer(a: str, b: str) -> view str from { a, b } {
+    if a.len() >= b.len() { a } else { b }
+}
+
+// ── 4. Linear values: used exactly once ───────────────────────────────
+
+// Affine would allow forgetting one. For a transaction that is a bug, so
+// neither commit nor rollback being called is a compile error.
+priv linear struct Transaction { writes: u64 }
+
+priv fn Transaction.begin() -> Transaction { Transaction { writes: 0 } }
+
+priv fn Transaction.write(mut t: Transaction) { t.writes += 1 }
+
+priv fn Transaction.commit(move t: Transaction) -> u64 {
+    let Transaction { writes } = move t
+    writes
+}
+
+priv fn Transaction.rollback(move t: Transaction) -> u64 {
+    let Transaction { writes: _ } = move t
+    0
+}
+
+// ── 5. Cleanup order ──────────────────────────────────────────────────
+
+priv fn cleanup_order(mut log: Vec<str>) {
+    log.push("open a")
+    defer log.push("close a")
+    log.push("open b")
+    defer log.push("close b")
+}
+
+// ── 6. A borrow checker in miniature ──────────────────────────────────
+
+// What a compiler checks, after lowering a function to a list of events.
+@derive(Copy, Eq, Show)
+priv enum Event {
+    Share { loan: u64 }
+    Exclude { loan: u64 }
+    Use { loan: u64 }
+    Write
+    Move
+}
+
+@derive(Copy, Eq, Show)
+priv enum Fault {
+    WriteWhileBorrowed { at: u64 }
+    MoveWhileBorrowed { at: u64 }
+    SharedWhileExclusive { at: u64 }
+    UseAfterMove { at: u64 }
+}
+
+// A loan is live from its creation to its last use, not to the end of the
+// scope. That one change is what Rust calls non-lexical lifetimes.
+priv fn last_use(events: [Event], loan: u64) -> u64 {
+    let last: u64 = 0
+    for i in 0..events.len() {
+        let touches = match events[i] {
+            .Share(l) => l == loan
+            .Exclude(l) => l == loan
+            .Use(l) => l == loan
+            _ => false
+        }
+        if touches { last = i }
+    }
+    last
+}
+
+priv fn live_loan(events: [Event], at: u64, exclusive_only: bool) -> bool {
+    for i in 0..at {
+        let loan = match events[i] {
+            .Exclude(l) => Option<u64>.Some(l)
+            .Share(l) if !exclusive_only => Option<u64>.Some(l)
+            _ => Option<u64>.None
+        }
+        if loan is .Some(l) && last_use(events, l) > at { return true }
+    }
+    false
+}
+
+priv fn check(events: [Event]) fails { Fault } {
+    let moved = false
+    for at in 0..events.len() {
+        if moved { fail Fault.UseAfterMove(at) }
+        match events[at] {
+            .Write => if live_loan(events, at, false) { fail Fault.WriteWhileBorrowed(at) }
+            .Exclude(_) => if live_loan(events, at, false) { fail Fault.WriteWhileBorrowed(at) }
+            .Share(_) => if live_loan(events, at, true) { fail Fault.SharedWhileExclusive(at) }
+            .Move => {
+                if live_loan(events, at, false) { fail Fault.MoveWhileBorrowed(at) }
+                moved = true
+            }
+            .Use(_) => {}
+        }
+    }
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // 1. A move ends the old name; assigning gives it a new value
+    let names: Vec<str> = ["ada", "grace"]
+    assert consume(move names) == 2
+    names = ["alan"]
+    assert names.len() == 1
+
+    // 2. Borrows
+    add_name(mut names, "barbara")
+    assert longest(names) == 7
+    assert names == ["alan", "barbara"]
+
+    // The loan in `first` ends at its last use, so the push is allowed.
+    let first = names[0]
+    assert first == "alan"
+    names.push("edsger")
+    // The argument is read before the exclusive borrow starts.
+    let counts: Vec<u64> = [7]
+    counts.push(counts.len())
+    assert counts == [7, 1]
+
+    // Two fields are two places: one can be read while the other changes.
+    let pair: (Vec<u64>, Vec<u64>) = ([1, 2], [])
+    for x in pair.0 { pair.1.push(x * 10) }
+    assert pair.1 == [10, 20]
+
+    // 3. Views
+    let short = "ab"
+    let long = "abcd"
+    assert longer(short, long) == "abcd"
+
+    // Taking a value out of a place leaves the default behind.
+    let slot: Vec<u64> = [1, 2, 3]
+    let taken = std.mem.take(mut slot)
+    assert taken == [1, 2, 3] && slot.is_empty()
+
+    // 4. Linear
+    let t = Transaction.begin()
+    t.write()
+    t.write()
+    assert t.commit() == 2
+    let u = Transaction.begin()
+    u.write()
+    assert u.rollback() == 0
+
+    // 5. Cleanup runs in reverse
+    let log: Vec<str> = []
+    cleanup_order(mut log)
+    assert log == ["open a", "open b", "close b", "close a"]
+
+    // 6. The miniature checker
+    // Accepted: the loan's last use comes before the write.
+    assert (try check([.Share(1), .Use(1), .Write])).is_ok()
+    // Refused: the loan is used after the write.
+    assert (try check([.Share(1), .Write, .Use(1)])) == .Err(.WriteWhileBorrowed(1))
+    // The last use counts, not the first.
+    assert (try check([.Share(1), .Use(1), .Write, .Use(1)])) == .Err(.WriteWhileBorrowed(2))
+    assert (try check([.Share(1), .Share(2), .Use(1), .Use(2)])).is_ok()
+    assert (try check([.Exclude(1), .Share(2), .Use(1)])) == .Err(.SharedWhileExclusive(1))
+    assert (try check([.Share(1), .Move, .Use(1)])) == .Err(.MoveWhileBorrowed(1))
+    assert (try check([.Move, .Write])) == .Err(.UseAfterMove(1))
+
+    std.sys.Stdio.write_out("All ownership and borrowing examples passed.\n")?
+}

@@ -25,10 +25,10 @@ This is a **ledger**, not a one-time audit. Rewrite-in-place as docs change.
 | `docs/adr/0004-blood-as-a-pinned-twelfth-language.md` | New, and in the ADR index. |
 | `docs/development/blood-authoring/` | New: the attempt log for Blood 0.0.25 and its README. |
 | `CHANGELOG.md` | Unreleased entry. |
-| `CLAUDE.md`, `README.md`, `CONTRIBUTING.md`, `docs/usage.md`, `docs/guides/getting-started.md`, `docs/architecture/overview.md`, `docs/development/content-grouping.md` | 11 → 12 languages, 880 → 894 examples, and which topics have Blood. |
+| `CLAUDE.md`, `README.md`, `CONTRIBUTING.md`, `docs/usage.md`, `docs/guides/getting-started.md`, `docs/architecture/overview.md`, `docs/development/content-grouping.md` | 11 → 12 languages, 880 → 903 examples, and which topics have Blood. |
 | `docs/development/content-format.md` | The Blood row, comment marker and authoring notes. |
 | `docs/sources.md` | The Blood row. |
-| `docs/development/roadmap.md` | Blood's other 66 topics, the version-move trigger, the vyakarana grammar. |
+| `docs/development/roadmap.md` | Blood's other 57 topics, the version-move trigger, the vyakarana grammar. |
 | `docs/development/state.md` | The unreleased Blood line. |
 
 ## 2026-12-25 (v3.0.1) — the lost group, flat memory, cyrius 6.7.24

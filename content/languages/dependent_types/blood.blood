@@ -1,0 +1,143 @@
+// Vidya — Dependent Types in Blood
+//
+// Blood has no types indexed by a run-time value, and no value parameters
+// in generics, so a function cannot be written once for every array length.
+// It has three nearer things. A fixed array's length is part of its type.
+// `type T = u64 where ..` attaches a rule to a type: the checker proves it
+// for a literal or a guarded value, and .check() tests anything else once.
+// `requires` and `ensures` relate arguments and result, and trap if broken.
+namespace dependent_types
+
+// ── 1. Length in the type ─────────────────────────────────────────────
+
+// [i64; 2] and [i64; 3] are different types, so a call that mixes them does
+// not compile. There is no fn dot<N>: each length needs its own function,
+// or a slice and a run-time check.
+priv fn dot3(a: [i64; 3], b: [i64; 3]) -> i64 {
+    let sum: i64 = 0
+    for i in 0..3 { sum += a[i] * b[i] }
+    sum
+}
+
+// ── 2. Fin 8: an index proven in range ────────────────────────────────
+
+type Slot = u64 where self < 8
+
+priv struct Ring { cells: [u64; 8] }
+
+// No failure and no Option: a Slot cannot be out of range.
+priv fn Ring.get(r: Ring, at: Slot) -> u64 { r.cells[at] }
+
+// The guard is the proof. Without the `if`, passing `at` is refused.
+priv fn Ring.get_or(r: Ring, at: u64, fallback: u64) -> u64 {
+    if at < 8 { r.get(at) } else { fallback }
+}
+
+// ── 3. Refinement at the boundary (parse, don't validate) ─────────────
+
+type Port = u64 where self >= 1 && self <= 65535
+
+// Text from outside is tested here, once. Everything after takes a Port.
+priv fn parse_port(text: str) -> Option<Port> {
+    // 0 stands for "not a number": it is not a port either.
+    Port.check(std.num.parse_u64(text) ?? 0)
+}
+
+priv fn is_privileged(port: Port) -> bool { port < 1024 }
+
+// ── 4. A relation between arguments and result ────────────────────────
+
+// These depend on run-time lengths, so they are tested on entry and exit
+// instead of proven. A caller that breaks `requires` is the one blamed.
+priv fn first_n(xs: [u64], n: u64) -> Vec<u64>
+    requires n <= xs.len()
+    ensures { r => r.len() == n }
+{
+    xs[..n].to_vec()
+}
+
+// ── 5. Σ type: the tag decides the type of the payload ────────────────
+
+priv enum Point {
+    Flat([i64; 2])
+    Solid([i64; 3])
+}
+
+@derive(Copy, Eq, Show)
+priv struct BadPoint { dims: i64 }
+
+// The first number says how many follow. After decoding, no code can read a
+// third coordinate from a Flat point.
+priv fn decode(raw: [i64]) -> Point fails { BadPoint } {
+    let dims = if raw.is_empty() { 0 } else { raw[0] }
+    if dims == 2 && raw.len() == 3 { return .Flat([raw[1], raw[2]]) }
+    if dims == 3 && raw.len() == 4 { return .Solid([raw[1], raw[2], raw[3]]) }
+    fail BadPoint { dims }
+}
+
+priv fn Point.norm_squared(p: Point) -> i64 {
+    match p {
+        .Flat(v) => v[0] * v[0] + v[1] * v[1]
+        .Solid(v) => dot3(v, v)
+    }
+}
+
+// ── 6. The escape hatch ───────────────────────────────────────────────
+
+// The rule "never empty" lives in the constructor, not in the type.
+priv struct NonEmpty { priv items: Vec<u64> }
+
+priv fn NonEmpty.from_vec(move items: Vec<u64>) -> Option<NonEmpty> {
+    if items.is_empty() { .None } else { .Some(NonEmpty { items }) }
+}
+
+priv fn NonEmpty.first(xs: NonEmpty) -> u64 { xs.items[0] }
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // 1. Length in the type
+    assert dot3([1, 2, 3], [4, 5, 6]) == 32
+
+    // 2. Fin 8
+    let ring = Ring { cells: [10, 11, 12, 13, 14, 15, 16, 17] }
+    assert ring.get(7) == 17
+    assert ring.get_or(7, 0) == 17
+    assert ring.get_or(8, 99) == 99
+    let total: u64 = 0
+    for i in 0..10 {
+        // A value from outside becomes a Slot by a test, or not at all.
+        if Slot.check(i) is .Some(slot) { total += ring.get(slot) }
+    }
+    assert total == 108
+
+    // 3. Refinement at the boundary
+    assert parse_port("443") is .Some(p) && is_privileged(p)
+    assert parse_port("8080") is .Some(p) && !is_privileged(p)
+    assert parse_port("0").is_none()
+    assert parse_port("65536").is_none()
+    assert parse_port("http").is_none()
+
+    // 4. Contracts
+    assert first_n([5, 6, 7], 2) == [5, 6]
+    assert first_n([5], 0).is_empty()
+
+    // 5. Σ type
+    let flat = try decode([2, 3, 4])
+    assert flat is .Ok(p) && p.norm_squared() == 25
+    let solid = try decode([3, 1, 2, 2])
+    assert solid is .Ok(p) && p.norm_squared() == 9
+    // The tag and the length must agree, in both directions.
+    assert try { let _ = decode([3, 1, 2])?; false } catch { BadPoint { dims } => dims == 3 }
+    assert (try decode([2, 1])).is_err()
+    assert (try decode([2, 1, 2, 3])).is_err()
+    assert (try decode([])).is_err()
+
+    // 6. The escape hatch
+    assert NonEmpty.from_vec([]).is_none()
+    assert NonEmpty.from_vec([4, 5]) is .Some(xs) && xs.first() == 4
+    // The home namespace can still build one directly, and nothing objects:
+    // first() on this value would trap. A refined type has no such door.
+    let forged = NonEmpty { items: [] }
+    assert forged.items.is_empty()
+
+    std.sys.Stdio.write_out("All dependent type examples passed.\n")?
+}
