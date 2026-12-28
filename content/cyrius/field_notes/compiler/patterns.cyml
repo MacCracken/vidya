@@ -8,6 +8,8 @@
 # For non-obvious internal traps see gotchas.cyml.
 # For full backstory + retrospective context see retros/.
 #
+# 21 entries at 6.8.5 (DERIVED; +eight_digits_from_one_word_v685; what a hand-kept lib/ meets on macOS and Windows went INTO
+# one_body_for_a_module…, and how a dependency's file is named in lib/ was corrected in dist_bundle_stdlib_dep_convention).
 # 20 entries at 6.8.4 (DERIVED; +one_body_for_a_module_and_its_platform_files_v684; the questions that only the word
 # backends' dead-code pass asks went INTO shared_code_asks_a_backend…).
 # 19 entries at 6.8.3 (DERIVED; none added: what a peer sends in parts is gathered in memory that can be given back went
@@ -128,8 +130,11 @@ content = """
 **The convention**: a stdlib dep ships ONE file at
 `dist/<name>.cyr` containing the entire module's API + impl.
 Consumers add `[deps.<name>]` to cyrius.cyml and the cyrius
-build tool fetches at the pinned tag, dropping the single
-file into `lib/<name>_*.cyr` (namespaced by dep name).
+build tool fetches at the pinned tag and copies the single
+file into `lib/`. A file whose name begins with the dep's
+name keeps it (`dist/mylib.cyr` of `[deps.mylib]` is
+`lib/mylib.cyr`); any other gets the name as a prefix
+(`src/util.cyr` is `lib/mylib_util.cyr`).
 
 **No vendored modules**: the dep repo's source layout
 (multiple .cyr files in `src/`, internal helpers, tests) does
@@ -947,7 +952,7 @@ agnos_is_an_x86_host_that_is_not_linux_and_the_predefines_do_not_say_so (6.8.0).
 name = "one_body_for_a_module_and_its_platform_files_v684"
 description = "6.8.4 merged what lib/ modules and their platform files had copies of (896 lines). The public fn stays in its file as one line and calls a private body; the body goes into a sub-module, not behind a `#define`; a platform file that needs its parent asks for a name the parent defines. And a lib/ whose files come from two versions stops working in ways it did not before."
 category = "cyrius"
-tags = ["v6.8.4", "stdlib", "refactor", "duplicate code", "platform peer", "lib/thread_chan.cyr", "lib/utf16.cyr", "include-once", "#define", "api-surface", "CHAN_SIZE", "vendoring", "mutants", "a20", "lane refac"]
+tags = ["v6.8.4", "stdlib", "refactor", "duplicate code", "platform peer", "lib/thread_chan.cyr", "lib/utf16.cyr", "include-once", "#define", "api-surface", "CHAN_SIZE", "vendoring", "mutants", "a20", "lane refac", "v6.8.5", "USERPROFILE"]
 ---
 THE SHAPE. The public fn stays in each platform file, one line: `fn chan_new(cap): i64 { return _chan_new_rt(cap); }`. A
 plain move would be shorter, but docs/api-surface.snapshot names `module::fn`, so every move reads as a removal and an
@@ -984,10 +989,10 @@ the hint to list `io` in `[deps] stdlib` is no help: the leaf is there, in the w
 version. `cyrius lib sync` without `--full` copies the listed modules and the files named `<module>_*` alone, so a leaf
 with a name of its own (lib/utf16.cyr) stays out until `cyrius deps` or `cyrius build` resolves the includes; a
 sub-module named `thread_chan` comes along.
-⚠ A FILE THAT IS MISSING IS NOT ALWAYS MISSED. A lib/ kept by hand without the two new files builds on a Linux machine
-that has the version installed, for the compiler reads its own store's copy, and stops with `cannot open include file:
-lib/utf16.cyr` in a clean container, and always with a compiler that runs on Windows or macOS. Test a hand-kept lib/ with
-`HOME` and `CYRIUS_HOME` at an empty directory.
+⚠ A FILE THAT IS MISSING IS NOT ALWAYS MISSED. A lib/ kept by hand without the two new files builds on a machine that has
+the version installed, for the compiler reads its own store's copy (on Linux; on macOS and Windows since 6.8.5, where it
+always stopped before), and stops with `cannot open include file: lib/utf16.cyr` in a clean container. Test a hand-kept
+lib/ with `HOME`, `USERPROFILE` and `CYRIUS_HOME` at an empty directory.
 THE PROOF. Every test file built with the old and the new lib/ and, where the bytes differ, both run: the same output and
 exit code on x86_64, aarch64, riscv64, Windows and cx. For a body that no test had looked at closely, rows and mutants
 came with the merge (tests/data/mutants/peer_bodies.txt, module_bodies.txt). The private fns that nothing called went in
@@ -1077,3 +1082,38 @@ inlined fn's dead parameter copy is not a question but two emitters, `EPROV_HARV
 has its own defines `BACKEND_HAS_PROV_HARVEST` and writes BOTH, every other one gets the pair in foreign_shims.cyr,
 which keeps the copy. That default is allowed because it is right on every backend, only slower. A default that would
 be wrong somewhere stays a question with no answer given. CHANGELOG [6.8.2].
+
+[[entries]]
+name = "eight_digits_from_one_word_v685"
+description = "How cyrius 6.8.5 reads up to eight decimal digits from one loaded word: which bytes are digits, how many stand in front, their value in three multiplies. It is done only where the caller owns the eight bytes: a length says so, a NUL does not. With it, what the trial taught: fewer instructions were not less time on a Cortex-A72, the short numbers decide, and a rounding carry that is lost changes no parsed number."
+category = "cyrius"
+tags = ["v6.8.5", "f64_parse", "f64_parse_n", "_f64p_upto8", "SWAR", "digits", "word at a time", "mulh64", "rounding", "aligned load", "length", "benchmark", "Cortex-A72"]
+---
+The text is in memory order, so the first digit is the lowest byte of `v` (`_f64p_upto8`, lib/math.cyr):
+
+    var z = (v & 0xF0F0F0F0F0F0F0F0) | (((v + 0x0606060606060606) & 0xF0F0F0F0F0F0F0F0) >> 4);
+    z = z ^ 0x3333333333333333;             # 0 in the byte of each digit up to the first byte that is none
+    v = v - 0x3030303030303030;
+    # k = how many low bytes of z are 0; 0: no digit here
+    v = v << (64 - (k << 3));               # k < 8: zeros in front, the bytes behind the digits gone
+    v = v * 10 + (v >> 8);                  # digits to pairs
+    v = (v & 0x000000FF000000FF) * 0x000F424000000064 + ((v >> 16) & 0x000000FF000000FF) * 0x0000271000000001;
+    # the number is v >> 32
+
+- WHY IT FINDS A DIGIT. 0x30 to 0x39 have the high half 3, and still 3 with 6 added; no other byte has both. A carry out
+  of a byte that is no digit can only spoil the bytes after it, and they are not looked at.
+- THE EIGHT BYTES MUST BE THE CALLER'S. A length says that they are. A NUL says nothing of what stands behind it, and a
+  page test for it costs more than the word gains: a word taken and mostly thrown away made `4.2` 22 % dearer on x86_64
+  and 37 % on riscv64. So `f64_parse(s)` goes byte by byte.
+- ALIGNED WORDS ALONE off x86_64 and cx, put together from the two the bytes lie in: an image with its MMU off faults on
+  an unaligned load (gotchas.cyml an_unaligned_access_faults_on_aarch64_before_the_mmu_is_on_v6719), and no test on
+  Linux or macOS sees it. The two gates that boot a kernel image do.
+- FEWER INSTRUCTIONS WERE NOT LESS TIME. With the word and one load a digit, a Raspberry Pi 4 read a number of two
+  digits in 1 to 2 % more time, with fewer instructions. What paid there was the first byte: it was loaded ten times, to
+  ask whether it is a blank, a sign or a letter. Load it once, and let a digit skip those questions. Look at the
+  shortest input first, and time it on the slow core.
+- THE WIDE MULTIPLY: `mulh64(a, b) + ((a * b) >> 63)` is the high half rounded, for every pair. The carry matters to the
+  error bound, and no parsed number shows it missing. A helper whose fault the caller's own margin hides needs a row
+  that asks the helper itself.
+Rows: tests/tcyr/crossos/f64_parse_eight_digits.tcyr, f64_parse_wide_multiply.tcyr. language/stdlib_modules.cyml
+f64_atan_and_math_lib. CHANGELOG [6.8.5].

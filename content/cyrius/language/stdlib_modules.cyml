@@ -101,6 +101,11 @@
 # regression, args_init_contract, stdlib_state (`_io_redirect`, `_mmap_anon_upto`). 55 entries (DERIVED) of lib/'s 118
 # *.cyr (sbi.cyr, thread_chan.cyr and utf16.cyr new) plus 11 in lib/unicode/; the folds as vendored at 6.8.4, four
 # refolded, are dependencies.cyml's.
+# 6.8.5: no new entry. Updated: f64_atan_and_math_lib (`f64_parse_n` needs all its bytes), niyama_regex (1.2.5: how a
+# search skips), alloc_scopes_and_fork_safe_v6719 and memory_handed_on_after_free_v6722 (poison mode gives no address a
+# second owner: D1), command_time_limits… (a group that is made after the TERM; `async_timeout` on macOS: D6),
+# async_new_answers_0… (the same). 55 entries (DERIVED); the folds as vendored at 6.8.5, three refolded, are
+# dependencies.cyml's.
 # 24 entries (re-derived at the 6.6.20 closeout: it read 22 after 6.6.19 added the x86-macOS
 # threads entry, and 6.6.20 adds boxed) — a CURATED subset of the lib/*.cyr modules (not the full
 # surface). 6.6.20 (2026-10-06): +1 entry boxed_runtime_tag_box_v662 — lib/boxed.cyr, the storable
@@ -224,6 +229,11 @@ live in lib/ganita.cyr since v6.1.26 (this block listed them as math's until 6.7
     binary16 NaN comes back with its quiet bit set.
   Rows: tests/tcyr/crossos/f64_fma.tcyr, f32_parse_correctly_rounded.tcyr, f16_convert.tcyr;
   tests/gates/platform/f64_fma_no_fma3.sh. A float's text: float_text_exact_and_shortest_v6723.
+
+6.8.5 (CHANGELOG [6.8.5]): ⚠ `f64_parse_n(s, n)`, `f32_parse_n(s, n)` and bayan's `bayan_f64_parse(s, n)` need ALL n
+BYTES to be there. Up to eight digits of the fraction are loaded at a time, so a NUL-terminated text with a guessed n
+can end in SIGSEGV where it was read before. No length: `f64_parse(s)`, or n = 2147483647. The answers are the same
+bits, for a fifth to a third fewer instructions.
 
 IMPLEMENTATION:
     ON x86: f64_atan uses x87 FPU: fld1 + fpatan, computing atan(ST(1)/ST(0)).
@@ -1540,7 +1550,8 @@ category = "cyrius"
 ---
 Five regex engines bundled into a single distfile, vendored
 byte-identical from niyama 1.0.1 at cyrius v5.9.0 (sandhi-pattern
-fold-in; niyama ADR 0011 Triggered 2026-05-06). Public API surface
+fold-in; niyama ADR 0011 Triggered 2026-05-06; the version now:
+dependencies.cyml). Public API surface
 frozen per niyama ADR 0010.
 
 INCLUDE:
@@ -1597,6 +1608,15 @@ agnos a global-heap block taken again when the reset count moved
 (stdlib_state_survives_alloc_reset_v6719). lib/regex.cyr is another
 engine: it keeps no process state at all since 6.7.22
 (regex_one_pass_shared_programs_and_code_points_v6722).
+
+HOW A SEARCH SKIPS (1.2.5, cyrius 6.8.5). Before a bre, re2 or vim
+search, the subject must hold each literal the pattern requires, and
+while no thread of the match is alive the search skips to the next byte a
+match can start with. Both go by `memchr`, with short stretches a byte at
+a time, and the test looks for the literal's rarest byte, by a fixed
+guess at text. So a search for something that is not there costs a fifth
+of the instructions it did, and a subject made of the "rare" byte can
+cost twice as many. pcre and fuzzy have neither. The answers are the same.
 
 LINEAGE: niyama upstream is the canonical home for every engine fix.
 A fix is made at niyama's source, released as a niyama patch, and
@@ -2931,8 +2951,13 @@ scope's reset no longer release one — call `chan_free`), and no scope is hande
 (memory_handed_on_after_free_v6722).
 `_alloc_unscoped(n)` is alloc(n) from the global heap whatever scope is open (plain alloc() once threads exist). Use
 the same for a memo of your own that must outlive a scope. The poison core lists its blocks from it too (a
-`poison_alloc` block, an arena take, the not-armed path): only an arena's SPILL follows the scope. To poison a scope,
-push `poison_allocator_over(..)` and reset through the wrapper.
+`poison_alloc` block, the not-armed path). To poison a scope, push `poison_allocator_over(..)` and reset through the
+wrapper. Since 6.8.5 an arena of a scope lives as long under poison as in a plain build: what decides how long a block
+lives is where its memory came from, not which scope is open when it is asked for, nor which allocator served it. An
+arena over `fl_allocator()` or a buffer of the program's own keeps its blocks across `alloc_reset()` (through 6.8.4 they
+were the global heap's in that mode, and a program that was right lost them). It ends at the reset of an outer arena and
+when its buffer goes back by `fl_free` or `poison_free`; a buffer you unmap yourself needs `arena_free` first. Without
+`lib/freelist.cyr` in the program such an arena has no redzones, and one stderr line says so.
 
 GROWABLE ARENAS (6.7.19, A-1). When a GROW arena's chunk is full, the FIRST chunk ahead with room serves the request (a
 smaller one is skipped for that cycle only); when none has room, a chunk is APPENDED at the tail, sized `initial`
@@ -2961,8 +2986,9 @@ not end (a block linked twice — a double free, a re-issued address) prints `po
 <bump|fl> list does not end`, counts in `poison_violations()`, adds 1 to the sweep's result and exits 86 when trapping;
 through 6.7.18 the sweep hung (at the 1,024th poisoned allocation, inside that allocation). In poison mode `fl_alloc`
 refuses a block still live on the fl list (`poison: double free — fl block <addr> (<req> bytes)`, then pops again).
-Under `CYRIUS_POISON` cx's and agnos's `alloc_reset()` forget the poison lists too. The rest of the poison seam:
-tooling.cyml `fuzz_poison_allocator_seam_exit_86_and_ab_v6618`. Field note: field_notes/language/semantics_runtime.cyml
+Under `CYRIUS_POISON` `alloc_reset()` checks each block and issues none of their addresses again (6.8.5); cx alone
+rewinds its heap and forgets the lists. The rest of the poison seam: tooling.cyml
+`fuzz_poison_allocator_seam_exit_86_and_ab_v6618`. Field note: field_notes/language/semantics_runtime.cyml
 alloc_push_routes_every_allocation_while_open_v6719. CHANGELOG [6.7.19] (the alloc lane, A-1 – A-10).
 
 [[entries]]
@@ -3254,8 +3280,8 @@ THE RULES THIS CHANGES, for code that relied on the old accident:
   - Never keep a pointer past `arena_free`: a later arena's bytes are there now. Copy out what outlives the arena first.
   - A channel needs its own `chan_free`: neither `alloc_pop()` nor `alloc_reset()` releases one any more.
   - `thread_join` consumes the handle on every target. Poll with `thread_is_done` BEFORE the join, never after it.
-`cyrius fuzz --poison` finds the first two, and a write to a freed channel (poison mode fills new blocks and keeps no
-large block; tooling.cyml `fuzz_poison_allocator_seam_exit_86_and_ab_v6618`).
+`cyrius fuzz --poison` finds the first two, and a write to a freed channel (poison mode fills new blocks, and since
+6.8.5 closes a large one that is freed; tooling.cyml `fuzz_poison_allocator_seam_exit_86_and_ab_v6618`).
 
 LARGE FREELIST BLOCKS (AL-1; a4, an agent default). `fl_free` keeps the mapping of a block of up to 256 KB, 2 MB of
 mappings in all, and `fl_alloc` takes a kept one before it maps; near sizes share a mapping length. A full cache drops
@@ -3521,7 +3547,7 @@ tests/tcyr/crossos/peer_wrappers_every_target.tcyr. CHANGELOG [6.8.1].
 name = "command_time_limits_and_what_a_kill_ends_v681"
 description = "lib/process.cyr's time limit (`proc_set_timeout_ms`) and `proc_kill_tree` since cyrius 6.8.1: each kill keeps its own list of processes off the heap, finds what the command started after its SIGTERM, and on Linux ends everything still in the command's process group; -2 only for the capture that was cut. What stays out of reach (`setsid`; lib/regression.cyr's and lib/async.cyr's children), and `fork_safe` under `async_timeout` / `fork_with_pre_exec`"
 category = "cyrius"
-tags = ["stdlib", "process", "proc_set_timeout_ms", "proc_kill_tree", "timeout", "process group", "setsid", "alloc_reset", "fork_safe", "async", "regression", "v6.8.1"]
+tags = ["stdlib", "process", "proc_set_timeout_ms", "proc_kill_tree", "timeout", "process group", "setsid", "alloc_reset", "fork_safe", "async", "async_timeout", "macos", "regression", "v6.8.1", "v6.8.5", "D6"]
 ---
 A command that passes its limit gets a SIGTERM, a grace, then a SIGKILL, its descendants with it. Since 6.8.1:
 
@@ -3533,7 +3559,8 @@ A command that passes its limit gets a SIGTERM, a grace, then a SIGKILL, its des
     just before the SIGKILL each listed process is stopped and its children read again.
   - ON LINUX, AS ON macOS, THE WHOLE PROCESS GROUP GOES: what the command leaves behind when it exits, and a process whose
     parent had already gone, which /proc lists under nobody. ⚠ So a helper a command leaves in its group no longer outlives
-    the limit. One that must is started with `setsid`, which takes it out of the group.
+    the limit. One that must needs a session of its own (`setsid`), and on Linux a parent that has ended: /proc lists it
+    under a living one, and the limit ends it.
   - NOT REACHED: a process that called `setsid` and whose parent has exited; and, since lib/regression.cyr's timed verbs and
     `async_run_process` make no group on Linux (a14: the child keeps the terminal), any orphan of THEIR children.
   - A CAPTURE SAYS -2 only when its own limit cut it. The reason was one global, so with two threads capturing a command
@@ -3545,6 +3572,13 @@ A command that passes its limit gets a SIGTERM, a grace, then a SIGKILL, its des
     the child hung when another thread was allocating at the fork.
 Rows: tests/tcyr/crossos/process_tree_survives_alloc_reset.tcyr, deadline_ends_late_child.tcyr,
 process_capture_deadline_per_call.tcyr. CHANGELOG [6.8.1].
+
+6.8.5: whether a command leads a process group is no longer asked at the TERM alone
+(field_notes/language/platform_abi.cyml a_pid_is_32_bits_to_kill_and_no_identity_on_its_own_v681).
+`async_timeout` ON macOS ends what its body started, as on Linux (the user's D6): the body runs in a session of its own,
+so it has no `/dev/tty` and no Ctrl-C reaches it, and the -1 can come some 5 s after the limit when it ignores the TERM.
+⚠ There a session started inside the body (a nested `async_timeout`) is out of reach; Linux ends it. CHANGELOG [6.8.5]
+D6.
 
 [[entries]]
 name = "dynlib_handles_and_relocations_v681"
@@ -3802,7 +3836,8 @@ tags = ["stdlib", "async", "async_new", "async_new_in", "async_connect", "async_
     joined or tried again. It counted as "too late" on Linux and had no limit on Windows.
   - `async_spawn_process` / `async_run_process` give the exit code also where no pidfd can be made or watched (the end is
     looked for every 10 ms) and keep the limit; it was -1 or 0.
-  - `async_timeout` is no longer ended by a signal the program catches.
+  - `async_timeout` is no longer ended by a signal the program catches. On macOS it ends the body's children too since
+    6.8.5 (command_time_limits_and_what_a_kill_ends_v681).
   - SEVERAL TASKS may wait on one blocking socket (Linux): each event is one task's. The second one held the thread. ⚠ Set a
     listener that several PROCESSES share non-blocking, and a socket you `async_send` on: on a blocking one a peer that
     does not read holds the whole runtime.

@@ -133,6 +133,11 @@
 # WSAGetLastError; a socket that would block is not yet full), inline_asm_operands… (`sret`), cyrius_header… (who
 # builds riscv64's bare-metal images), every_compiler_honours… (`cycc_riscv64` writes a kernel image),
 # riscv64_linux_from_a_programs_side… (a release of its own; what is still refused). 68 entries (DERIVED at 6.8.4).
+# v6.8.5: +3 entries — a_naked_fn_has_no_frame_v685 (D1, a4; the decl lane),
+# a_uefi_image_gives_the_firmware_its_registers_back_v685 (the lang lane), a_send_timeout_bounds_no_answer_v685 (a7,
+# CYRIUS-2026-0064). Updated: the_aarch64_linux_install… (which compiler it has: D7), every_compiler_honours… (a load
+# base that cannot be read: D1, a11), wine_and_qemu_user… (qemu-user as PID 1), a_pid_is_32_bits… (a group that is made
+# after the TERM). 71 entries (DERIVED at 6.8.5).
 
 [[entries]]
 name = "per_os_target_flags_win_vs_linux"
@@ -1640,6 +1645,24 @@ The xmm registers between asm blocks: a_float_register_does_not_carry_a_value_be
 2026-12-20-fold-sigil-sha-ni-block-writes-win64-nonvolatile-registers.md).
 
 [[entries]]
+name = "a_uefi_image_gives_the_firmware_its_registers_back_v685"
+description = "Firmware calls a UEFI image as any MS x64 fn: rbx, rbp, rdi, rsi, r12 - r15 and xmm6 - xmm15 are the caller's. Through 6.8.4 every cyrius image changed r13 - r15, and one that ended by `syscall(60, x)` inside a fn could leave rbx, rbp, r12 and the vector registers changed too: OVMF then faulted on its own rbx, after the image had returned. Since 6.8.5 the landing keeps them all."
+category = "cyrius"
+tags = ["v6.8.5", "UEFI", "OVMF", "MS x64", "callee-saved", "nonvolatile", "rbx", "syscall(60", "efi_main", "asm ret", "#GP", "EEFI_KEEP_REGS", "lane lang"]
+---
+- HOW IT LOOKS: the image prints what it should and returns, and the #GP is in the firmware. Look at what the image did
+  to rbx before you look at the firmware.
+- WHICH EXITS: every one goes through the landing's restore since 6.8.5, `syscall(60, x)` at any depth, the end of the
+  program, and an asm block's own `ret` (it undoes its own frame and the 8-byte landing slot, as before:
+  programs/efi_probe.cyr).
+- ON AN OLDER PIN return from efi_main and keep `syscall(60, ..)` out of a fn; `lib/`'s aborts are such calls too. r13 -
+  r15 change all the same.
+- AN IMAGE HAS NO STDERR: a closure without memory returns 70 to the firmware and says nothing.
+- THE RULE FOR ANY HOST that calls you: an exit from inside a fn skips every epilogue on the way, so the registers those
+  fns saved are lost unless the entry kept them.
+Gate: efi_exit_keeps_registers.sh, which calls an image from a Linux process. CHANGELOG [6.8.5].
+
+[[entries]]
 name = "raw_asm_jumps_do_not_follow_moved_code_v684"
 description = "A jump written as raw bytes in an `asm` block keeps its distance when `CYRIUS_DCE=1` takes code out between it and its target: it crashes or runs something else. On aarch64 and riscv64 that is new in 6.8.4, for the flag moved no code there before"
 category = "cyrius"
@@ -1658,6 +1681,38 @@ tags = ["v6.8.4", "asm", "inline asm", "raw bytes", "CYRIUS_DCE", "dead code", "
   a place in its own block. For another fn use a call, or take its address with `&f`.
 - The same for a distance measured by hand between two fns (`&g - &f` written down as a number).
 What the flag does to a kernel's data: dce_compaction_moves_a_kernels_data_v6711. CHANGELOG [6.8.4].
+
+[[entries]]
+name = "a_naked_fn_has_no_frame_v685"
+description = "A `#naked` fn has no frame: its frame register is its caller's. Since 6.8.5 a `var`, a parameter by its name and a statement that takes a stack slot are refused in one; through 6.8.4 each wrote into the caller's frame with no message. Read the arguments in `asm`, move the rest to an ordinary fn, and on aarch64 and riscv64 save the return address before you call it."
+category = "cyrius"
+tags = ["v6.8.5", "#naked", "asm", "frame", "var", "parameter", "param_load", "switch", "callptr", "return address", "x30", "ra", "aarch64", "riscv64", "D1", "a4", "lane decl"]
+---
+    #naked
+    fn nk(x): i64 { var k = 7; asm { 0xC0; 0x03; 0x5F; 0xD6; } }         # aarch64 `ret`
+    fn caller(a, b, c): i64 { nk(1); return a * 100 + b * 10 + c; }
+    caller(0, 4, 2)          # 72 on 6.8.4 (aarch64, riscv64), 42 on x86_64: k was the caller's b. Refused since 6.8.5
+
+- REFUSED: a `var` of any kind; `x`, `x.a`, `*x`, `&x`, `self`; and a statement that takes a slot no name shows:
+  `switch`, `match`, `for x in`, `callptr` / `fncallN`, `x?`, `u128` arithmetic, a vector verb, `*p = s`, `s = *p` and
+  `(*p).a` of a struct of any size, a pointer into a `dyn` parameter, a vector argument (on Windows a vector result
+  too), a call or an operator that gives a struct over 8 bytes, `mk(1).a`.
+- TAKEN: `asm`, globals, a local `const`, `if`, `while`, plain calls, `p.a = 1` on a global pointer, a closure with
+  names of its own.
+- ⚠ A CALL OVERWRITES THE RETURN ADDRESS on aarch64 (`x30`) and riscv64 (`ra`), and nothing warns: `fn nk(x): i64 {
+  work(); asm { ret } }` never comes back there, on 6.8.4 as on 6.8.5, and is right on x86_64, where the address is on
+  the stack. Save and load it in `asm` round the call. aarch64, `stp x29, x30, [sp, #-16]!` before it and `ldp x29, x30,
+  [sp], #16; ret` behind it:
+
+      asm { 0xFD; 0x7B; 0xBF; 0xA9; }   work();   asm { 0xFD; 0x7B; 0xC1; 0xA8; 0xC0; 0x03; 0x5F; 0xD6; }
+
+  riscv64: `addi sp, sp, -16; sd ra, 0(sp)` before it and `ld ra, 0(sp); addi sp, sp, 16; ret` behind it.
+- A FRAME MADE BY HAND in the first `asm` does not help: the compiler does not read the `asm`, and a `var` behind it is
+  refused too.
+- `param_load` IS TAKEN AND LOADS NO PARAMETER there. The guide's table under *`#naked`* has the registers.
+- ON cx a `#naked` fn is an ordinary fn and may hold all of it.
+- x86_64 HID IT: the caller's value was mostly in a register. Run such a fn on aarch64 or riscv64 before you trust it.
+CHANGELOG [6.8.5] D1, a4.
 
 [[entries]]
 name = "a_linux_sysctl_file_must_be_read_in_one_read_v680"
@@ -2194,7 +2249,7 @@ it (one RWE segment): not a fix to ship. CHANGELOG [6.7.14] IN-15.
 name = "the_aarch64_linux_install_has_the_toolchain_but_typescript_v6714"
 description = "Since 6.7.14 the aarch64-linux release tarball ships every `[release]` bin built for aarch64 — the `cyrius` CLI, cyrfmt, cyrlint, cyrdoc, cyrius-lsp and the rest (it shipped only cycc, cyrsign, cyrius-init and cyriusly) — except cybs, and `ts_test_runner` fails every `.ts` file there (the aarch64 compiler has no TS front end). And a plain `cyrius deps` on aarch64 Linux resolves `[deps.X] target = \"aarch64\"` for its own arch (it vendored the x86_64 dep). Since 6.7.15 (D38) the aarch64 compiler carries the TypeScript front end too — the entry's name records the 6.7.14 gap. Since 6.7.16 the macOS and Windows tarballs ship every bin too (the macOS `bin/cyriusly` is a compiled Mach-O; Windows' `cyriusly.exe` refuses its POSIX verbs by name, D84), and arm64 macOS's `--target=js` writes the JavaScript (D50)."
 category = "cyrius"
-tags = ["v6.7.14", "v6.7.15", "v6.7.16", "aarch64", "linux", "pi", "macos", "windows", "release tarball", "install", "cyrius CLI", "cyriusly", "cyrius-lsp", "TypeScript", "--parse-ts", "--emit-js", "--target=js", "deps", "target", "D59", "D38", "D50", "D84"]
+tags = ["v6.7.14", "v6.7.15", "v6.7.16", "v6.8.5", "D7", "CYRIUS_MACHO_ARM", "aarch64", "linux", "pi", "macos", "windows", "release tarball", "install", "cyrius CLI", "cyriusly", "cyrius-lsp", "TypeScript", "--parse-ts", "--emit-js", "--target=js", "deps", "target", "D59", "D38", "D50", "D84"]
 ---
 - THE TARBALL (6.7.14's D59, PL-9). Through 6.7.13 the aarch64-linux tarball shipped only cycc, cyrsign, cyrius-init and
   cyriusly: an aarch64 binary install had no `cyrius build`, `test` or `repl`. Since 6.7.14 it ships every `[release]
@@ -2208,6 +2263,10 @@ tags = ["v6.7.14", "v6.7.15", "v6.7.16", "aarch64", "linux", "pi", "macos", "win
   stdout), and `cyrius build --target=js` works on aarch64 Linux and macOS (on Windows it is still refused by name, now
   pointing at `cycc.exe --emit-js`). A script that relied on the flag being ignored sees a TS verdict now; the compilers
   there are ~0.26 – 0.34 MB larger.
+- THE COMPILER (6.8.5, the user's D7). `cycc` of the install is the native fork's, src/main_aarch64_native.cyr, the one
+  that CI and the pi leg test. Through 6.8.4 it was built from the cross compiler's source. `CYRIUS_MACHO_ARM=1 cycc`
+  wrote an arm64 Mach-O there and is refused by name now: build one with `cycc` on an Apple Silicon Mac, or with
+  `cycc_aarch64` on x86_64 Linux.
 - THE DEPS TARGET AXIS (TL-2). Through 6.7.13 a plain resolve on the aarch64 Linux CLI vendored the x86_64 dep (a
   `[deps.X] target = "x86_64"` / `"x86"` entry), at rc 0. Since 6.7.14 it vendors `target = "aarch64"` / `"arm64"` deps
   and skips `"x86_64"` / `"x86"` ones, as `--aarch64` does. Re-run `cyrius deps` there after the pin bump.
@@ -2222,7 +2281,7 @@ tags = ["v6.7.14", "v6.7.15", "v6.7.16", "aarch64", "linux", "pi", "macos", "win
   macOS" was false on arm64 macOS: with no selector the CLI refused it ("runs this host's cycc, not the compiler another
   target selector chose"), since 6.7.12's D20. Since 6.7.16 it writes the JavaScript there too.
 language/tooling.cyml (the release / install text; cyrius_cli). CHANGELOG [6.7.14] PL-9, TL-2; [6.7.15] PL-13; [6.7.16]
-TL-11, TT-11 – TT-15.
+TL-11, TT-11 – TT-15; [6.8.5] D7.
 
 [[entries]]
 name = "an_fd_is_never_derived_by_arithmetic_v6716"
@@ -2389,6 +2448,10 @@ under wine by name (windows_time_zone_rules_have_two_unwritten_conventions_v6723
 - qemu-riscv64 starts a program with a thread pointer of 0 and the kernel does not
   (riscv64_linux_from_a_programs_side_v681).
 CHANGELOG [6.8.2] (the ship and rv lanes).
+
+6.8.5 — qemu-user AS PID 1 OF A NAMESPACE HANGS ON A CRASH: it raises the guest's signal on itself, and the kernel
+ignores a signal that PID 1 has no handler for. Put a shell between (`unshare --pid --fork .. sh -c 'qemu-aarch64 ./p;
+exit $?'`).
 
 [[entries]]
 name = "a_cpu_feature_bit_is_not_permission_to_execute_v6719"
@@ -2634,7 +2697,7 @@ CHANGELOG [6.7.20] (lanes w3cx, w4cx, w4lib; the ledger rows 0055 / 0056); [6.7.
 name = "every_compiler_honours_or_refuses_an_output_knob_v6721"
 description = "Since 6.7.21 an output knob — CYRIUS_TARGET_WIN / _EFI / _AGNOS, CYRIUS_MACHO / _MACHO_ARM, CYRIUS_PIE or --pie, CYRIUS_KERNEL — is honoured as cycc honours it or refused before the compile (rc 1, no output, one line) by every compiler; through 6.7.20 a fork ignored each knob it did not read and wrote its plain image at rc 0. A knob left EXPORTED for one toolchain now stops another's build: pass a build-selecting knob as a prefix on the one command. Since 6.8.2 the CLI's target options follow the same rule: every verb uses the target it was given or refuses it by name."
 category = "cyrius"
-tags = ["v6.7.21", "CYRIUS_TARGET_WIN", "CYRIUS_TARGET_EFI", "CYRIUS_TARGET_AGNOS", "CYRIUS_MACHO", "CYRIUS_MACHO_ARM", "CYRIUS_PIE", "--pie", "CYRIUS_KERNEL", "cycc.exe", "cycc_aarch64", "cycc_cx", "macos", "efi_main", "kernel;", "--target=cx", "a31", "a35", "a36", "a39", "a40", "a42", "a43", "a44", "K5-3", "v6.8.2", "--target", "cyrius test", "cyrius run", "a14", "v6.8.4", "cycc_riscv64", "CYRIUS_KERNEL_BASE", "CYRIUS_KERNEL_FLAT"]
+tags = ["v6.7.21", "CYRIUS_TARGET_WIN", "CYRIUS_TARGET_EFI", "CYRIUS_TARGET_AGNOS", "CYRIUS_MACHO", "CYRIUS_MACHO_ARM", "CYRIUS_PIE", "--pie", "CYRIUS_KERNEL", "cycc.exe", "cycc_aarch64", "cycc_cx", "macos", "efi_main", "kernel;", "--target=cx", "a31", "a35", "a36", "a39", "a40", "a42", "a43", "a44", "K5-3", "v6.8.2", "--target", "cyrius test", "cyrius run", "a14", "v6.8.4", "v6.8.5", "cycc_riscv64", "CYRIUS_KERNEL_BASE", "CYRIUS_KERNEL_FLAT"]
 ---
     error: CYRIUS_TARGET_WIN=1 and CYRIUS_MACHO=1 select two emit targets; set one
     error: CYRIUS_TARGET_WIN=1 and CYRIUS_PIE=1 select two emit targets (PIE names an ELF output; a PE has no position-independent mode); set one
@@ -2656,7 +2719,7 @@ tags = ["v6.7.21", "CYRIUS_TARGET_WIN", "CYRIUS_TARGET_EFI", "CYRIUS_TARGET_AGNO
   shell, or beside an `--aarch64` or `--target=cx` build on Linux stops that build. An agnos `cycc_cx` built in a shell
   that EXPORTED `CYRIUS_TARGET_AGNOS=1` inherits it and refuses: write `CYRIUS_TARGET_AGNOS=1 cycc < src/main_cx.cyr >
   cycc_cx`, a prefix. Build PE / UEFI / agnos images on x86_64 Linux (PE on Windows too), an arm64 Mach-O on Apple
-  Silicon or with `CYRIUS_MACHO_ARM=1 cycc_aarch64`.
+  Silicon or with `CYRIUS_MACHO_ARM=1 cycc_aarch64` (on x86_64 Linux: no ARM Linux install has it).
 - `cyrius build --target=cx` APPLIES THE BUILD FLAGS since 6.7.21 (K5-3): `--bounds`, `--strict`, `--strict-pin` and
   their manifest keys were silently inert for cx through 6.7.20; `--pie` is refused there and `--dce` changes nothing.
 Compiler side: field_notes/compiler/gotchas.cyml there_are_seven_forks_and_two_symmetric_backends_a_change_lands_in_one_
@@ -2680,6 +2743,13 @@ no multiple of 4096 above 0 is refused by name). `CYRIUS_KERNEL_FLAT=1`, the ima
 others pass over that one without a word, and their image stays an ELF. ⚠ A `CYRIUS_KERNEL=1` left in the shell stopped
 a `--riscv64` build through 6.8.3; now the build gives an image, which is no Linux program. field_notes/kernel.cyml
 riscv64_kernel_image_v684. CHANGELOG [6.8.4].
+
+6.8.5 — A LOAD BASE THAT CANNOT BE READ IS REFUSED ON EVERY TARGET (the user's D1; the words are a11). `40300000`,
+`0X40300000`, `zzz` and `0x0` linked an x86_64 or aarch64 kernel at the default, exit 0, and a number of more than 64
+bits was cut to its low 64 on all three (that `0x0` and such a number are refused too is an agent default). An empty
+one is none. ⚠ Open: an x86_64 image without `CYRIUS_ELF64_KERNEL=1` is an ELF32 and cuts a base of 4 GiB or more to
+32 bits without a word; the CLI's bare-metal targets write an ELF64.
+CHANGELOG [6.8.5] D1.
 
 [[entries]]
 name = "agnos_readiness_files_and_directories_v6722"
@@ -3039,6 +3109,12 @@ tests did it. Take your own pid before the fork, and signal only while it is sti
 
 Gate: tests/gates/toolchain/kill_pid_guarded.sh refuses `sys_kill(sys_getppid(), ..)`. CHANGELOG [6.8.3].
 
+6.8.5 — "DOES THIS CHILD LEAD A GROUP?" IS A RACE WITH THE CHILD'S OWN setsid(). A kill asked `kill(-pid, 0)` once, at
+the TERM. A child whose limit was over before it had called setsid(), and which ignored the TERM, made its group a
+moment later; it got the KILL alone. What it left in that group ran on: all of it on macOS, on Linux what had lost its
+parent, for /proc lists the rest. While the child is not reaped its number can be no other group's: send the KILL to the
+group without asking, and ask only after the reap. CHANGELOG [6.8.5].
+
 [[entries]]
 name = "not_writable_is_not_nothing_moved_v681"
 description = "A socket that stays unwritable for a whole timeout may be moving bytes all the time: Linux reports a TCP socket writable only once a third of its send buffer is free (a Unix socket: three quarters), and Windows once a whole earlier send is gone. An idle timeout judged by POLLOUT cut healthy uploads: an 8 MiB `tls_write` to a peer reading 16 KiB every 4 ms failed at 159 ms on 6.8.0. Compare the send queue at both ends of the wait."
@@ -3064,6 +3140,38 @@ tags = ["v6.8.1", "poll", "POLLOUT", "WSAPoll", "socket", "send buffer", "send q
 `tls_set_idle_timeout` does this on both backends since 6.8.1: stdlib_format.cyml
 tls_waits_refusals_and_versions_from_the_callers_side_v6722. The other half:
 pollout_promises_pipe_buf_not_the_whole_write. CHANGELOG [6.8.1] (the tls lane).
+
+[[entries]]
+name = "a_send_timeout_bounds_no_answer_v685"
+description = "SO_SNDTIMEO, and every idle limit, ends a send that moves no byte for so long. A client that takes a few thousand bytes now and then never meets it, and holds the thread that writes to it for as long as it likes (CYRIUS-2026-0064). To hold a write to a time: a non-blocking socket, and a wait for what is left of the time. On macOS SO_SNDTIMEO bounds each wait inside one send, not the send."
+category = "cyrius"
+tags = ["v6.8.5", "SO_SNDTIMEO", "sock_send", "sock_send_all", "slow reader", "slowloris", "deadline", "fd_wait_ready", "non-blocking", "sandhi", "sandhi_server_options_answer_ms", "max_conns_per_peer", "macos", "agnos", "CYRIUS-2026-0064", "a7"]
+---
+    var until = clock_now_ms() + ms;                          # the socket non-blocking for the call
+    while (off < len) {
+        var tag, n = sock_send(fd, buf + off, len - off);     # some bytes, or EAGAIN
+        ..
+        var left = until - clock_now_ms();
+        if (left <= 0) { return 0 - EAGAIN; }
+        fd_wait_ready(fd, 1, left);
+    }
+
+- READING THE CLOCK BETWEEN BLOCKING SENDS IS NOT ENOUGH: the last one runs over by a whole SO_SNDTIMEO, 30 s at
+  sandhi's defaults. On macOS a timeout of 1 s let one send run 1.9 s.
+- ONE MORE TRY AFTER A WAIT THAT RAN OUT. The kernel says "writable" only once a good part of its buffer is free
+  (not_writable_is_not_nothing_moved_v681).
+- THE SOCKET IS NON-BLOCKING FOR EVERY THREAD meanwhile: a second one that waits in `sock_recv` gets EAGAIN, and that is
+  no disconnect.
+- LIMIT A WRITE, NOT THE ANSWER, or an event stream that runs for hours is cut. After a write that ran out of time let
+  the later ones on that connection fail at once; a handler that does not look would be given the time again for each.
+- A LIMIT ENDS ONE HOLD, and the client comes back. Beside it a server needs a cap on the connections of one address.
+- A DEADLINE ON A TLS SESSION SWITCHES THE SOCKET'S OWN TIMEOUTS OFF: a client that reads nothing then holds the thread
+  for the whole deadline. Set the session's idle timeout as well.
+- agnos has no non-blocking socket, and its write starts the timeout again whenever bytes move: use the bounded send
+  (`_agnos_sock_send_dl`).
+sandhi 1.14.14: `sandhi_server_options_answer_ms(opts, ms)`, off by default (stdlib_format.cyml
+sandhi_service_layer_dep). Not covered: a handler that calls `sock_send` itself, and over plaintext one that writes from
+another thread than its own. CHANGELOG [6.8.5].
 
 [[entries]]
 name = "a_clock_that_reads_0_cannot_be_read_v683"
