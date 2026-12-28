@@ -103,6 +103,13 @@ if $QASM_PYTHON -c "import qiskit, qiskit_qasm3_import, qiskit_aer" 2>/dev/null;
     QASM_VALIDATOR="qiskit"
 fi
 
+# Blood is pre-alpha and breaks between releases, so the corpus targets one
+# exact version, named in scripts/blood_check.sh. Another version says nothing
+# about the target: a plain run warns, and VIDYA_STRICT refuses it.
+BLOOD_TARGET="$(sed -n 's/^BLOOD_TARGET="\(.*\)"$/\1/p' scripts/blood_check.sh)"
+BLOOD_VER="$(blood --version 2>/dev/null | awk 'NR == 1 { print $2 }' || true)"
+HAS_BLOOD=false;       has_cmd blood && has_cmd clang && HAS_BLOOD=true
+
 # Line-buffer wrapper: forces external commands to flush per-line so
 # CI log streaming sees output before any abort/crash. Falls back to
 # direct exec when stdbuf isn't available.
@@ -113,12 +120,19 @@ else
 fi
 
 echo "=== Vidya Content Validation ==="
-echo "  Toolchain: zig=$HAS_ZIG aarch64-as=$HAS_AARCH64_AS qemu-aarch64=$HAS_QEMU_AA64${QEMU_AA64:+ ($QEMU_AA64)} qasm=${QASM_VALIDATOR:-none} cyrius=$HAS_CYRIUS tsc=$HAS_TSC c-std=$C_STD python=$PY_VER ($PY_CMD)"
+echo "  Toolchain: zig=$HAS_ZIG aarch64-as=$HAS_AARCH64_AS qemu-aarch64=$HAS_QEMU_AA64${QEMU_AA64:+ ($QEMU_AA64)} qasm=${QASM_VALIDATOR:-none} cyrius=$HAS_CYRIUS tsc=$HAS_TSC c-std=$C_STD python=$PY_VER ($PY_CMD) blood=${BLOOD_VER:-none}"
 [[ "${VIDYA_STRICT:-0}" == "1" ]] && echo "  VIDYA_STRICT=1 — any skipped example fails the run"
 if [[ "$PY_OK" != "true" ]]; then
     echo "  ⚠ Python $PY_VER is older than the $PY_TARGET target (set VIDYA_PYTHON)"
     if [[ "${VIDYA_STRICT:-0}" == "1" ]]; then
         echo "  VIDYA_STRICT=1 — refusing to validate against the wrong Python"
+        exit 1
+    fi
+fi
+if [[ "$HAS_BLOOD" == "true" && "$BLOOD_VER" != "$BLOOD_TARGET" ]]; then
+    echo "  ⚠ Blood $BLOOD_VER is not the $BLOOD_TARGET target (scripts/blood_check.sh)"
+    if [[ "${VIDYA_STRICT:-0}" == "1" ]]; then
+        echo "  VIDYA_STRICT=1 — refusing to validate against the wrong Blood"
         exit 1
     fi
 fi
@@ -266,6 +280,17 @@ for topic_dir in "$CONTENT_DIR"/*/*/; do
             run_lang "Cyrius" "$topic/cyrius.cyr" bash -c "out=\$(cyrius run '$topic_dir/cyrius.cyr' 2>&1); rc=\$?; printf '%s\\n' \"\$out\"; if [ \$rc -ne 0 ]; then exit \$rc; fi; if printf '%s' \"\$out\" | grep -q 'duplicate fn'; then echo 'FAIL: duplicate fn shadow (see warning above)'; exit 1; fi; exit 0"
         else
             echo "  ⊘ Cyrius (skipped — cyrius not installed)"
+            SKIP=$((SKIP + 1))
+        fi
+    fi
+
+    # Blood: check + lint + test + run, all in scripts/blood_check.sh, because
+    # `blood run` alone passes a file whose unreached code does not type-check.
+    if [[ -f "$topic_dir/blood.blood" ]]; then
+        if [[ "$HAS_BLOOD" == "true" ]]; then
+            run_lang "Blood" "$topic/blood.blood" bash scripts/blood_check.sh "$topic_dir/blood.blood"
+        else
+            echo "  ⊘ Blood (skipped — needs blood and clang)"
             SKIP=$((SKIP + 1))
         fi
     fi

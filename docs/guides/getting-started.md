@@ -32,9 +32,9 @@ Expected output:
 === Vidya Corpus Stats ===
   Groups:     14
   Topics:     80
-  Complete:   80 (all 11 languages)
-  Examples:   880
-  Languages:  11
+  Complete:   14 (all 12 languages)
+  Examples:   894
+  Languages:  12
 ```
 
 ## Common Tasks
@@ -56,20 +56,20 @@ Full command surface and HTTP route table: [`docs/usage.md`](../usage.md).
 
 ## Validating Content
 
-Vidya validates every code example by compiling and running it in its native toolchain. For local single-language spot-checks, the CLI is enough (`vidya validate <group>/<topic>`, or a whole group with `vidya validate <group>`). For the full 11-language matrix, use the script:
+Vidya validates every code example by compiling and running it in its native toolchain. For local single-language spot-checks, the CLI is enough (`vidya validate <group>/<topic>`, or a whole group with `vidya validate <group>`). For the full 12-language matrix, use the script:
 
 ```bash
 ./scripts/validate-content.sh
 ```
 
-The script skips languages whose toolchain isn't installed; `VIDYA_STRICT=1` makes any skip a failure. CI (`.github/workflows/ci.yml`) runs it strict in an Arch Linux container with the full set: Zig, the aarch64 binutils and qemu-user, rustup stable, Python 3.15 (uv), tsc + tsx + `@types/node`, qiskit in `.venv`, and cyrius.
+The script skips languages whose toolchain isn't installed; `VIDYA_STRICT=1` makes any skip a failure. CI (`.github/workflows/ci.yml`) runs it strict in an Arch Linux container with the full set: Zig, the aarch64 binutils and qemu-user, rustup stable, Python 3.15 (uv), tsc + tsx + `@types/node`, qiskit in `.venv`, cyrius, and the pinned Blood release with clang.
 
 ## Adding Content
 
 See [`CONTRIBUTING.md`](../../CONTRIBUTING.md). The recipe in short:
 
 1. `content/<group>/<topic>/concept.toml`, whose `id` is `<group>/<topic>`, with the required fields and at least one each of `[[best_practices]]`, `[[gotchas]]`, `[[performance_notes]]`.
-2. One implementation per language. All 11 required for "complete" status: `rust.rs`, `python.py`, `c.c`, `go.go`, `typescript.ts`, `shell.sh`, `zig.zig`, `asm_x86_64.s`, `asm_aarch64.s`, `openqasm.qasm`, `cyrius.cyr`.
+2. One implementation per language. All 12 required for "complete" status: `rust.rs`, `python.py`, `c.c`, `go.go`, `typescript.ts`, `shell.sh`, `zig.zig`, `asm_x86_64.s`, `asm_aarch64.s`, `openqasm.qasm`, `cyrius.cyr`, `blood.blood`.
 3. Every implementation must compile and run successfully. `vidya gaps` to verify.
 
 Full content-format spec: [`development/content-format.md`](../development/content-format.md).

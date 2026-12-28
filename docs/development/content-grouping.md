@@ -149,7 +149,7 @@ content/
 ## Adding a topic or a group
 
 - **A topic**: create `content/<group>/<topic>/concept.toml` with
-  `id = "<group>/<topic>"`, then the 11 implementations
+  `id = "<group>/<topic>"`, then the 12 implementations
   (`content-format.md`). `related_topics` take full ids.
 - **A group**: create `content/<group>/group.toml`. Pick `order` so the group
   reads where it belongs; renumbering the others is fine, since `order` is

@@ -1,0 +1,174 @@
+// Vidya — State Machines in Blood
+//
+// An enum lists the states, and each variant carries only the data that
+// state has, so "jumping with no launch height" cannot be written down.
+// match must cover every state: adding one stops each match that forgot it
+// from compiling. Keep the transition a function from (state, event) to
+// state with no side effects, and it can be tested without the system
+// around it.
+namespace state_machines
+
+// ── A connection: transitions that can be refused ─────────────────────
+
+@derive(Copy, Eq, Show)
+priv enum Conn {
+    Closed
+    Connecting { attempt: u64 }
+    Open { session: u64 }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Event {
+    Dial
+    Accepted { session: u64 }
+    TimedOut
+    HangUp
+}
+
+@derive(Copy, Eq, Show)
+priv struct Refused {
+    from: Conn
+    event: Event
+}
+
+const MAX_ATTEMPTS: u64 = 3
+
+priv fn Conn.on(state: Conn, event: Event) -> Conn fails { Refused } {
+    match (state, event) {
+        (.Closed, .Dial) => .Connecting(1)
+        (.Connecting(_), .Accepted(session)) => .Open(session)
+        (.Connecting(n), .TimedOut) if n < MAX_ATTEMPTS => .Connecting(n + 1)
+        (.Connecting(_), .TimedOut) => .Closed
+        (.Connecting(_), .HangUp) => .Closed
+        (.Open(_), .HangUp) => .Closed
+        // Staying put is a transition too, and has to be written down.
+        (.Closed, .HangUp) => .Closed
+        _ => fail Refused { from: state, event }
+    }
+}
+
+// ── A player: hierarchy, timers and a committed state ─────────────────
+
+// Ground states share their exits, so they sit under one parent state.
+@derive(Copy, Eq, Show)
+priv enum Ground { Idle, Run }
+
+@derive(Copy, Eq, Show)
+priv enum Player {
+    Grounded { sub: Ground }
+    Jumping
+    Attacking
+}
+
+@derive(Copy, Eq, Show)
+priv struct Input {
+    move_held: bool = false
+    jump: bool = false
+    attack: bool = false
+    landed: bool = false
+}
+
+const ATTACK_TICKS: u64 = 3
+
+priv struct Machine {
+    state: Player = .Grounded(.Idle)
+    ticks_in_state: u64 = 0
+    entries: u64 = 0
+}
+
+// Every change goes through here, so the timer is always reset and the
+// entry effect happens once, never again while the state is held.
+priv fn Machine.enter(mut m: Machine, next: Player) {
+    if m.state == next { return }
+    m.state = next
+    m.ticks_in_state = 0
+    m.entries += 1
+}
+
+priv fn next_state(m: Machine, input: Input) -> Player {
+    match m.state {
+        // Committed: input is ignored until the swing is over.
+        .Attacking => if m.ticks_in_state < ATTACK_TICKS { .Attacking } else { .Grounded(.Idle) }
+        .Jumping => if input.landed { .Grounded(.Idle) } else { .Jumping }
+        // The parent handles the exits that Idle and Run share.
+        .Grounded(_) if input.attack => .Attacking
+        .Grounded(_) if input.jump => .Jumping
+        .Grounded(_) => .Grounded(if input.move_held { .Run } else { .Idle })
+    }
+}
+
+priv fn Machine.tick(mut m: Machine, input: Input) {
+    m.ticks_in_state += 1
+    m.enter(next_state(m, input))
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // ── Connection ────────────────────────────────────────────────────
+    let happy = try {
+        let s = Conn.Closed
+        s = s.on(.Dial)?
+        assert s == .Connecting(1)
+        s = s.on(.TimedOut)?
+        assert s == .Connecting(2)
+        s = s.on(.Accepted(77))?
+        assert s == .Open(77)
+        s.on(.HangUp)?
+    }
+    assert happy == .Ok(.Closed)
+
+    // The third timeout gives up.
+    assert (Conn.Connecting(3).on(.TimedOut) ?? .Open(0)) == .Closed
+
+    // An event that makes no sense here is an error, not a silent no-op.
+    assert (try Conn.Closed.on(.Accepted(1))) ==
+        .Err(Refused { from: .Closed, event: .Accepted(1) })
+    assert (try Conn.Open(1).on(.Dial)).is_err()
+
+    // ── Player: shared exits from the parent state ────────────────────
+    let m = Machine {}
+    m.tick(Input { move_held: true })
+    assert m.state == .Grounded(.Run)
+    m.tick(Input { move_held: true, jump: true })
+    assert m.state == .Jumping
+    m.tick(Input {})
+    assert m.state == .Jumping
+    m.tick(Input { landed: true })
+    assert m.state == .Grounded(.Idle)
+
+    // ── Entry effects run once per entry ──────────────────────────────
+    let entries = m.entries
+    for _ in 0..5 { m.tick(Input {}) }
+    assert m.entries == entries
+
+    // ── A committed state cannot be interrupted ───────────────────────
+    m.tick(Input { attack: true })
+    assert m.state == .Attacking && m.ticks_in_state == 0
+    m.tick(Input { jump: true })
+    m.tick(Input { jump: true })
+    assert m.state == .Attacking
+    m.tick(Input { jump: true })
+    assert m.state == .Grounded(.Idle)
+
+    // ── The timer restarts on every entry ─────────────────────────────
+    m.tick(Input { attack: true })
+    assert m.ticks_in_state == 0
+
+    std.sys.Stdio.write_out("All state machine examples passed.\n")?
+}
+
+test "no sequence of events exceeds the attempt limit" (seed: u64, mut random: std.Tape) {
+    let s = Conn.Closed
+    let most: u64 = 0
+    let events: Vec<Event> = [.Dial, .Accepted(9), .TimedOut, .HangUp]
+    for _ in 0..30 {
+        // A refused event leaves the state as it was.
+        s = s.on(events[random.pick(4)]) ?? s
+        let attempt = match s {
+            .Connecting(n) => n
+            .Closed => 0
+            .Open(_) => 0
+        }
+        most = std.num.max(most, attempt)
+    }
+    assert most <= MAX_ATTEMPTS
+}

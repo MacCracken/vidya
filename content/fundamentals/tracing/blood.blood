@@ -1,0 +1,165 @@
+// Vidya — Tracing in Blood
+//
+// Logging is a service in Blood: std.Log is what libraries emit to, and the
+// program decides where events go. This file builds the parts by hand to
+// show how they work: a level check before any formatting, structured
+// fields instead of prose, spans timed by a monotonic clock, a ring buffer
+// of fixed-size records, and error codes packed into one integer. The clock
+// is a service too, so the span timings below are exact, not approximate.
+namespace tracing
+
+// ── Levels ────────────────────────────────────────────────────────────
+
+// The derived Ord follows declaration order: Error is the most severe.
+@derive(Copy, Eq, Ord, Show)
+priv enum Level { Error, Warn, Info, Debug, Trace }
+
+// "$level" would print Level.Warn, the derived Show form.
+priv fn Level.label(level: Level) -> str {
+    match level {
+        .Error => "ERROR"
+        .Warn => "WARN"
+        .Info => "INFO"
+        .Debug => "DEBUG"
+        .Trace => "TRACE"
+    }
+}
+
+// ── Structured events ─────────────────────────────────────────────────
+
+priv struct Event {
+    at_ns: u64
+    level: Level
+    message: str
+    fields: Vec<(str, u64)>
+}
+
+// Formatting belongs to the reader of the log, not to the code that logs.
+priv fn Event.render(e: Event) -> str {
+    let out = "[${e.at_ns}] ${e.level.label()} ${e.message}"
+    for f in e.fields { out.push(" ${f.0}=${f.1}") }
+    out
+}
+
+// ── Logger ────────────────────────────────────────────────────────────
+
+priv struct Logger {
+    max: Level
+    events: Vec<Event> = []
+    rendered: u64 = 0
+}
+
+priv fn Logger.enabled(log: Logger, level: Level) -> bool { level <= log.max }
+
+// `message` is a closure, so a filtered-out call never builds its text.
+priv fn Logger.log(mut log: Logger, level: Level, message: () -> str, fields: [(str, u64)])
+    needs { std.sys.Clock }
+{
+    if !log.enabled(level) { return }
+    log.rendered += 1
+    log.events.push(Event {
+        at_ns: std.sys.Clock.now(),
+        level,
+        message: message(),
+        fields: fields.to_vec(),
+    })
+}
+
+// ── Spans ─────────────────────────────────────────────────────────────
+
+// Linear: a span that is started and never ended does not compile.
+priv linear struct Span {
+    name: str
+    start_ns: u64
+}
+
+priv fn Span.enter(name: str) -> Span needs { std.sys.Clock } {
+    Span { name: name.clone(), start_ns: std.sys.Clock.now() }
+}
+
+priv fn Span.exit(move s: Span, mut log: Logger) needs { std.sys.Clock } {
+    let Span { name, start_ns } = move s
+    let elapsed = std.sys.Clock.now() - start_ns
+    log.log(.Info, { => "span $name" }, [("elapsed_ns", elapsed)])
+}
+
+// ── Packed error codes ────────────────────────────────────────────────
+
+// module:16 | code:16 | detail:32 in one u64: no allocation, and it can be
+// compared, stored and sent without being parsed.
+priv fn pack(module: u16, code: u16, detail: u32) -> u64 {
+    module.to_u64() << 48 | code.to_u64() << 32 | detail.to_u64()
+}
+
+priv fn unpack(e: u64) -> (u16, u16, u32) {
+    ((e >> 48).to_u16(), (e >> 32).to_u16(), e.to_u32())
+}
+
+// ── Ring buffer for the hot path ──────────────────────────────────────
+
+// Fixed-size records in a fixed array: recording never allocates, and the
+// newest entries overwrite the oldest.
+priv struct Ring {
+    slots: [u64; 4] = [0, 0, 0, 0]
+    written: u64 = 0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn Ring.record(mut r: Ring, value: u64) {
+    r.slots[r.written % 4] = value
+    r.written += 1
+}
+
+priv fn Ring.recent(r: Ring) -> Vec<u64> {
+    let first = r.written.saturating_sub(4)
+    [r.slots[i % 4] for i in first..r.written]
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // ── Level ordering ────────────────────────────────────────────────
+    assert Level.Error < Level.Warn
+    assert Level.Debug < Level.Trace
+
+    provide { std.sys.Clock.Test } {
+        // ── Filtering at the source ───────────────────────────────────
+        let log = Logger { max: .Info }
+        log.log(.Error, { => "disk full" }, [("free", 0)])
+        log.log(.Debug, { => "cache state" }, [])
+        assert log.events.len() == 1
+        assert log.rendered == 1
+
+        // ── Rendering a structured event ──────────────────────────────
+        std.sys.Clock.Test.advance(std.time.nanos(500))
+        log.log(.Warn, { => "slow request" }, [("ms", 950), ("status", 200)])
+        assert log.events[1].render() == "[500] WARN slow request ms=950 status=200"
+
+        // ── Span timing ───────────────────────────────────────────────
+        let span = Span.enter("parse")
+        std.sys.Clock.Test.advance(std.time.nanos(1250))
+        span.exit(mut log)
+        assert log.events[2].fields == [("elapsed_ns", 1250)]
+
+        // ── Trace keeps everything, Error almost nothing ──────────────
+        let levels: Vec<Level> = [.Error, .Warn, .Info, .Debug, .Trace]
+        let verbose = Logger { max: .Trace }
+        let quiet = Logger { max: .Error }
+        for l in levels {
+            verbose.log(l, { => "tick" }, [])
+            quiet.log(l, { => "tick" }, [])
+        }
+        assert verbose.events.len() == 5
+        assert quiet.events.len() == 1
+    }
+
+    // ── Packed codes round-trip ───────────────────────────────────────
+    let e = pack(3, 404, 70_000)
+    assert unpack(e) == (3, 404, 70_000)
+    assert unpack(pack(65535, 65535, std.u32.MAX)) == (65535, 65535, std.u32.MAX)
+
+    // ── Ring buffer ───────────────────────────────────────────────────
+    let ring = Ring {}
+    for i in 1..=6 { ring.record(i) }
+    assert ring.recent() == [3, 4, 5, 6]
+
+    std.sys.Stdio.write_out("All tracing examples passed.\n")?
+}

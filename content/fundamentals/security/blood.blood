@@ -1,0 +1,146 @@
+// Vidya — Security in Blood
+//
+// Parse input into a type that can only hold valid values, and let the rest
+// of the program take that type. A `priv` field keeps other packages from
+// building one by hand. Overflow and bounds are checked in every build, so
+// a hostile length traps instead of corrupting memory. `needs` rows show
+// what a function can reach: one without std.sys.Fs cannot open a file.
+// Blood is pre-alpha and its crypto is unaudited: do not ship it.
+namespace security
+
+// ── Validation at the boundary, and an allowlist ──────────────────────
+
+@derive(Copy, Eq, Show)
+priv enum BadName {
+    Empty
+    TooLong { len: u64 }
+    BadByte { at: u64 }
+}
+
+// A Username that exists has passed parse(), so nothing checks it again.
+@derive(Eq, Show)
+priv struct Username { priv text: str }
+
+priv fn Username.parse(raw: str) -> Username fails { BadName } {
+    if raw.is_empty() { fail BadName.Empty }
+    if raw.len() > 32 { fail BadName.TooLong(raw.len()) }
+    for i in 0..raw.len() {
+        // Say what is allowed. A list of what is forbidden is never complete.
+        let b = raw.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '_' { fail BadName.BadByte(i) }
+    }
+    Username { text: raw.clone() }
+}
+
+// ── Parameterized queries ─────────────────────────────────────────────
+
+// The SQL text is fixed, and the value travels beside it. No input can turn
+// into SQL, because the two are never joined.
+priv struct Query {
+    sql: str
+    params: Vec<str>
+}
+
+priv fn find_user(name: str) -> Query {
+    Query { sql: "SELECT id FROM users WHERE name = ?", params: [name.clone()] }
+}
+
+// ── Path traversal ────────────────────────────────────────────────────
+
+@derive(Copy)
+priv struct Escapes {}
+
+// Normalize first, then check. Looking for ".." in the raw text misses
+// absolute paths and refuses harmless names such as "a..b".
+priv fn safe_path(root: str, requested: str) -> str fails { Escapes } {
+    if requested.starts_with("/") { fail Escapes {} }
+    let full = std.path.normalize(std.path.join(root, requested))
+    if !full.starts_with("$root/") { fail Escapes {} }
+    full
+}
+
+// ── Deny by default ───────────────────────────────────────────────────
+
+@derive(Copy, Eq)
+priv enum Role { Guest, Editor, Admin }
+
+@derive(Copy, Eq)
+priv enum Action { Read, Write, Delete }
+
+// Only what is listed is allowed. A new role or action starts with nothing.
+priv fn allowed(role: Role, action: Action) -> bool {
+    match (role, action) {
+        (.Admin, _) => true
+        (.Editor, .Read) => true
+        (.Editor, .Write) => true
+        (.Guest, .Read) => true
+        _ => false
+    }
+}
+
+// ── Sizes from the outside ────────────────────────────────────────────
+
+priv fn image_bytes(width: u64, height: u64) -> u64 fails { std.Overflow } {
+    width.checked_mul(height)?.checked_mul(4)?
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // Validation
+    assert (try Username.parse("ada_99")).is_ok()
+    assert (try Username.parse("")) == .Err(.Empty)
+    assert (try Username.parse("x".repeat(33))) == .Err(.TooLong(33))
+    assert (try Username.parse("ada'; --")) == .Err(.BadByte(3))
+
+    // Parameterized query
+    let hostile = "x' OR '1'='1"
+    let q = find_user(hostile)
+    assert !q.sql.contains(hostile)
+    assert q.params == [hostile]
+
+    // Path traversal
+    assert (safe_path("/srv/data", "a/b.txt") ?? "") == "/srv/data/a/b.txt"
+    assert (safe_path("/srv/data", "a/../c.txt") ?? "") == "/srv/data/c.txt"
+    assert (try safe_path("/srv/data", "../../etc/passwd")).is_err()
+    assert (try safe_path("/srv/data", "/etc/passwd")).is_err()
+    // A sibling that shares the prefix is outside too.
+    assert (try safe_path("/srv/data", "../data-old/x")).is_err()
+
+    // Constant-time comparison: == may stop at the first difference, and
+    // the time it takes then tells an attacker how much was right.
+    let expected: Vec<u8> = b"s3cret-token"
+    assert std.crypto.ct_eq(expected, b"s3cret-token")
+    assert !std.crypto.ct_eq(expected, b"s3cret-tokem")
+    assert !std.crypto.ct_eq(expected, b"s3cret")
+
+    // Secrets that do not print
+    let key = std.Redacted.new("hunter2")
+    assert !"$key".contains("hunter2")
+    assert key.eq_str("hunter2")
+
+    // Zeroing: volatile_zero is a write the optimizer may not remove.
+    let pin: Vec<u8> = [1, 2, 3, 4]
+    pin.zeroize()
+    assert pin.all { b => b == 0 }
+
+    // Deny by default
+    assert allowed(.Admin, .Delete)
+    assert allowed(.Editor, .Write)
+    assert !allowed(.Editor, .Delete)
+    assert !allowed(.Guest, .Write)
+
+    // Overflow
+    assert (image_bytes(1920, 1080) ?? 0) == 8_294_400
+    assert (try image_bytes(std.u64.MAX, 2)).is_err()
+
+    std.sys.Stdio.write_out("All security examples passed.\n")?
+}
+
+test "no accepted path leaves the root" (seed: u64, mut random: std.Tape) {
+    let parts: Vec<str> = ["..", ".", "a", "b", ""]
+    let pieces: Vec<str> = []
+    for _ in 0..random.pick(6) { pieces.push(parts[random.pick(5)].clone()) }
+    let asked = std.text.join(pieces, "/")
+    // A refusal is as good as a contained path, so stand in a contained one.
+    let path = safe_path("/r", asked) ?? "/r/refused"
+    assert path.starts_with("/r/") && !path.contains("..")
+}

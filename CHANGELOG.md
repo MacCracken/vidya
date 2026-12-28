@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — Blood, the twelfth language
+
+[Blood](https://github.com/anomalyco/blood) is a new language with
+compile-time ownership and typed services. It is pre-alpha, so the corpus
+targets one exact release, 0.0.25
+([ADR 0004](docs/adr/0004-blood-as-a-pinned-twelfth-language.md)).
+
+- **14 examples**, `blood.blood` in every `fundamentals` topic: 894 examples in
+  all. The other 66 topics have none yet.
+- **`blood` works wherever a language does**: `code`, `compare`, `info`,
+  `gaps`, `stats`, `languages`, `validate` and the HTTP routes. vyakarana has
+  no Blood grammar, so `code` prints it uncoloured and `/code` sends an empty
+  `tokens` list.
+- **`scripts/blood_check.sh`**, called by the content gate and by `vidya
+  validate`. It runs `blood check`, `lint`, `test` and `run`. `blood run` alone
+  exits 0 on a file whose unreached code does not type-check.
+- **CI** installs the pinned release and clang. Under `VIDYA_STRICT=1` the gate
+  refuses any other Blood version.
+- **A log of every compile** made while the examples were written, with the
+  exact errors: 10 of 14 first drafts compiled
+  ([`docs/development/blood-authoring/`](docs/development/blood-authoring/README.md)).
+  `scripts/blood_attempt.py` records it.
+- `cyrius test` checks that every language is in every table (230 tests, from
+  223).
+
+### Changed — `complete` counts twelve languages
+
+`vidya stats` and `GET /stats` now answer `complete: 14` and `languages: 12`,
+from 80 and 11, and `GET /gaps` lists the 66 topics that have no Blood file. A
+consumer that reads `complete` as "the corpus is finished" will see it drop.
+No topic lost an example.
+
 ## [3.0.1] — 2026-12-24
 
 Three topics that were missing from 3.0.0, a server whose memory stays

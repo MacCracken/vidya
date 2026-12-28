@@ -32,7 +32,8 @@ content/{group}/{topic}/
 ├── asm_x86_64.s       # x86_64 Assembly implementation
 ├── asm_aarch64.s      # AArch64 Assembly implementation
 ├── openqasm.qasm      # OpenQASM 3.1 quantum circuit
-└── cyrius.cyr         # Cyrius implementation (primary content language)
+├── cyrius.cyr         # Cyrius implementation (primary content language)
+└── blood.blood        # Blood implementation (fundamentals only so far)
 ```
 
 ## group.toml
@@ -130,10 +131,11 @@ Requirements:
 | x86_64 ASM | `as --64` + `ld` | Intel syntax (`.intel_syntax noprefix`) |
 | AArch64 ASM | `aarch64-linux-gnu-as` + `ld` | Cross-compiled, run via `qemu-aarch64` |
 | OpenQASM | `scripts/qasm_check.py` (qiskit's OpenQASM 3 importer + qiskit-aer) | `OPENQASM 3.1; include "stdgates.inc";` |
+| Blood | `scripts/blood_check.sh` (Blood 0.0.25, exactly) | `blood check`, `lint`, `test`, `run` |
 
 ### Explanation Extraction
 
-The loader reads consecutive **line comments** from the top of the file as the explanation. Shebangs are skipped. The marker is `//` for Rust, C, Go, TypeScript, Zig, AArch64 assembly and OpenQASM, and `#` for Python, Shell, x86_64 assembly and Cyrius.
+The loader reads consecutive **line comments** from the top of the file as the explanation. Shebangs are skipped. The marker is `//` for Rust, C, Go, TypeScript, Zig, AArch64 assembly, OpenQASM and Blood, and `#` for Python, Shell, x86_64 assembly and Cyrius.
 
 The first blank line or non-comment line ends the header. Separate paragraphs with an empty comment line (`//` alone), not a blank line. Through 2.9.5 the loader read on through blank lines, so 27 explanations ran into the first section's banner and comments.
 
@@ -182,3 +184,24 @@ fn main() { }
 
   A value is the register read as an unsigned integer with bit `[0]` least
   significant, the way `if (c == n)` reads it.
+
+### Blood Notes
+
+- Blood is pre-alpha and breaks between releases. The corpus targets the one
+  version in `scripts/blood_check.sh` (`BLOOD_TARGET`). To move it, change that
+  line, read the release's `UPGRADE.md`, and fix what the gate then reports.
+- `blood run` compiles only what `main()` reaches, and never a `test` block.
+  The script runs `blood check` and `blood test` as well, so both are safe to
+  use. Put the checks a reader should see in `main()`, and use `test` blocks
+  for property tests and for swapping services.
+- Lint errors and warnings fail the gate. Advice is printed only: do not add
+  `@derive(Copy)` to an iterator or a timer to silence `unmarked_copy`.
+- Start with `namespace <topic>` under the header comment, and mark helpers
+  `priv`, or lint reports them as unwired exports.
+- A property test must check something on every run. An `assert` that sits only
+  inside an `if` is reported as `conditional_assert`.
+- The signatures and the language reference ship with the compiler, under
+  `share/skill/`: `std.sig`, `references/language.md`, `references/traps.md`.
+- Compile with `python3 scripts/blood_attempt.py <group>/<topic>` while writing
+  an example. It logs each attempt
+  ([`blood-authoring/`](blood-authoring/README.md)).

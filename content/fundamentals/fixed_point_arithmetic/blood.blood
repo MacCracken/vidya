@@ -1,0 +1,124 @@
+// Vidya — Fixed-Point Arithmetic in Blood
+//
+// 16.16 fixed point: an i64 carries the fractional value in its low 16
+// bits. Blood checks + - * for overflow in every build, dev and release, so
+// a product that does not fit traps instead of wrapping. Ask for the other
+// behaviours by name: checked_mul fails Overflow, wrapping_mul wraps. >> on
+// a signed integer is arithmetic (it copies the sign), so no asr() helper is
+// needed. << is not checked for bits shifted off the top, only for the count.
+namespace fixed_point_arithmetic
+
+const FX_SHIFT: i64 = 16
+const FX_ONE: i64 = 65536
+const FX_HALF: i64 = 32768
+
+priv fn from_int(n: i64) -> i64 { n * FX_ONE }
+
+// >> rounds toward negative infinity: -1.5 >> 16 is -2. Division truncates
+// toward zero, which is what "convert to integer" usually means.
+priv fn to_int(v: i64) -> i64 { v / FX_ONE }
+
+priv fn to_int_round(v: i64) -> i64 {
+    if v < 0 { (v - FX_HALF) / FX_ONE } else { (v + FX_HALF) / FX_ONE }
+}
+
+// The raw 32.32 product must fit in an i64, or this fails.
+priv fn mul(a: i64, b: i64) -> i64 fails { std.Overflow } {
+    a.checked_mul(b)? >> FX_SHIFT
+}
+
+// Pre-shifting both inputs keeps large products in range. It drops the low
+// 8 bits of each input.
+priv fn mul_preshift(a: i64, b: i64) -> i64 { (a >> 8) * (b >> 8) }
+
+// A zero divisor fails instead of trapping, so the caller decides.
+priv fn div(a: i64, b: i64) -> i64 fails { std.DivByZero } {
+    if b == 0 { fail std.DivByZero {} }
+    a * FX_ONE / b
+}
+
+// ── Sine table: quarter wave, 257 entries ─────────────────────────────
+
+// A full circle is 1024 steps. Entry 256 is needed too, so that
+// sin(π - x) can read index 512 - a.
+priv fn sine_table() -> Vec<i64> {
+    let quarter: f64 = 1.5707963267948966
+    Vec.from_fn(257) { i =>
+        let angle = i.to_f64() * quarter / 256.0
+        (angle.sin() * 65536.0).to_i64()
+    }
+}
+
+priv fn sin_lookup(table: Vec<i64>, angle: i64) -> i64 {
+    let a = (angle & 1023).to_u64()
+    if a < 256 {
+        table[a]
+    } else if a < 512 {
+        table[512 - a]
+    } else if a < 768 {
+        -table[a - 512]
+    } else {
+        -table[1024 - a]
+    }
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // ── Conversion ────────────────────────────────────────────────────
+    assert from_int(1) == 65536
+    assert from_int(10) == 655360
+    for i in 0..100 {
+        let n = i.to_i64() - 50
+        assert to_int(from_int(n)) == n
+    }
+
+    // ── Multiply and divide ───────────────────────────────────────────
+    let two_and_half: i64 = 163840
+    assert (mul(from_int(3), two_and_half) ?? 0) == 491520
+    assert (mul(FX_ONE, FX_ONE) ?? 0) == FX_ONE
+    assert (mul(FX_HALF, FX_HALF) ?? 0) == 16384
+    assert (div(from_int(10), from_int(4)) ?? 0) == two_and_half
+    assert (try div(FX_ONE, 0)).is_err()
+
+    // ── Overflow is reported, not silent ──────────────────────────────
+    // 100000.0 * 100000.0 fits in 16.16, but its raw product needs 2^65.
+    let big = from_int(100_000)
+    assert (try mul(big, big)).is_err()
+    assert big.wrapping_mul(big) >> FX_SHIFT != from_int(10_000_000_000)
+    assert mul_preshift(big, big) == from_int(10_000_000_000)
+    // The price of the pre-shift: the smallest step vanishes.
+    assert mul_preshift(1, from_int(100)) == 0
+    assert (mul(1, from_int(100)) ?? 0) == 100
+
+    // ── Rounding of negative values ───────────────────────────────────
+    let minus_one_and_half = -(FX_ONE + FX_HALF)
+    assert to_int(minus_one_and_half) == -1
+    assert minus_one_and_half >> FX_SHIFT == -2
+    assert to_int_round(minus_one_and_half) == -2
+    assert to_int_round(FX_ONE + FX_HALF) == 2
+
+    // ── Accumulated error ─────────────────────────────────────────────
+    // 0.1 has no exact 16.16 form, so ten of them are not 1.0.
+    let tenth = FX_ONE / 10
+    let sum: i64 = 0
+    for _ in 0..10 { sum += tenth }
+    assert sum != FX_ONE
+    assert FX_ONE - sum == 6
+
+    // ── Sine table ────────────────────────────────────────────────────
+    let table = sine_table()
+    assert sin_lookup(table, 0) == 0
+    assert sin_lookup(table, 256) == FX_ONE
+    assert sin_lookup(table, 512) == 0
+    assert sin_lookup(table, 768) == -FX_ONE
+    // sin(30°) is 0.5. 85 steps is 29.9°, so allow the table's step.
+    let half = sin_lookup(table, 85)
+    assert half > FX_HALF - 200 && half < FX_HALF
+    // Mirrored quadrants match the direct one: sin(π - x) == sin(x).
+    for a in 1..256 {
+        let x = a.to_i64()
+        assert sin_lookup(table, 512 - x) == sin_lookup(table, x)
+        assert sin_lookup(table, 512 + x) == -sin_lookup(table, x)
+    }
+
+    std.sys.Stdio.write_out("All fixed_point_arithmetic examples passed.\n")?
+}

@@ -1,0 +1,222 @@
+// Vidya — Design Patterns in Blood
+//
+// Several classic patterns are language features here. Fields with defaults
+// replace most builders. Dependency injection is `needs` and `provide`: a
+// service is the interface, a layer is an implementation, and the compiler
+// resolves the call. `defer` is RAII. There are no trait objects yet, so a
+// closed set of variants is an enum, and an open one is a service.
+namespace design_patterns
+
+// ── Builder ───────────────────────────────────────────────────────────
+
+// Defaults cover the plain case: Request { url: "/a" } is complete.
+@derive(Eq, Show)
+priv struct Request {
+    url: str
+    method: str = "GET"
+    retries: u64 = 0
+    headers: Vec<str> = []
+}
+
+@derive(Eq, Show)
+priv enum BuildError {
+    EmptyUrl
+    TooManyRetries { asked: u64 }
+}
+
+// A builder earns its place when the parts must be validated together.
+priv struct RequestBuilder {
+    draft: Request
+}
+
+priv fn RequestBuilder.new(url: str) -> RequestBuilder {
+    RequestBuilder { draft: Request { url: url.clone() } }
+}
+
+priv fn RequestBuilder.retries(move b: RequestBuilder, n: u64) -> RequestBuilder {
+    b.draft.retries = n
+    b
+}
+
+priv fn RequestBuilder.header(move b: RequestBuilder, line: str) -> RequestBuilder {
+    b.draft.headers.push(line.clone())
+    b
+}
+
+priv fn RequestBuilder.build(move b: RequestBuilder) -> Request fails { BuildError } {
+    if b.draft.url.is_empty() { fail BuildError.EmptyUrl }
+    if b.draft.retries > 5 { fail BuildError.TooManyRetries(b.draft.retries) }
+    b.draft
+}
+
+// ── Strategy ──────────────────────────────────────────────────────────
+
+// `u64 -> u64` takes any closure for the length of the call. Storing one
+// needs `fn(u64) -> u64`, which cannot capture.
+priv fn checkout(cents: u64, discount: u64 -> u64) -> u64 { discount(cents) }
+
+priv struct Pricing {
+    name: str
+    rule: fn(u64) -> u64
+}
+
+// ── Observer ──────────────────────────────────────────────────────────
+
+priv struct Subscription {
+    id: u64
+    render: fn(str) -> str
+}
+
+priv struct Bus {
+    next_id: u64 = 0
+    subs: Vec<Subscription> = []
+}
+
+priv fn Bus.subscribe(mut bus: Bus, render: fn(str) -> str) -> u64 {
+    let id = bus.next_id
+    bus.next_id += 1
+    bus.subs.push(Subscription { id, render })
+    id
+}
+
+// Without this, a forgotten observer is called for as long as the bus lives.
+priv fn Bus.unsubscribe(mut bus: Bus, id: u64) { bus.subs.retain { s => s.id != id } }
+
+priv fn Bus.publish(bus: Bus, event: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in bus.subs {
+        let render = s.render
+        // An fn(str) -> str may answer with its own argument, so the result
+        // counts as a borrow of `event`. Clone it to keep it.
+        out.push(render(event).clone())
+    }
+    out
+}
+
+// ── State machine as an enum ──────────────────────────────────────────
+
+@derive(Copy, Eq, Show)
+priv enum Light { Red, Green, Yellow }
+
+priv fn Light.next(light: Light) -> Light {
+    match light {
+        .Red => .Green
+        .Green => .Yellow
+        .Yellow => .Red
+    }
+}
+
+// ── Newtype and refined type ──────────────────────────────────────────
+
+// The same bits, but the checker refuses one where the other is expected.
+@derive(Copy, Eq, Show)
+priv struct UserId { raw: u64 }
+
+@derive(Copy, Eq, Show)
+priv struct OrderId { raw: u64 }
+
+priv fn owner_of(order: OrderId) -> UserId { UserId { raw: order.raw / 1000 } }
+
+// A rule on the type: every Percent that exists is at most 100.
+type Percent = u64 where self <= 100
+
+// ── RAII cleanup ──────────────────────────────────────────────────────
+
+priv fn with_connection(mut log: Vec<str>) {
+    log.push("open")
+    defer log.push("close")
+    log.push("query")
+}
+
+// ── Dependency injection ──────────────────────────────────────────────
+
+priv service Mailer {
+    fn send(to: str) -> str
+}
+
+priv layer Mailer.Smtp: Mailer {
+    fn send(to: str) -> str { "smtp to $to" }
+}
+
+priv layer Mailer.Fake: Mailer {
+    fn send(to: str) -> str { "recorded $to" }
+}
+
+// welcome names the interface it uses, never an implementation.
+priv fn welcome(user: str) -> str needs { Mailer } { Mailer.send("$user@example.org") }
+
+// ── Factory ───────────────────────────────────────────────────────────
+
+@derive(Copy, Eq, Show)
+priv enum Shape {
+    Circle { r: f64 }
+    Rect { w: f64, h: f64 }
+}
+
+priv struct UnknownShape { name: str }
+
+priv fn shape_from(name: str, dims: [f64]) -> Shape fails { UnknownShape } {
+    if name == "circle" && dims.len() == 1 { return .Circle(dims[0]) }
+    if name == "rect" && dims.len() == 2 { return .Rect { w: dims[0], h: dims[1] } }
+    fail UnknownShape { name: name.clone() }
+}
+
+priv fn Shape.area(s: Shape) -> f64 {
+    match s {
+        .Circle(r) => std.f64.PI * r * r
+        .Rect { w, h } => w * h
+    }
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // Builder
+    let plain = Request { url: "/a" }
+    assert plain.method == "GET" && plain.retries == 0
+    let built = try RequestBuilder.new("/b").retries(3).header("accept: text").build()
+    assert built == .Ok(Request { url: "/b", retries: 3, headers: ["accept: text"] })
+    assert (try RequestBuilder.new("").build()) == .Err(.EmptyUrl)
+    assert (try RequestBuilder.new("/c").retries(9).build()) == .Err(.TooManyRetries(9))
+
+    // Strategy: a closure may capture, a stored rule may not
+    let off: u64 = 250
+    assert checkout(1000) { c => c - off } == 750
+    let rules: Vec<Pricing> = [
+        Pricing { name: "none", rule: { c => c } },
+        Pricing { name: "half", rule: { c => c / 2 } },
+    ]
+    let half = rules[1].rule
+    assert rules[1].name == "half" && half(1000) == 500
+
+    // Observer
+    let bus = Bus {}
+    let loud = bus.subscribe({ e => std.text.upper(e) })
+    let _ = bus.subscribe({ e => "<$e>" })
+    assert bus.publish("saved") == ["SAVED", "<saved>"]
+    bus.unsubscribe(loud)
+    assert bus.publish("saved") == ["<saved>"]
+
+    // State machine
+    assert Light.Red.next() == .Green
+    assert Light.Red.next().next().next() == .Red
+
+    // Newtype and refined type
+    assert owner_of(OrderId { raw: 7042 }) == UserId { raw: 7 }
+    assert Percent.check(100).is_some()
+    assert Percent.check(101).is_none()
+
+    // RAII
+    let log: Vec<str> = []
+    with_connection(mut log)
+    assert log == ["open", "query", "close"]
+
+    // Dependency injection
+    provide { Mailer.Smtp } { assert welcome("ada") == "smtp to ada@example.org" }
+    provide { Mailer.Fake } { assert welcome("ada") == "recorded ada@example.org" }
+
+    // Factory
+    let rect = shape_from("rect", [3.0, 4.0]) ?? .Circle(0.0)
+    assert rect.area() == 12.0
+    assert (try shape_from("hexagon", [1.0])).is_err()
+
+    std.sys.Stdio.write_out("All design pattern examples passed.\n")?
+}

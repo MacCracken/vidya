@@ -33,8 +33,8 @@ Groups print in reading order, each with its title and topic count:
 
 ```
 fundamentals — Fundamentals (14 topics)
-  fundamentals/algorithms (11 languages)
-  fundamentals/concurrency (11 languages)
+  fundamentals/algorithms (12 languages)
+  fundamentals/concurrency (12 languages)
   ...
 
 80 topics in 14 groups
@@ -98,7 +98,7 @@ vidya info fundamentals/strings
 vidya code <topic> <lang>
 ```
 
-Prints the source for `(topic, lang)` with ANSI token coloring via vyakarana — keyword=blue, string=green, number=cyan, comment=dim, operator=magenta, preprocessor=yellow, error=red-bg. Falls back to plain source for languages without a registered grammar (OpenQASM through vyakarana 2.2.1).
+Prints the source for `(topic, lang)` with ANSI token coloring via vyakarana — keyword=blue, string=green, number=cyan, comment=dim, operator=magenta, preprocessor=yellow, error=red-bg. Falls back to plain source for languages without a registered grammar (Blood, as of vyakarana 2.10.2).
 
 ```sh
 vidya code quantum/fundamentals rust
@@ -124,7 +124,7 @@ vidya compare fundamentals/strings rust python
 # Python strings are immutable sequences...
 ```
 
-Language names: `rust`, `python`, `c`, `go`, `typescript`, `shell`, `zig`, `x86_64`, `aarch64`, `openqasm`, `cyrius`.
+Language names: `rust`, `python`, `c`, `go`, `typescript`, `shell`, `zig`, `x86_64`, `aarch64`, `openqasm`, `cyrius`, `blood`.
 
 ### Validate examples
 
@@ -134,7 +134,7 @@ vidya validate fundamentals/strings    # one topic
 vidya validate audio                   # one group
 ```
 
-For full CI-grade validation across the 11-language toolchain matrix, run `./scripts/validate-content.sh` — installs are documented in `.github/workflows/ci.yml`.
+For full CI-grade validation across the 12-language toolchain matrix, run `./scripts/validate-content.sh` — installs are documented in `.github/workflows/ci.yml`.
 
 ### Coverage gaps
 
@@ -142,7 +142,7 @@ For full CI-grade validation across the 11-language toolchain matrix, run `./scr
 vidya gaps
 ```
 
-Reports missing language implementations per topic. Currently zero (all 80 topics complete across all 11 languages — 880/880).
+Reports missing language implementations per topic. All 80 topics have the first 11 languages. Blood covers the 14 `fundamentals` topics, so the other 66 are listed as missing it.
 
 ### Languages
 
@@ -150,7 +150,7 @@ Reports missing language implementations per topic. Currently zero (all 80 topic
 vidya languages
 ```
 
-Lists all 11 supported languages with file extensions.
+Lists all 12 supported languages with file extensions.
 
 ### Stats
 
@@ -164,9 +164,9 @@ Corpus summary:
 === Vidya Corpus Stats ===
   Groups:     14
   Topics:     80
-  Complete:   80 (all 11 languages)
-  Examples:   880
-  Languages:  11
+  Complete:   14 (all 12 languages)
+  Examples:   894
+  Languages:  12
 ```
 
 ### HTTP service
@@ -185,7 +185,7 @@ Memory-resident HTTP service for programmatic consumers (agnoshi, hoosh). Loads 
 | `GET /list?group={group}` | The same, for one group (`[]` for an unknown group) |
 | `GET /info/{group}/{topic}` | Full concept JSON: `{id, title, group, description, tags, languages, best_practices, gotchas, performance_notes}` (the last three are counts) |
 | `GET /search?q=...` | Search hits JSON |
-| `GET /languages` | The 11 languages and their extensions |
+| `GET /languages` | The 12 languages and their extensions |
 | `GET /compare?topic={group}/{topic}&left={lang}&right={lang}` | Both sides' presence and paths (`/` in the id may be sent raw or as `%2F`) |
 | `GET /code/{group}/{topic}/{lang}` | `{topic, language, path, source, tokens:[{kind, start, len}]}` — same vyakarana tokens as the CLI `code` command; theme is consumer's responsibility (palette indexed by kind-name string per vyakarana ADR 0004). The last segment is the language; the rest is the topic id. |
 | `GET /gaps` | Coverage gaps JSON |

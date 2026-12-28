@@ -13,9 +13,9 @@
 
 1. Pick its group (`docs/development/content-grouping.md`) and create `content/{group}/{topic}/concept.toml` with required fields: `id` (the path, `{group}/{topic}`), `title`, `description`, `tags`, `related_topics` (full ids). A new group needs a `content/{group}/group.toml` with `id`, `title` and `description`
 2. Add at least `[[best_practices]]`, `[[gotchas]]`, `[[performance_notes]]` sections
-3. Add language implementations (all 11 required for completion):
+3. Add language implementations (all 12 required for completion):
    - `rust.rs`, `python.py`, `c.c`, `go.go`, `typescript.ts`, `shell.sh`, `zig.zig`
-   - `asm_x86_64.s`, `asm_aarch64.s`, `openqasm.qasm`, `cyrius.cyr`
+   - `asm_x86_64.s`, `asm_aarch64.s`, `openqasm.qasm`, `cyrius.cyr`, `blood.blood`
 4. Every implementation must compile and run successfully
 5. Run `./build/vidya gaps` to verify zero missing implementations
 

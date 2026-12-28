@@ -26,7 +26,7 @@
 
 Vidya is both a curated programming reference and the Cyrius CLI that serves it:
 
-1. **Content directory** (`content/`) — TOML-per-topic metadata + source files in 11 languages. Humans read it, AI trains on it.
+1. **Content directory** (`content/`) — TOML-per-topic metadata + source files in 12 languages. Humans read it, AI trains on it.
 2. **Cyrius CLI** (`src/main.cyr`) — Queryable interface (`list`, `search`, `info`, `compare`, `code`, `gaps`, `stats`, `languages`, `validate`, `serve`). Built with the cyrius toolchain into `build/vidya` (size in `docs/development/state.md`).
 
 Every code example in `content/` is a test. CI compiles/runs every implementation in every language.
@@ -48,10 +48,11 @@ content/{group}/{topic}/
 ├── asm_x86_64.s       # Tested x86_64 Assembly implementation
 ├── asm_aarch64.s      # Tested AArch64 Assembly implementation
 ├── openqasm.qasm      # Tested OpenQASM 3.1 quantum circuit
-└── cyrius.cyr         # Tested Cyrius implementation
+├── cyrius.cyr         # Tested Cyrius implementation
+└── blood.blood        # Tested Blood implementation (fundamentals only so far)
 ```
 
-**Cyrius is the primary content language** — vidya itself is written in Cyrius, and the corpus is the live reference for Cyrius/AGNOS patterns. Design the cyrius reference first when adding a new topic, then port to the other 10.
+**Cyrius is the primary content language** — vidya itself is written in Cyrius, and the corpus is the live reference for Cyrius/AGNOS patterns. Design the cyrius reference first when adding a new topic, then port to the others.
 
 ## Toolchains — which tool for which surface
 
@@ -59,7 +60,7 @@ Vidya has two distinct surfaces, each with its own toolchain. Do not cross the s
 
 **Surface 1 — the vidya project itself.** Cyrius source under `src/`, `lib/`, `tests/`. Build/test/lint with the cyrius toolchain only.
 
-**Surface 2 — the content corpus.** 11 languages under `content/`. Each example is validated with that language's native toolchain by `scripts/validate-content.sh`.
+**Surface 2 — the content corpus.** 12 languages under `content/`. Each example is validated with that language's native toolchain by `scripts/validate-content.sh`.
 
 ### Surface 1: vidya project (Cyrius)
 
@@ -97,6 +98,7 @@ Vidya has two distinct surfaces, each with its own toolchain. Do not cross the s
 | AArch64 ASM | `.s` | `aarch64-linux-gnu-as` + `aarch64-linux-gnu-ld` + `qemu-aarch64` (or `qemu-aarch64-static`) |
 | OpenQASM | `.qasm` | `.venv/bin/python3 scripts/qasm_check.py <file>`: loads with qiskit's OpenQASM 3 importer (the corpus is **3.1**), then runs every `// @expect` line in a seeded qiskit-aer simulation. Needs `qiskit`, `qiskit-qasm3-import`, `qiskit-aer` in `.venv` |
 | Cyrius | `.cyr` | `cyrius run <file>`, **failing on any `duplicate fn`** — a shadow of a stdlib name is a latent crash, not a warning |
+| Blood | `.blood` | `bash scripts/blood_check.sh <file>`: `blood check`, `lint` (errors and warnings fail, advice prints), `test` when the file has test blocks, then `run`. ⚠ `blood run` alone exits 0 on a file whose unreached code does not type-check. Pre-alpha, so pinned to **one exact version**, `BLOOD_TARGET` in that script (CI reads it there, and `VIDYA_STRICT=1` refuses any other). Needs `clang`. While writing an example, compile it with `python3 scripts/blood_attempt.py <group>/<topic>`, which also logs the attempt ([why](docs/development/blood-authoring/README.md)) |
 
 **What the gate still cannot see**: comment-level falsehoods, semantics it never executes (an OpenQASM circuit is simulated only against its `@expect` lines), and anything a language's own tooling does not flag. `847/847 green` is a real guarantee but a narrower one than it looks — the 2.8.2/2.8.3 example review found 80 verified defects behind a green gate.
 
@@ -118,7 +120,7 @@ Vidya has two distinct surfaces, each with its own toolchain. Do not cross the s
 - `BestPractice` — The right way, with explanation of why
 - `Registry` — In-memory concept store with lookup/search
 - `Comparison` — Side-by-side cross-language view
-- `Language` — Supported language enum (11: Rust, Python, C, Go, TypeScript, Shell, Zig, x86_64 ASM, AArch64 ASM, OpenQASM, Cyrius)
+- `Language` — Supported language enum (12: Rust, Python, C, Go, TypeScript, Shell, Zig, x86_64 ASM, AArch64 ASM, OpenQASM, Cyrius, Blood)
 
 ## Content Standards
 

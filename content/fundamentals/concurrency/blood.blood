@@ -1,0 +1,129 @@
+// Vidya — Concurrency in Blood
+//
+// Tasks are structured: a scope waits for every task forked inside it, so
+// none outlives the data it borrows and none is forgotten. Running tasks is
+// a service, std.tasks.Tasks, so a function that forks says so in `needs`,
+// main provides PoolTasks (threads) and a test can provide a deterministic
+// scheduler. Shared mutable state has to be a Mutex or an Atomic: a fork
+// that assigns to a captured local is refused by the checker.
+namespace concurrency
+
+priv fn sum_range(from: u64, to: u64) -> u64 {
+    let total: u64 = 0
+    for n in from..to { total += n }
+    total
+}
+
+priv fn produce(ch: std.sync.Channel<u64>, base: u64) {
+    for i in 0..3 {
+        // send answers .Err if the channel closed; this one stays open.
+        let _ = ch.send(base + i)
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct Unavailable { replica: u64 }
+
+priv fn fetch(replica: u64, up: bool) -> u64 fails { Unavailable } {
+    if !up { fail Unavailable { replica } }
+    replica * 100
+}
+
+// The first replica to succeed wins. Failures do not cancel the others.
+priv fn fetch_any(first_up: bool, second_up: bool) -> u64
+    needs { std.tasks.Tasks }
+    fails { Unavailable }
+{
+    race_ok {
+        fetch(1, first_up)?,
+        fetch(2, second_up)?,
+    }
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { std.tasks.PoolTasks } {
+        // ── all: run a fixed set of tasks and wait for every result ───
+        let (low, high) = all { sum_range(0, 500), sum_range(500, 1000) }
+        assert low + high == 499_500
+
+        // ── scope and fork: tasks borrow from the enclosing frame ─────
+        let words: Vec<str> = ["one", "three", "eleven"]
+        let letters = scope {
+            let a = fork { words[0].len() + words[1].len() }
+            let b = fork { words[2].len() }
+            std.tasks.Task.join_ok(move a) + std.tasks.Task.join_ok(move b)
+        }
+        assert letters == 14
+
+        // ── Data parallelism: par_map keeps the input order ───────────
+        let inputs: Vec<u64> = [1, 2, 3, 4, 5]
+        let squares = std.tasks.par_map(inputs) { n => n * n }
+        assert squares == [1, 4, 9, 16, 25]
+
+        // ── Channels: message passing, several producers ──────────────
+        let ch = std.sync.Channel.new<u64>(2)
+        let received = scope {
+            let a = fork { produce(ch, 0) }
+            let b = fork { produce(ch, 100) }
+            let got: Vec<u64> = []
+            for _ in 0..6 { got.push(ch.recv() ?? 999) }
+            std.tasks.Task.join_ok(move a)
+            std.tasks.Task.join_ok(move b)
+            got
+        }
+        // The producers interleave in any order, so sort before comparing.
+        received.sort()
+        assert received == [0, 1, 2, 100, 101, 102]
+        std.sync.Channel.release(move ch)
+
+        // ── A closed channel ends the consumer's loop ─────────────────
+        let jobs = std.sync.Channel.new<u64>(1)
+        let done = scope {
+            let producer = fork {
+                for n in 1..=4 { let _ = jobs.send(n) }
+                jobs.close()
+            }
+            let sum: u64 = 0
+            while (try jobs.recv()).ok() is .Some(n) { sum += n }
+            std.tasks.Task.join_ok(move producer)
+            sum
+        }
+        assert done == 10
+        std.sync.Channel.release(move jobs)
+
+        // ── Mutex: the data lives inside the lock ─────────────────────
+        // with() is the only way in, so the lock cannot be forgotten, and it
+        // is held only while the closure runs.
+        let counter = std.sync.Mutex.new(0u64)
+        std.tasks.par_for(inputs) { _ =>
+            for _ in 0..1000 { counter.with { mut n => n += 1 } }
+        }
+        assert std.sync.Mutex.into_inner(move counter) == 5000
+
+        // ── Atomics: one word, no lock ────────────────────────────────
+        // Relaxed is enough for a counter that nothing else depends on.
+        let hits = std.sync.Atomic.new(0u64)
+        std.tasks.par_for(inputs) { n => let _ = hits.fetch_add(n, .Relaxed) }
+        assert hits.load(.Relaxed) == 15
+
+        // ── race_ok: keep the first success ───────────────────────────
+        assert (try fetch_any(false, true)) == .Ok(200)
+        assert (try fetch_any(true, false)) == .Ok(100)
+        // If all fail, the first error in source order is raised.
+        assert (try fetch_any(false, false)) == .Err(Unavailable { replica: 1 })
+
+        // ── Timeouts cancel the work, then join it ────────────────────
+        let finished = try {
+            with_timeout(std.time.millis(20)) {
+                std.tasks.sleep(std.time.seconds(30))?
+                true
+            }
+        } catch {
+            std.tasks.Timeout {} => false
+            std.tasks.Cancelled {} => false
+        }
+        assert !finished
+    }
+
+    std.sys.Stdio.write_out("All concurrency examples passed.\n")?
+}

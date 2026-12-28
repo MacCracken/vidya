@@ -11,7 +11,7 @@
 ```
 ┌─────────────────────────────────────────────────┐
 │  Content Layer (content/)                       │
-│  880 files: 80 topics in 14 groups × 11 langs   │
+│  894 files: 80 topics in 14 groups, 12 langs    │
 │  Human-readable, AI-trainable, CI-tested        │
 └─────────────┬───────────────────────────────────┘
               │ load_all() at startup (one-shot)
@@ -30,10 +30,11 @@ each topic is a directory inside a group. Its id is its path,
 
 - `concept.toml` — structured metadata (parsed by the loader; its `id`
   must be its path)
-- 11 language files (`rust.rs`, `python.py`, `c.c`, `go.go`,
+- up to 12 language files (`rust.rs`, `python.py`, `c.c`, `go.go`,
   `typescript.ts`, `shell.sh`, `zig.zig`, `asm_x86_64.s`,
-  `asm_aarch64.s`, `openqasm.qasm`, `cyrius.cyr`) — each tested
-  by `scripts/validate-content.sh` against its native toolchain.
+  `asm_aarch64.s`, `openqasm.qasm`, `cyrius.cyr`, `blood.blood`) — each
+  tested by `scripts/validate-content.sh` against its native toolchain.
+  Blood covers `fundamentals` so far.
 
 `content/cyrius/` is a group too. Its root holds the Cyrius language
 reference and field-notes corpus (CYML format: TOML header + markdown
@@ -71,7 +72,7 @@ lib/                   # Vendored Cyrius stdlib snapshot (80 entries at
                        # cyml), fnptr, args, regex, net, fs, io, ...
 
 tests/
-├── vidya.tcyr         # 223 tests — language enum, TOML loading,
+├── vidya.tcyr         # 230 tests — language enum, TOML loading,
 │                      # registry, file discovery, content layout,
 │                      # JSON builder goldens, escaping, corpus sweep,
 │                      # memory across requests and reloads, hot reload

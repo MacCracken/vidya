@@ -1,0 +1,147 @@
+// Vidya — Performance in Blood
+//
+// Measure first: `blood profile` shows where time and allocations go, and
+// `blood bench` compares runs. The checks here count allocations and bytes
+// instead of timing, because counts repeat exactly and a clock does not.
+// The usual costs are hidden clones (Vec.get and Map.get clone, get_view
+// borrows), growth without a reserve, and data laid out against the order
+// it is read in. Overflow checks stay on in release builds; use
+// @overflow(wrap) only where wrapping is what the arithmetic means.
+namespace performance
+
+priv fn allocs_during(work: () -> ()) -> u64 {
+    let before = std.perf.heap_allocs()
+    work()
+    std.perf.heap_allocs() - before
+}
+
+// ── Hashing wants wrapping arithmetic ─────────────────────────────────
+
+@overflow(wrap)
+priv fn fnv1a(bytes: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for b in bytes {
+        h ^= b.to_u64()
+        h *= 0x100000001b3
+    }
+    h
+}
+
+// ── Layout: array of structs or struct of arrays ──────────────────────
+
+@derive(Copy)
+priv struct Particle {
+    x: f64
+    y: f64
+    z: f64
+    mass: f64
+}
+
+// Reads 8 of every 32 bytes it pulls into the cache.
+priv fn mass_aos(ps: [Particle]) -> f64 {
+    let sum: f64 = 0.0
+    for p in ps { sum += p.mass }
+    sum
+}
+
+// Reads every byte it pulls in.
+priv fn mass_soa(mass: [f64]) -> f64 {
+    let sum: f64 = 0.0
+    for m in mass { sum += m }
+    sum
+}
+
+// ── Small collections: a scan needs no hash ───────────────────────────
+
+priv fn scan(pairs: [(str, u64)], key: str) -> Option<u64> {
+    for p in pairs {
+        if p.0 == key { return .Some(p.1) }
+    }
+    .None
+}
+
+// ── A hot path with a budget ──────────────────────────────────────────
+
+// The attribute is a test that runs with the code: an allocation traps.
+@budget(max_heap_allocs: 0)
+priv fn count_words(text: str) -> u64 {
+    let words: u64 = 0
+    let inside = false
+    for i in 0..text.len() {
+        let space = std.text.is_ascii_space(text.byte(i))
+        if !space && !inside { words += 1 }
+        inside = !space
+    }
+    words
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // ── Reserve once instead of growing ───────────────────────────────
+    let growing = allocs_during() {
+        let v: Vec<u64> = []
+        for i in 0..10_000 { v.push(i) }
+        let _ = v.len().black_box()
+    }
+    let reserved = allocs_during() {
+        let v = Vec.with_capacity<u64>(10_000)
+        for i in 0..10_000 { v.push(i) }
+        let _ = v.len().black_box()
+    }
+    assert reserved == 1
+    assert growing > 5
+
+    // ── Borrow instead of clone ───────────────────────────────────────
+    let rows: Vec<Vec<u64>> = Vec.filled(50, [1, 2, 3])
+    let cloning = allocs_during() {
+        let n: u64 = 0
+        for i in 0..rows.len() { n += (rows.get(i) ?? []).len() }
+        let _ = n.black_box()
+    }
+    let borrowing = allocs_during() {
+        let n: u64 = 0
+        for row in rows { n += row.len() }
+        let _ = n.black_box()
+    }
+    assert cloning >= 50
+    assert borrowing == 0
+
+    // ── One pass instead of a chain of temporaries ────────────────────
+    let xs: Vec<u64> = Vec.from_fn(1000) { i => i }
+    let chained = allocs_during() {
+        let sum = xs.filter({ x => x % 2 == 0 }).map({ x => x * 3 }).fold(0u64) { a, x => a + x }
+        assert sum == 748_500
+    }
+    let single = allocs_during() {
+        let sum: u64 = 0
+        for x in xs {
+            if x % 2 == 0 { sum += x * 3 }
+        }
+        assert sum == 748_500
+    }
+    assert chained > 0
+    assert single == 0
+
+    // ── Layout ────────────────────────────────────────────────────────
+    assert std.mem.size_of<Particle>() == 32
+    let ps = Vec.from_fn(100) { i => Particle { x: 0.0, y: 0.0, z: 0.0, mass: i.to_f64() } }
+    let mass: Vec<f64> = [p.mass for p in ps]
+    assert mass_aos(ps) == 4950.0
+    assert mass_soa(mass) == 4950.0
+
+    // ── Linear search and Map agree; pick by size ─────────────────────
+    let pairs: Vec<(str, u64)> = [("a", 1), ("b", 2), ("c", 3)]
+    let map: Map<str, u64> = Map.new()
+    for p in pairs { map.insert(p.0.clone(), p.1) }
+    assert scan(pairs, "c") == map.get_cloned("c")
+    assert scan(pairs, "z") == map.get_cloned("z")
+
+    // ── Hot path ──────────────────────────────────────────────────────
+    assert count_words("  the quick  brown fox ") == 4
+    assert count_words("") == 0
+
+    // ── Wrapping on purpose ───────────────────────────────────────────
+    assert fnv1a("") == 0xcbf29ce484222325
+    assert fnv1a("a") == 0xaf63dc4c8601ec8c
+
+    std.sys.Stdio.write_out("All performance examples passed.\n")?
+}

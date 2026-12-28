@@ -19,6 +19,7 @@ References for language specifications, algorithms, and standards used across vi
 | x86_64 ASM | Intel 64 and IA-32 Architectures Software Developer Manuals | Vol 1–4 |
 | AArch64 ASM | Arm Architecture Reference Manual (Arm ARM) | ARMv8-A / ARMv9-A |
 | OpenQASM | [OpenQASM 3 specification](https://openqasm.com/) | 3.1 (2.0 through vidya 2.9.3) |
+| Blood | [Blood guides](https://github.com/anomalyco/blood/tree/v0.0.25/docs/guide), and the reference in the release's `share/skill/` | 0.0.25 exactly (`scripts/blood_check.sh`) |
 
 ## Algorithm & Data Structure References
 

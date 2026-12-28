@@ -1,0 +1,147 @@
+// Vidya — Error Handling in Blood
+//
+// A function declares what can go wrong in its `fails { .. }` row, and a
+// caller cannot ignore it: a call that can fail is refused by the checker
+// until it is propagated with ?, defaulted with ??, or caught. Failures are
+// ordinary structs and enums, so they carry data instead of strings.
+// Absence is not failure: use Option for that. A bug is not a failure
+// either: assert, bounds checks and overflow trap and stop the program.
+namespace error_handling
+
+// ── Domain-specific failure types ─────────────────────────────────────
+
+@derive(Eq, Show)
+priv enum ConfigError {
+    Missing { key: str }
+    BadPort { text: str }
+    OutOfRange { port: u64 }
+}
+
+@derive(Copy)
+priv struct DivideByZero {}
+
+// ── Declaring and raising failures ────────────────────────────────────
+
+priv fn divide(a: i64, b: i64) -> i64 fails { DivideByZero } {
+    if b == 0 { fail DivideByZero {} }
+    a / b
+}
+
+// ── Adding context while propagating ──────────────────────────────────
+
+// parse_u64 fails Malformed or Overflow. Neither says which setting was
+// wrong, so this layer catches them and fails with what it knows.
+priv fn parse_port(text: str) -> u64 fails { ConfigError } {
+    let port = std.num.parse_u64(text) catch {
+        Malformed { .. } => fail ConfigError.BadPort(text.clone())
+        std.Overflow {} => fail ConfigError.BadPort(text.clone())
+    }
+    if port == 0 || port > 65535 { fail ConfigError.OutOfRange(port) }
+    port
+}
+
+// ── The ? operator ────────────────────────────────────────────────────
+
+// Both calls can fail with ConfigError, and ? passes it straight up.
+priv fn port_from(settings: Map<str, str>) -> u64 fails { ConfigError } {
+    let text = lookup(settings, "port")?
+    parse_port(text)?
+}
+
+priv fn lookup(settings: Map<str, str>, key: str) -> str fails { ConfigError } {
+    let .Some(value) = settings.get_cloned(key) else {
+        fail ConfigError.Missing(key.clone())
+    }
+    value
+}
+
+// ── Handling by type ──────────────────────────────────────────────────
+
+// Every variant is named, so a new one makes this match stop compiling.
+priv fn explain(e: ConfigError) -> str {
+    match e {
+        .Missing(key) => "missing setting: $key"
+        .BadPort(text) => "not a port number: $text"
+        .OutOfRange(port) => "port out of range: $port"
+    }
+}
+
+priv fn describe(settings: Map<str, str>) -> str {
+    try {
+        let port = port_from(settings)?
+        "listening on $port"
+    } catch {
+        e => explain(e)
+    }
+}
+
+// ── Option for absence ────────────────────────────────────────────────
+
+priv fn first_even(xs: [u64]) -> Option<u64> {
+    for x in xs {
+        if x % 2 == 0 { return .Some(x) }
+    }
+    .None
+}
+
+// ── Cleanup on the failure path ───────────────────────────────────────
+
+// defer runs on every structured exit, errdefer only when the body fails.
+priv fn step(ok: bool, mut log: Vec<str>) fails { DivideByZero } {
+    log.push("open")
+    defer log.push("close")
+    errdefer log.push("roll back")
+    if !ok { fail DivideByZero {} }
+    log.push("commit")
+}
+
+priv fn config(port: str) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    m.insert("port", port.clone())
+    m
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // ── Defaults with ?? ──────────────────────────────────────────────
+    assert (divide(10, 2) ?? 0) == 5
+    assert (divide(1, 0) ?? -1) == -1
+
+    // ── catch names each failure ──────────────────────────────────────
+    let caught = divide(1, 0) catch { DivideByZero {} => 42 }
+    assert caught == 42
+
+    // ── A failure as a value ──────────────────────────────────────────
+    // `try f()` without ? turns the failure row into a Result.
+    let good = try parse_port("8080")
+    assert good.is_ok()
+    let bad = try parse_port("http")
+    assert bad == .Err(.BadPort("http"))
+    assert (try parse_port("70000")) == .Err(.OutOfRange(70000))
+    assert (try parse_port("99999999999999999999")) == .Err(.BadPort("99999999999999999999"))
+
+    // ── Propagation through two layers ────────────────────────────────
+    assert describe(config("8080")) == "listening on 8080"
+    assert describe(config("http")) == "not a port number: http"
+    assert describe(config("0")) == "port out of range: 0"
+    assert describe(Map.new()) == "missing setting: port"
+
+    // ── Option ────────────────────────────────────────────────────────
+    assert first_even([1, 3, 4, 6]) == .Some(4)
+    assert first_even([1, 3]) == .None
+    assert (first_even([1, 3]) ?? 0) == 0
+
+    // ── Cleanup order ─────────────────────────────────────────────────
+    let log: Vec<str> = []
+    assert (try step(true, mut log)).is_ok()
+    assert log == ["open", "commit", "close"]
+    log.clear()
+    assert (try step(false, mut log)).is_err()
+    assert log == ["open", "roll back", "close"]
+
+    std.sys.Stdio.write_out("All error handling examples passed.\n")?
+}
+
+// In a test, ? on an unexpected failure fails the test and names it.
+test "a valid port parses" {
+    assert parse_port("443")? == 443
+}

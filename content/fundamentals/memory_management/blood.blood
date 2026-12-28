@@ -1,0 +1,169 @@
+// Vidya — Memory Management in Blood
+//
+// There is no garbage collector and there are no lifetime parameters. Every
+// heap buffer has one owner and is freed when that owner goes out of scope.
+// A plain parameter borrows, `mut` borrows exclusively, `move` takes
+// ownership, and the checker refuses a use after a move. Assignment never
+// copies owned data: .clone() does, and so do a few library calls, such as
+// Vec.get. std.perf.heap_allocs() counts this thread's allocations, so the
+// claims below are measured.
+namespace memory_management
+
+// ── Parameter modes ───────────────────────────────────────────────────
+
+priv fn total(xs: Vec<u64>) -> u64 {
+    let sum: u64 = 0
+    for x in xs { sum += x }
+    sum
+}
+
+priv fn append_total(mut xs: Vec<u64>) { xs.push(total(xs)) }
+
+priv fn into_sorted(move xs: Vec<u64>) -> Vec<u64> {
+    xs.sort()
+    xs
+}
+
+// ── Allocation counting ───────────────────────────────────────────────
+
+priv fn grow(n: u64) -> Vec<u64> {
+    let v: Vec<u64> = []
+    for i in 0..n { v.push(i) }
+    v
+}
+
+priv fn grow_reserved(n: u64) -> Vec<u64> {
+    let v = Vec.with_capacity<u64>(n)
+    for i in 0..n { v.push(i) }
+    v
+}
+
+// The budget is enforced: one allocation in here would trap.
+@budget(max_heap_allocs: 0)
+priv fn stack_sum() -> u64 {
+    let xs: [u64; 4] = [1, 2, 3, 4]
+    let sum: u64 = 0
+    for x in xs { sum += x }
+    sum
+}
+
+// ── Arena: many allocations, one release ──────────────────────────────
+
+// xs lives until the end of the block, and returning it is refused
+// (region_escape_return).
+priv fn arena_sum(n: u64) -> u64 {
+    provide { std.mem.Arena } {
+        let xs = std.slice.new<u64>(n, 2)
+        let sum: u64 = 0
+        for x in xs { sum += x }
+        sum
+    }
+}
+
+// ── Recursive data through Box ────────────────────────────────────────
+
+// A type cannot contain itself inline, so Box gives the tail an address.
+priv enum List {
+    End
+    Node { value: u64, rest: Box<List> }
+}
+
+priv fn List.sum(list: List) -> u64 {
+    match list {
+        .End => 0
+        .Node { value, rest } => value + rest.view().sum()
+    }
+}
+
+// ── Cleanup in reverse order ──────────────────────────────────────────
+
+priv fn nested(mut log: Vec<str>) {
+    defer log.push("first in, last out")
+    defer log.push("last in, first out")
+    log.push("work")
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // ── Ownership ─────────────────────────────────────────────────────
+    let xs: Vec<u64> = [3, 1, 2]
+    assert total(xs) == 6
+    append_total(mut xs)
+    assert xs == [3, 1, 2, 6]
+    let sorted = into_sorted(move xs)
+    // Using xs here is refused: it was moved.
+    assert sorted == [1, 2, 3, 6]
+
+    // ── Clone: explicit and independent ───────────────────────────────
+    let copy = sorted.clone()
+    copy.push(99)
+    assert sorted.len() == 4 && copy.len() == 5
+
+    // ── Preallocating ─────────────────────────────────────────────────
+    let start = std.perf.heap_allocs()
+    let grown = grow(1000)
+    let grown_allocs = std.perf.heap_allocs() - start
+    let mark = std.perf.heap_allocs()
+    let reserved = grow_reserved(1000)
+    let reserved_allocs = std.perf.heap_allocs() - mark
+    assert grown == reserved
+    assert reserved_allocs == 1
+    assert grown_allocs > reserved_allocs
+
+    // ── The stack, and short strings, cost no allocation ──────────────
+    assert stack_sum() == 10
+    let before_short = std.perf.heap_allocs()
+    let short: str = "up to 23 bytes inline"
+    assert short.clone() == short
+    assert std.perf.heap_allocs() == before_short
+    let long = "ab".repeat(20)
+    let before_long = std.perf.heap_allocs()
+    let long_copy = long.clone()
+    assert std.perf.heap_allocs() == before_long + 1
+    assert long_copy == long
+    // A literal is static data: its clone shares the bytes until a write.
+    let literal = "a literal that is longer than twenty-three bytes"
+    let before_literal = std.perf.heap_allocs()
+    let edited = literal.clone()
+    assert std.perf.heap_allocs() == before_literal
+    edited.push("!")
+    assert std.perf.heap_allocs() == before_literal + 1
+    assert edited.len() == literal.len() + 1
+
+    // ── Reusing one buffer in a loop ──────────────────────────────────
+    let buf = std.bytes.Bytes.with_capacity(64)
+    let before_loop = std.perf.heap_allocs()
+    let bytes: u64 = 0
+    for i in 0..100 {
+        buf.clear()
+        buf.push_str("item ")
+        buf.push_u64(i)
+        bytes += buf.len()
+    }
+    assert bytes == 690
+    assert std.perf.heap_allocs() == before_loop
+
+    // ── Arena ─────────────────────────────────────────────────────────
+    assert arena_sum(100) == 200
+
+    // ── Box ───────────────────────────────────────────────────────────
+    let list = List.Node { value: 1, rest: Box.new(.Node { value: 2, rest: Box.new(.End) }) }
+    assert list.sum() == 3
+
+    // ── Shared: counted ownership, released by hand ───────────────────
+    // Shared is linear: a handle that is never released does not compile,
+    // so a count cannot leak. It counts atomically, for use across tasks.
+    let a = Shared.new(42u64)
+    let b = a.share()
+    assert a.strong_count() == 2
+    assert b.with({ n => n + 1 }) == 43
+    Shared.release(move b)
+    assert a.strong_count() == 1
+    Shared.release(move a)
+
+    // ── Defer ─────────────────────────────────────────────────────────
+    let log: Vec<str> = []
+    nested(mut log)
+    assert log == ["work", "last in, first out", "first in, last out"]
+
+    std.sys.Stdio.write_out("All memory management examples passed.\n")?
+}
