@@ -83,7 +83,5 @@ about eight mistakes in `systems` and `data`. Log each attempt with `scripts/blo
 - **vyakarana**: a Blood grammar, registered as `blood`. At 2.10.2 there is
   none, so `vidya code` prints Blood uncoloured. A test in `tests/vidya.tcyr`
   fails when one arrives, as a reminder to update the docs.
-- **zugot**: `marketplace/vidya.cyml` pins 3.0.0, whose tarball lacks the
-  `build` group. It needs 3.0.2 and its sha256 (see [state.md](state.md)).
 - **Sibling repos' CI action majors**: see
   [ecosystem-action-pins.md](ecosystem-action-pins.md).
