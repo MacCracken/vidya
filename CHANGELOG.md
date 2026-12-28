@@ -14,9 +14,8 @@ compile-time ownership and typed services. It is pre-alpha, so the corpus
 targets one exact release, 0.0.25
 ([ADR 0004](docs/adr/0004-blood-as-a-pinned-twelfth-language.md)).
 
-- **24 examples**, `blood.blood` in every `fundamentals` and `languages` topic
-  and in `systems/syscalls_and_abi`: 904 examples in all. The other 56 topics
-  have none yet.
+- **31 examples**, `blood.blood` in every `fundamentals`, `languages` and
+  `systems` topic: 911 examples in all. The other 49 topics have none yet.
 - **`blood` works wherever a language does**: `code`, `compare`, `info`,
   `gaps`, `stats`, `languages`, `validate` and the HTTP routes. vyakarana has
   no Blood grammar, so `code` prints it uncoloured and `/code` sends an empty
@@ -28,16 +27,18 @@ targets one exact release, 0.0.25
 - **CI** installs the pinned release and clang. Under `VIDYA_STRICT=1` the gate
   refuses any other Blood version.
 - **A log of every compile** made while the examples were written, with the
-  exact errors: 12 of 24 first drafts compiled
+  exact errors: 19 of 31 first drafts compiled
   ([`docs/development/blood-authoring/`](docs/development/blood-authoring/README.md)).
   `scripts/blood_attempt.py` records it.
 - `cyrius test` checks that every language is in every table (230 tests, from
   223).
+- On GitHub, the content gate also reports each failure as an annotation, with
+  the end of its output, so the run's own page says what broke.
 
 ### Changed — `complete` counts twelve languages
 
-`vidya stats` and `GET /stats` now answer `complete: 24` and `languages: 12`,
-from 80 and 11, and `GET /gaps` lists the 56 topics that have no Blood file. A
+`vidya stats` and `GET /stats` now answer `complete: 31` and `languages: 12`,
+from 80 and 11, and `GET /gaps` lists the 49 topics that have no Blood file. A
 consumer that reads `complete` as "the corpus is finished" will see it drop.
 No topic lost an example.
 

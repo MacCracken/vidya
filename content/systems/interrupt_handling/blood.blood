@@ -1,0 +1,263 @@
+// Vidya — Interrupt Handling in Blood
+//
+// An interrupt stops the running code between two instructions. The CPU
+// pushes a frame, looks the vector up in the IDT and jumps to the handler,
+// which must leave no trace and return with IRETQ. Blood cannot write the
+// entry stub, which needs assembly, so this file models what surrounds it:
+// the gate's bytes, the frame, which exceptions push an error code, how a
+// controller orders and masks lines, and when a fault becomes a double fault.
+namespace interrupt_handling
+
+// ── IDT gate: 16 bytes with the address in three pieces ───────────────
+
+@derive(Copy)
+priv struct Gate {
+    handler: u64
+    selector: u16 = 0x08
+    ist: u8 = 0
+    dpl: u8 = 0
+    trap: bool = false
+}
+
+priv fn Gate.encode(g: Gate) -> Vec<u8> {
+    // 0xE clears IF on entry, so the handler is not interrupted. 0xF, a trap
+    // gate, leaves it alone.
+    let kind: u8 = if g.trap { 0xF } else { 0xE }
+    let out = Vec.with_capacity<u8>(16)
+    out.push_u16_le(g.handler.to_u16())
+    out.push_u16_le(g.selector)
+    out.push(g.ist & 7)
+    out.push(0x80 | g.dpl << 5 | kind)
+    out.push_u16_le((g.handler >> 16).to_u16())
+    out.push_u32_le((g.handler >> 32).to_u32())
+    out.push_u32_le(0)
+    out
+}
+
+priv fn gate_handler(bytes: [u8]) -> u64 {
+    let low = std.bytes.load_u16_le(bytes, 0).to_u64()
+    let mid = std.bytes.load_u16_le(bytes, 6).to_u64()
+    let high = std.bytes.load_u32_le(bytes, 8).to_u64()
+    low | mid << 16 | high << 32
+}
+
+// ── Exceptions and their error codes ──────────────────────────────────
+
+const DIVIDE_ERROR: u64 = 0
+const DOUBLE_FAULT: u64 = 8
+const GENERAL_PROTECTION: u64 = 13
+const PAGE_FAULT: u64 = 14
+
+// There is no pattern to it: the list has to be known.
+priv fn pushes_error_code(vector: u64) -> bool {
+    match vector {
+        8 | 10 | 11 | 12 | 13 | 14 | 17 | 21 | 29 | 30 => true
+        _ => false
+    }
+}
+
+priv fn describe_page_fault(code: u64) -> str {
+    let out: str = if code.bit(0) { "protection" } else { "not present" }
+    out.push(if code.bit(1) { ", write" } else { ", read" })
+    out.push(if code.bit(2) { ", user" } else { ", kernel" })
+    if code.bit(4) { out.push(", instruction fetch") }
+    out
+}
+
+// ── The stack frame ───────────────────────────────────────────────────
+
+@derive(Copy, Eq, Show)
+priv struct Context {
+    rip: u64
+    cs: u64
+    rflags: u64
+    rsp: u64
+    ss: u64
+}
+
+// What the CPU pushes, then what the stub adds: a dummy error code where the
+// CPU gave none, and the vector. One layout then serves every handler.
+priv fn enter(mut stack: Vec<u64>, c: Context, vector: u64, error: u64) {
+    stack.push(c.ss)
+    stack.push(c.rsp)
+    stack.push(c.rflags)
+    stack.push(c.cs)
+    stack.push(c.rip)
+    stack.push(if pushes_error_code(vector) { error } else { 0 })
+    stack.push(vector)
+}
+
+// IRETQ pops five values, RIP first. The stub must drop its two before.
+priv fn iretq(mut stack: Vec<u64>) -> Context {
+    let rip = stack.try_pop() ?? 0
+    let cs = stack.try_pop() ?? 0
+    let rflags = stack.try_pop() ?? 0
+    let rsp = stack.try_pop() ?? 0
+    let ss = stack.try_pop() ?? 0
+    Context { rip, cs, rflags, rsp, ss }
+}
+
+// ── The 8259 interrupt controller ─────────────────────────────────────
+
+// One bit per line: requested, in service, masked.
+priv struct Pic {
+    base: u64
+    requested: u64 = 0
+    in_service: u64 = 0
+    masked: u64 = 0xFF
+}
+
+priv fn Pic.unmask(mut p: Pic, line: u64) { p.masked &= ~(1 << line) }
+
+priv fn Pic.mask(mut p: Pic, line: u64) { p.masked |= 1 << line }
+
+// Raising a line that is already pending changes nothing: one bit cannot
+// count. Events that pile up while a line is masked become one.
+priv fn Pic.raise(mut p: Pic, line: u64) { p.requested |= 1 << line }
+
+// Lower lines win, and one in service holds back itself and all above it.
+priv fn Pic.acknowledge(mut p: Pic) -> Option<u64> {
+    let ready = p.requested & ~p.masked
+    if ready == 0 { return .None }
+    let line = ready.trailing_zeros()
+    if p.in_service != 0 && line >= p.in_service.trailing_zeros() { return .None }
+    p.requested &= ~(1 << line)
+    p.in_service |= 1 << line
+    .Some(p.base + line)
+}
+
+priv fn Pic.end_of_interrupt(mut p: Pic) {
+    // Clears the lowest set bit: the most urgent line in service.
+    if p.in_service != 0 { p.in_service &= p.in_service - 1 }
+}
+
+// ── A fault while delivering a fault ──────────────────────────────────
+
+@derive(Copy, Eq, Show)
+priv enum Outcome { HandleBoth, DoubleFault, Reset }
+
+priv fn contributory(vector: u64) -> bool {
+    match vector {
+        0 | 10 | 11 | 12 | 13 | 21 => true
+        _ => false
+    }
+}
+
+// A virtualization exception, 20, counts as a page fault here.
+priv fn paging(vector: u64) -> bool { vector == PAGE_FAULT || vector == 20 }
+
+// From the table in the Intel manual (volume 3, on interrupt 8).
+priv fn second_fault(first: u64, second: u64) -> Outcome {
+    let serious = contributory(second) || paging(second)
+    if first == DOUBLE_FAULT && serious { return .Reset }
+    if paging(first) && serious { return .DoubleFault }
+    if contributory(first) && contributory(second) { return .DoubleFault }
+    .HandleBoth
+}
+
+// ── Top half and bottom half ──────────────────────────────────────────
+
+// The handler only records the event. The slow part runs later, with
+// interrupts on.
+priv struct Keyboard {
+    queue: std.VecDeque<u8>
+    handled: Vec<u8> = []
+}
+
+priv fn Keyboard.top_half(mut k: Keyboard, scancode: u8) { k.queue.push_back(scancode) }
+
+priv fn Keyboard.bottom_half(mut k: Keyboard) {
+    while k.queue.pop_front() is .Some(code) { k.handled.push(code) }
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // ── Gate bytes ────────────────────────────────────────────────────
+    let gate = Gate { handler: 0xFFFF_8000_1234_5678, ist: 1 }
+    let bytes = gate.encode()
+    assert bytes == [0x78, 0x56, 0x08, 0x00, 0x01, 0x8E, 0x34, 0x12, 0x00, 0x80, 0xFF, 0xFF, 0, 0, 0, 0]
+    assert gate_handler(bytes) == gate.handler
+    // A breakpoint gate that user code may trigger
+    assert (Gate { handler: 0, dpl: 3, trap: true }).encode()[5] == 0xEF
+
+    // ── Error codes ───────────────────────────────────────────────────
+    assert pushes_error_code(PAGE_FAULT) && pushes_error_code(DOUBLE_FAULT)
+    assert !pushes_error_code(DIVIDE_ERROR) && !pushes_error_code(6)
+    let all: Vec<u64> = [v for v in 0..32 if pushes_error_code(v)]
+    assert all == [8, 10, 11, 12, 13, 14, 17, 21, 29, 30]
+    assert describe_page_fault(0) == "not present, read, kernel"
+    assert describe_page_fault(0b111) == "protection, write, user"
+    assert describe_page_fault(0b10100) == "not present, read, user, instruction fetch"
+
+    // ── Frame: every vector leaves the same layout ────────────────────
+    let user = Context { rip: 0x401000, cs: 0x2B, rflags: 0x202, rsp: 0x7FFF_0000, ss: 0x23 }
+    let vectors: Vec<u64> = [DIVIDE_ERROR, PAGE_FAULT, 32]
+    for vector in vectors {
+        let stack: Vec<u64> = []
+        enter(mut stack, user, vector, 6)
+        assert stack.len() == 7
+        assert stack.try_pop() == .Some(vector)
+        let error = stack.try_pop()
+        assert error == .Some(if vector == PAGE_FAULT { 6 } else { 0 })
+        assert iretq(mut stack) == user
+        assert stack.is_empty()
+    }
+    // Forgetting to drop the error code: IRETQ jumps to it.
+    let stack: Vec<u64> = []
+    enter(mut stack, user, PAGE_FAULT, 6)
+    let _ = stack.try_pop()
+    assert iretq(mut stack).rip == 6
+
+    // ── Controller ────────────────────────────────────────────────────
+    let pic = Pic { base: 32 }
+    pic.raise(0)
+    // Everything starts masked, and the request waits.
+    assert pic.acknowledge() == .None
+    pic.unmask(0)
+    pic.unmask(1)
+    pic.unmask(4)
+    assert pic.acknowledge() == .Some(32)
+    // Without an EOI, line 0 cannot interrupt itself, and line 4 stays
+    // blocked behind it.
+    pic.raise(0)
+    assert pic.acknowledge() == .None
+    pic.requested = 0
+    pic.raise(4)
+    assert pic.acknowledge() == .None
+    pic.end_of_interrupt()
+    assert pic.acknowledge() == .Some(36)
+    // A more urgent line interrupts the handler of a less urgent one.
+    pic.raise(1)
+    assert pic.acknowledge() == .Some(33)
+    pic.end_of_interrupt()
+    assert pic.in_service == 1 << 4
+    pic.end_of_interrupt()
+    assert pic.in_service == 0
+
+    // Three ticks while masked arrive as one.
+    pic.mask(0)
+    for _ in 0..3 { pic.raise(0) }
+    pic.unmask(0)
+    assert pic.acknowledge() == .Some(32)
+    pic.end_of_interrupt()
+    assert pic.acknowledge() == .None
+
+    // ── Double and triple faults ──────────────────────────────────────
+    assert second_fault(PAGE_FAULT, PAGE_FAULT) == .DoubleFault
+    assert second_fault(PAGE_FAULT, GENERAL_PROTECTION) == .DoubleFault
+    assert second_fault(GENERAL_PROTECTION, GENERAL_PROTECTION) == .DoubleFault
+    // A page fault while delivering #GP is handled like any other.
+    assert second_fault(GENERAL_PROTECTION, PAGE_FAULT) == .HandleBoth
+    assert second_fault(DOUBLE_FAULT, PAGE_FAULT) == .Reset
+    assert second_fault(DOUBLE_FAULT, 32) == .HandleBoth
+    assert second_fault(20, 21) == .DoubleFault
+
+    // ── Two halves ────────────────────────────────────────────────────
+    let keyboard = Keyboard { queue: std.VecDeque.new() }
+    keyboard.top_half(0x1E)
+    keyboard.top_half(0x30)
+    assert keyboard.handled.is_empty()
+    keyboard.bottom_half()
+    assert keyboard.handled == [0x1E, 0x30]
+
+    std.sys.Stdio.write_out("All interrupt handling examples passed.\n")?
+}

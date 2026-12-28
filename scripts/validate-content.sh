@@ -158,6 +158,14 @@ run_lang() {
         echo "  ✗ $label (exit=$rc)"
         ERRORS+=("$rel (exit=$rc)")
         FAIL=$((FAIL + 1))
+        # On GitHub, also put the end of the output on the run's own page as
+        # an annotation. The full log needs a sign-in; annotations do not.
+        if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+            local tail_text
+            tail_text="$(tail -n 15 "$logfile" | tr -d '\r')"
+            tail_text="${tail_text//'%'/%25}"
+            echo "::error title=$rel (exit=$rc)::${tail_text//$'\n'/%0A}"
+        fi
     fi
     rm -f "$logfile"
 }

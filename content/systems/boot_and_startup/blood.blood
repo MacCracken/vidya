@@ -1,0 +1,259 @@
+// Vidya — Boot and Startup in Blood
+//
+// Early boot is mostly tables with exact bit layouts, and steps with an
+// exact order. This file builds both and checks them as an ordinary program:
+// segment descriptors, a Multiboot header, the switch from real to long
+// mode, the memory map, and a kernel image whose .bss must be zeroed. Port
+// I/O is a service, so the serial driver runs against a fake UART here and
+// would take a layer over the real `in` and `out` instructions in a kernel.
+namespace boot_and_startup
+
+// ── GDT: segment descriptors ──────────────────────────────────────────
+
+// Base and limit are scattered over the 64 bits, a layout kept from the
+// 286. Long mode ignores both for code and data, but not the other bits.
+@derive(Copy)
+priv struct Segment {
+    base: u32 = 0
+    limit: u32 = 0xFFFFF
+    access: u8
+    flags: u8
+}
+
+priv fn Segment.encode(s: Segment) -> u64 {
+    let base = s.base.to_u64()
+    let limit = s.limit.to_u64()
+    let low = limit & 0xFFFF | (base & 0xFF_FFFF) << 16 | s.access.to_u64() << 40
+    let high = (limit >> 16 & 0xF) << 48 | s.flags.to_u64() << 52 | (base >> 24) << 56
+    low | high
+}
+
+// Access: present, DPL, code or data, executable, readable or writable.
+// Flags: 0xA is 4 KiB units with the L bit (64-bit code), 0xC is 4 KiB with
+// D/B. L and D/B may not both be set.
+priv fn code64(dpl: u8) -> Segment { Segment { access: 0x9A | dpl << 5, flags: 0xA } }
+
+priv fn data(dpl: u8) -> Segment { Segment { access: 0x92 | dpl << 5, flags: 0xC } }
+
+// A selector is the entry's byte offset, with the privilege in bits 0-1.
+priv fn selector(index: u16, rpl: u16) -> u16 { index << 3 | rpl }
+
+// ── Multiboot: how a loader recognizes a kernel ───────────────────────
+
+const MULTIBOOT_MAGIC: u32 = 0x1BADB002
+
+// Magic, flags and checksum add up to zero in 32 bits, so the checksum
+// has to wrap.
+@overflow(wrap)
+priv fn multiboot_checksum(flags: u32) -> u32 { 0 - (MULTIBOOT_MAGIC + flags) }
+
+@overflow(wrap)
+priv fn sums_to_zero(a: u32, b: u32, c: u32) -> bool { a + b + c == 0 }
+
+// The header must be 4-byte aligned and lie in the first 8 KiB.
+priv fn find_multiboot(image: [u8]) -> Option<u64> {
+    let end = std.num.min(image.len(), 8192)
+    let at: u64 = 0
+    while at + 12 <= end {
+        let magic = std.bytes.load_u32_le(image, at)
+        let flags = std.bytes.load_u32_le(image, at + 4)
+        let checksum = std.bytes.load_u32_le(image, at + 8)
+        if magic == MULTIBOOT_MAGIC && sums_to_zero(magic, flags, checksum) { return .Some(at) }
+        at += 4
+    }
+    .None
+}
+
+// ── Real, protected, long ─────────────────────────────────────────────
+
+@derive(Copy, Eq, Show)
+priv enum Mode { Real, Protected, Long }
+
+@derive(Copy, Eq, Show)
+priv enum Step { LoadGdt, SetPe, SetPae, LoadCr3, SetLme, SetPg }
+
+@derive(Copy, Eq, Show)
+priv struct Fault { step: Step }
+
+priv struct Cpu { done: Vec<Step> = [] }
+
+priv fn Cpu.has(c: Cpu, step: Step) -> bool { c.done.contains(step) }
+
+priv fn Cpu.mode(c: Cpu) -> Mode {
+    if c.has(.SetPg) && c.has(.SetLme) {
+        .Long
+    } else if c.has(.SetPe) {
+        .Protected
+    } else {
+        .Real
+    }
+}
+
+// The CPU itself enforces the rules about LME: it may not change while
+// paging is on, and paging with LME set needs PAE. Breaking one is a #GP,
+// which resets the machine, as there is no IDT yet. A missing GDT or CR3 is
+// not checked. It shows at the next far jump or fetch, so this model refuses.
+priv fn Cpu.apply(mut c: Cpu, step: Step) fails { Fault } {
+    let ready = match step {
+        .LoadGdt | .SetPae | .LoadCr3 => true
+        .SetPe => c.has(.LoadGdt)
+        .SetLme => !c.has(.SetPg)
+        .SetPg => c.has(.SetPe) && c.has(.LoadCr3) && (!c.has(.SetLme) || c.has(.SetPae))
+    }
+    if !ready { fail Fault { step } }
+    c.done.push(step)
+}
+
+priv fn boot(steps: [Step]) -> Mode fails { Fault } {
+    let cpu = Cpu {}
+    for step in steps { cpu.apply(step)? }
+    cpu.mode()
+}
+
+// ── The memory map ────────────────────────────────────────────────────
+
+@derive(Copy, Eq)
+priv enum Kind { Usable, Reserved }
+
+@derive(Copy)
+priv struct Region {
+    base: u64
+    len: u64
+    kind: Kind
+}
+
+// Whole pages only: round the start up and the end down. A page that is
+// partly reserved is not free.
+priv fn usable_pages(map: [Region]) -> u64 {
+    let pages: u64 = 0
+    for r in map {
+        let first = (r.base + 4095) / 4096
+        let last = (r.base + r.len) / 4096
+        if r.kind == .Usable && last > first { pages += last - first }
+    }
+    pages
+}
+
+// ── Loading a segment, .bss included ──────────────────────────────────
+
+// The file holds fewer bytes than the segment occupies. The rest is .bss,
+// and memory after power-on is not zero.
+priv fn load_segment(mut memory: Vec<u8>, at: u64, file: [u8], mem_size: u64)
+    requires file.len() <= mem_size
+{
+    for i in 0..mem_size { memory[at + i] = if i < file.len() { file[i] } else { 0 } }
+}
+
+// ── Serial output, the first debugging tool ───────────────────────────
+
+const COM1: u16 = 0x3F8
+const LINE_STATUS: u16 = 0x3FD
+const TX_EMPTY: u8 = 0x20
+
+priv service Port {
+    fn out8(port: u16, value: u8)
+    fn in8(port: u16) -> u8
+}
+
+priv service Wire {
+    fn received() -> Vec<u8>
+}
+
+// Like the chip, it drops a byte that arrives before the last one has left,
+// and becomes ready again some time later (here, at the next poll).
+priv layer FakeUart: Port, Wire {
+    let ready: std.cell.Cell<bool> = std.cell.Cell.new(false)
+    let bytes: std.sync.Mutex<Vec<u8>> = std.sync.Mutex.new([])
+    fn out8(port: u16, value: u8) {
+        if port == COM1 && ready.replace(false) { bytes.with { mut v => v.push(value) } }
+    }
+    fn in8(port: u16) -> u8 {
+        if port == LINE_STATUS && ready.replace(true) { TX_EMPTY } else { 0 }
+    }
+    fn received() -> Vec<u8> { bytes.with { mut v => v.clone() } }
+}
+
+priv fn serial_write(text: str) needs { Port } {
+    for i in 0..text.len() {
+        while Port.in8(LINE_STATUS) & TX_EMPTY == 0 {}
+        Port.out8(COM1, text.byte(i))
+    }
+}
+
+priv fn serial_write_blindly(text: str) needs { Port } {
+    for i in 0..text.len() { Port.out8(COM1, text.byte(i)) }
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // ── GDT ───────────────────────────────────────────────────────────
+    assert code64(0).encode() == 0x00AF_9A00_0000_FFFF
+    assert data(0).encode() == 0x00CF_9200_0000_FFFF
+    assert code64(3).encode() == 0x00AF_FA00_0000_FFFF
+    assert data(3).encode() == 0x00CF_F200_0000_FFFF
+    // Base and limit in their pieces
+    let odd = Segment { base: 0x1234_5678, limit: 0xABCDE, access: 0, flags: 0 }
+    assert odd.encode() == 0x120A_0034_5678_BCDE
+    assert selector(1, 0) == 0x08
+    assert selector(4, 3) == 0x23
+
+    // ── Multiboot ─────────────────────────────────────────────────────
+    assert multiboot_checksum(0) == 0xE4524FFE
+    let image = Vec.zeroed_u8(64)
+    image.put_u32_le(16, MULTIBOOT_MAGIC)
+    image.put_u32_le(20, 3)
+    // The magic alone is not enough.
+    assert find_multiboot(image) == .None
+    image.put_u32_le(24, multiboot_checksum(3))
+    assert find_multiboot(image) == .Some(16)
+    assert find_multiboot(image[2..]) == .None
+    // The last place a loader looks, and the first where it does not
+    let long_image = Vec.zeroed_u8(9000)
+    long_image.copy_from_slice(8180, image, 16, 12)
+    assert find_multiboot(long_image) == .Some(8180)
+    let too_far = Vec.zeroed_u8(9000)
+    too_far.copy_from_slice(8184, image, 16, 12)
+    assert find_multiboot(too_far) == .None
+
+    // ── Mode switch ───────────────────────────────────────────────────
+    assert (try boot([])) == .Ok(.Real)
+    assert (try boot([.LoadGdt, .SetPe])) == .Ok(.Protected)
+    assert (try boot([.LoadGdt, .SetPe, .SetPae, .LoadCr3, .SetLme, .SetPg])) == .Ok(.Long)
+    // Paging without LME is still 32-bit.
+    assert (try boot([.LoadGdt, .SetPe, .LoadCr3, .SetPg])) == .Ok(.Protected)
+    assert (try boot([.SetPe])) == .Err(Fault { step: .SetPe })
+    assert (try boot([.LoadGdt, .SetPe, .SetPg])) == .Err(Fault { step: .SetPg })
+    // LME without PAE goes unnoticed until paging is turned on.
+    assert (try boot([.LoadGdt, .SetPe, .LoadCr3, .SetLme])) == .Ok(.Protected)
+    assert (try boot([.LoadGdt, .SetPe, .LoadCr3, .SetLme, .SetPg])) == .Err(Fault { step: .SetPg })
+    assert (try boot([.LoadGdt, .SetPe, .LoadCr3, .SetPg, .SetLme])) == .Err(Fault { step: .SetLme })
+
+    // ── Memory map of a small PC ──────────────────────────────────────
+    let map: Vec<Region> = [
+        Region { base: 0, len: 0x9FC00, kind: .Usable },
+        Region { base: 0x9FC00, len: 0x400, kind: .Reserved },
+        Region { base: 0xF0000, len: 0x10000, kind: .Reserved },
+        Region { base: 0x100000, len: 0x7EE0000, kind: .Usable },
+    ]
+    assert usable_pages(map) == 159 + 32480
+    // Starts and ends in the middle of a page, and holds one whole page.
+    assert usable_pages([Region { base: 100, len: 8192, kind: .Usable }]) == 1
+    assert usable_pages([Region { base: 100, len: 200, kind: .Usable }]) == 0
+
+    // ── .bss ──────────────────────────────────────────────────────────
+    let memory: Vec<u8> = Vec.filled(16, 0xCC)
+    load_segment(mut memory, 4, [1, 2, 3], 8)
+    assert memory[3..12].to_vec() == [0xCC, 1, 2, 3, 0, 0, 0, 0, 0]
+    assert memory[12] == 0xCC
+
+    // ── Serial ────────────────────────────────────────────────────────
+    provide { FakeUart } {
+        serial_write("boot ok")
+        assert std.bytes.eq(Wire.received(), "boot ok")
+    }
+    provide { FakeUart } {
+        serial_write_blindly("boot ok")
+        assert Wire.received().is_empty()
+    }
+
+    std.sys.Stdio.write_out("All boot and startup examples passed.\n")?
+}

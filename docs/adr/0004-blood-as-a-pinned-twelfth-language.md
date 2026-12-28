@@ -40,7 +40,7 @@ Blood is the corpus's twelfth language: `blood.blood`, `Lang.BLOOD`.
   and property tests built in, and a record of how well an AI writes it
   ([the attempt log](../development/blood-authoring/README.md)).
 - **Negative** — `complete` in `vidya stats` and `GET /stats` falls from 80 to
-  the number of topics that have a Blood file (24 on the day of this ADR). Each version move can break
+  the number of topics that have a Blood file (31 on the day of this ADR). Each version move can break
   every Blood file at once. The CI content job downloads another 140 MB, and
   installs clang, which Blood links with.
 - **Neutral** — vyakarana has no Blood grammar, so `vidya code` prints Blood

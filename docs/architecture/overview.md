@@ -11,7 +11,7 @@
 ```
 ┌─────────────────────────────────────────────────┐
 │  Content Layer (content/)                       │
-│  904 files: 80 topics in 14 groups, 12 langs    │
+│  911 files: 80 topics in 14 groups, 12 langs    │
 │  Human-readable, AI-trainable, CI-tested        │
 └─────────────┬───────────────────────────────────┘
               │ load_all() at startup (one-shot)
@@ -34,7 +34,7 @@ each topic is a directory inside a group. Its id is its path,
   `typescript.ts`, `shell.sh`, `zig.zig`, `asm_x86_64.s`,
   `asm_aarch64.s`, `openqasm.qasm`, `cyrius.cyr`, `blood.blood`) — each
   tested by `scripts/validate-content.sh` against its native toolchain.
-  Blood covers `fundamentals`, `languages` and one `systems` topic so far.
+  Blood covers `fundamentals`, `languages` and `systems` so far.
 
 `content/cyrius/` is a group too. Its root holds the Cyrius language
 reference and field-notes corpus (CYML format: TOML header + markdown

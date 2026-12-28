@@ -1,0 +1,304 @@
+// Vidya — Filesystems in Blood
+//
+// A file is an inode: a size, a link count and a list of blocks. Its name
+// lives elsewhere, in a directory that maps names to inode numbers, which is
+// why a file can have two names, or none. This file builds a small file
+// system in memory with those parts, then a journal that survives a crash at
+// any write. Programs reach the real thing through std.sys.Fs, a service
+// that MemFs can stand in for, the way a kernel's VFS hides ext4 or FAT.
+namespace filesystems
+
+const BLOCK_SIZE: u64 = 16
+const BLOCK_COUNT: u64 = 8
+
+@derive(Copy, Eq, Show)
+priv enum FsError { NotFound, Exists, NoSpace, BadDescriptor }
+
+// No name in here. Two counts keep it alive: names, and open descriptors.
+priv struct Inode {
+    links: u64 = 0
+    opens: u64 = 0
+    size: u64 = 0
+    blocks: Vec<u64> = []
+}
+
+// The offset belongs to the open file, not to the inode, so two opens of one
+// file read independently.
+@derive(Copy)
+priv struct OpenFile {
+    inode: u64
+    offset: u64
+}
+
+priv struct Fs {
+    disk: Vec<u8>
+    used: Vec<bool>
+    inodes: Vec<Inode> = []
+    names: Map<str, u64>
+    open: Vec<Option<OpenFile>> = []
+}
+
+priv fn Fs.format() -> Fs {
+    Fs {
+        disk: Vec.zeroed_u8(BLOCK_SIZE * BLOCK_COUNT),
+        used: Vec.filled(BLOCK_COUNT, false),
+        names: Map.new(),
+    }
+}
+
+priv fn Fs.used_blocks(fs: Fs) -> u64 {
+    let n: u64 = 0
+    for u in fs.used { if u { n += 1 } }
+    n
+}
+
+priv fn Fs.take_block(mut fs: Fs) -> Option<u64> {
+    for i in 0..BLOCK_COUNT {
+        if !fs.used[i] {
+            fs.used[i] = true
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+// ── Names ─────────────────────────────────────────────────────────────
+
+priv fn Fs.lookup(fs: Fs, name: str) -> u64 fails { FsError } {
+    let .Some(inode) = fs.names.get_cloned(name) else { fail FsError.NotFound }
+    inode
+}
+
+priv fn Fs.create(mut fs: Fs, name: str) -> u64 fails { FsError } {
+    if fs.names.contains(name) { fail FsError.Exists }
+    fs.inodes.push(Inode { links: 1 })
+    let inode = fs.inodes.len() - 1
+    fs.names.insert(name.clone(), inode)
+    inode
+}
+
+// A second name for the same inode. Neither one is the original.
+priv fn Fs.link(mut fs: Fs, from: str, to: str) fails { FsError } {
+    if fs.names.contains(to) { fail FsError.Exists }
+    let inode = fs.lookup(from)?
+    fs.inodes[inode].links += 1
+    fs.names.insert(to.clone(), inode)
+}
+
+priv fn Fs.unlink(mut fs: Fs, name: str) fails { FsError } {
+    let .Some(inode) = fs.names.remove(name) else { fail FsError.NotFound }
+    fs.inodes[inode].links -= 1
+    fs.release_if_unused(inode)
+}
+
+// One change to one directory: whoever looks up `to` finds the old file or
+// the new one, and never neither.
+priv fn Fs.rename(mut fs: Fs, from: str, to: str) fails { FsError } {
+    let inode = fs.lookup(from)?
+    // Two names of one file, or one name twice: POSIX says to do nothing.
+    if fs.names.get_cloned(to) == .Some(inode) { return }
+    let replaced = fs.names.replace(to.clone(), inode)
+    let _ = fs.names.remove(from)
+    if replaced is .Some(old) {
+        fs.inodes[old].links -= 1
+        fs.release_if_unused(old)
+    }
+}
+
+// The space comes back when the last name and the last descriptor are gone.
+priv fn Fs.release_if_unused(mut fs: Fs, inode: u64) {
+    if fs.inodes[inode].links > 0 || fs.inodes[inode].opens > 0 { return }
+    let blocks = std.mem.take(mut fs.inodes[inode].blocks)
+    for b in blocks { fs.used[b] = false }
+    fs.inodes[inode].size = 0
+}
+
+// ── Descriptors ───────────────────────────────────────────────────────
+
+priv fn Fs.open_file(mut fs: Fs, name: str) -> u64 fails { FsError } {
+    let inode = fs.lookup(name)?
+    fs.inodes[inode].opens += 1
+    fs.open.push(.Some(OpenFile { inode, offset: 0 }))
+    fs.open.len() - 1
+}
+
+priv fn Fs.file(fs: Fs, fd: u64) -> OpenFile fails { FsError } {
+    if fd >= fs.open.len() { fail FsError.BadDescriptor }
+    let .Some(file) = fs.open[fd] else { fail FsError.BadDescriptor }
+    file
+}
+
+priv fn Fs.close(mut fs: Fs, fd: u64) fails { FsError } {
+    let file = fs.file(fd)?
+    fs.open[fd] = .None
+    fs.inodes[file.inode].opens -= 1
+    fs.release_if_unused(file.inode)
+}
+
+// Returns how much was written, which is less than asked when the disk
+// fills up. Only a write that could store nothing fails.
+priv fn Fs.write(mut fs: Fs, fd: u64, bytes: [u8]) -> u64 fails { FsError } {
+    let file = fs.file(fd)?
+    let at = file.offset
+    for b in bytes {
+        let index = at / BLOCK_SIZE
+        if index == fs.inodes[file.inode].blocks.len() {
+            let .Some(fresh) = fs.take_block() else { break }
+            fs.inodes[file.inode].blocks.push(fresh)
+        }
+        let block = fs.inodes[file.inode].blocks[index]
+        fs.disk[block * BLOCK_SIZE + at % BLOCK_SIZE] = b
+        at += 1
+    }
+    if at == file.offset && !bytes.is_empty() { fail FsError.NoSpace }
+    fs.inodes[file.inode].size = std.num.max(fs.inodes[file.inode].size, at)
+    fs.open[fd] = .Some(OpenFile { inode: file.inode, offset: at })
+    at - file.offset
+}
+
+priv fn Fs.read(mut fs: Fs, fd: u64, count: u64) -> Vec<u8> fails { FsError } {
+    let file = fs.file(fd)?
+    let end = std.num.min(file.offset + count, fs.inodes[file.inode].size)
+    let out: Vec<u8> = []
+    for at in file.offset..end {
+        let block = fs.inodes[file.inode].blocks[at / BLOCK_SIZE]
+        out.push(fs.disk[block * BLOCK_SIZE + at % BLOCK_SIZE])
+    }
+    fs.open[fd] = .Some(OpenFile { inode: file.inode, offset: std.num.max(end, file.offset) })
+    out
+}
+
+// ── A journal ─────────────────────────────────────────────────────────
+
+@derive(Copy, Eq, Show)
+priv struct PowerLoss {}
+
+// Two balances that must always add up to 100, on a disk that dies after a
+// given number of writes.
+priv struct Bank {
+    accounts: Vec<u64>
+    journal: Vec<(u64, u64)> = []
+    committed: bool = false
+    writes_left: u64
+}
+
+priv fn Bank.tick(mut b: Bank) fails { PowerLoss } {
+    if b.writes_left == 0 { fail PowerLoss {} }
+    b.writes_left -= 1
+}
+
+priv fn Bank.update_in_place(mut b: Bank, changes: [(u64, u64)]) fails { PowerLoss } {
+    for c in changes {
+        b.tick()?
+        b.accounts[c.0] = c.1
+    }
+}
+
+// Write what will change, then one commit mark, and only then the change.
+priv fn Bank.update_journaled(mut b: Bank, changes: [(u64, u64)]) fails { PowerLoss } {
+    for c in changes {
+        b.tick()?
+        b.journal.push(c)
+    }
+    b.tick()?
+    b.committed = true
+    b.update_in_place(changes)?
+    b.tick()?
+    b.committed = false
+    b.journal.clear()
+}
+
+// After a restart. A committed journal is replayed, which is safe to repeat.
+// One without its mark is thrown away.
+priv fn Bank.recover(mut b: Bank) {
+    if b.committed {
+        for c in b.journal { b.accounts[c.0] = c.1 }
+    }
+    b.committed = false
+    b.journal.clear()
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let passed = try {
+        // ── Write, read, and independent offsets ──────────────────────
+        let fs = Fs.format()
+        let inode = fs.create("a.txt")?
+        let w = fs.open_file("a.txt")?
+        assert fs.write(w, "twenty characters ok")? == 20
+        assert fs.inodes[inode].size == 20 && fs.used_blocks() == 2
+        let r = fs.open_file("a.txt")?
+        assert std.bytes.eq(fs.read(r, 6)?, "twenty")
+        assert std.bytes.eq(fs.read(r, 100)?, " characters ok")
+        assert fs.read(r, 1)?.is_empty()
+        assert (try fs.create("a.txt")) == .Err(.Exists)
+
+        // ── Two names, one file ───────────────────────────────────────
+        fs.link("a.txt", "b.txt")?
+        assert fs.lookup("b.txt")? == inode && fs.inodes[inode].links == 2
+        fs.unlink("a.txt")?
+        assert (try fs.lookup("a.txt")) == .Err(.NotFound)
+        assert fs.used_blocks() == 2
+
+        // ── Unlinked while open: gone by name, still there ────────────
+        fs.unlink("b.txt")?
+        assert fs.used_blocks() == 2
+        assert fs.write(w, "!")? == 1
+        fs.close(w)?
+        assert fs.used_blocks() == 2
+        fs.close(r)?
+        assert fs.used_blocks() == 0
+        assert (try fs.read(r, 1)) == .Err(.BadDescriptor)
+
+        // ── Rename replaces its target ────────────────────────────────
+        let old = fs.create("config")?
+        let fd = fs.open_file("config")?
+        let _ = fs.write(fd, "old")?
+        fs.close(fd)?
+        let new = fs.create("config.tmp")?
+        fs.rename("config.tmp", "config")?
+        assert fs.lookup("config")? == new && new != old
+        assert (try fs.lookup("config.tmp")).is_err()
+        fs.rename("config", "config")?
+        assert fs.lookup("config")? == new
+        assert fs.used_blocks() == 0
+
+        // ── A full disk gives a short write, then a failure ───────────
+        let big = fs.create("big")?
+        let out = fs.open_file("big")?
+        let data: Vec<u8> = Vec.filled(200, 7)
+        assert fs.write(out, data)? == BLOCK_SIZE * BLOCK_COUNT
+        assert (try fs.write(out, data)) == .Err(.NoSpace)
+        assert fs.inodes[big].size == 128
+        true
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("unexpected: $e")
+            false
+        }
+    }
+    assert passed
+
+    // ── Crash at every possible write ─────────────────────────────────
+    let changes: Vec<(u64, u64)> = [(0, 70), (1, 30)]
+    let broken: u64 = 0
+    for writes in 0..3 {
+        let bank = Bank { accounts: [100, 0], writes_left: writes }
+        let _ = try bank.update_in_place(changes)
+        if bank.accounts[0] + bank.accounts[1] != 100 { broken += 1 }
+    }
+    // In place, a crash between the two writes loses 30.
+    assert broken == 1
+
+    let finished: u64 = 0
+    for writes in 0..7 {
+        let bank = Bank { accounts: [100, 0], writes_left: writes }
+        let _ = try bank.update_journaled(changes)
+        bank.recover()
+        assert bank.accounts == [100, 0] || bank.accounts == [70, 30]
+        if bank.accounts[1] == 30 { finished += 1 }
+    }
+    // The commit mark is the third write. From there on, the change holds.
+    assert finished == 4
+
+    std.sys.Stdio.write_out("All filesystem examples passed.\n")?
+}

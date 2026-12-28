@@ -1,0 +1,233 @@
+// Vidya — Kernel Topics in Blood
+//
+// Kernel code meets hardware as numbers with fixed layouts and as registers
+// that act when touched. Blood helps with the first: a struct around a u64
+// keeps a page table entry from being mistaken for an address. For the
+// second, device access is a service here. A driver says so in `needs`, runs
+// against a fake device in a test, and every read and write is a call that
+// the fake can count. Blood's std has no volatile load for real MMIO.
+namespace kernel_topics
+
+// ── Page table entries ────────────────────────────────────────────────
+
+const PRESENT: u64 = 1
+const WRITABLE: u64 = 2
+const USER: u64 = 4
+const NO_EXECUTE: u64 = 0x8000_0000_0000_0000
+const ADDRESS_MASK: u64 = 0x000F_FFFF_FFFF_F000
+
+@derive(Copy, Eq, Show)
+priv struct Entry { raw: u64 }
+
+// An address with other bits set would turn them into flags.
+priv fn Entry.new(address: u64, flags: u64) -> Option<Entry> {
+    if address & ~ADDRESS_MASK != 0 { return .None }
+    .Some(Entry { raw: address | flags })
+}
+
+priv fn Entry.has(e: Entry, flag: u64) -> bool { e.raw & flag != 0 }
+
+// Check present before using the address: the other bits of an absent entry
+// mean whatever the kernel stored there.
+priv fn Entry.address(e: Entry) -> Option<u64> {
+    if e.has(PRESENT) { .Some(e.raw & ADDRESS_MASK) } else { .None }
+}
+
+// The CPU tests U/S and R/W at all four levels, and the strictest one wins.
+priv fn allows(walk: [Entry], flag: u64) -> bool {
+    walk.all { e => e.has(PRESENT) && e.has(flag) }
+}
+
+// ── Virtual addresses ─────────────────────────────────────────────────
+
+// Nine bits per level, top level first, then the offset in the page.
+priv fn split(virtual_address: u64) -> [u64; 5] {
+    [
+        virtual_address >> 39 & 511,
+        virtual_address >> 30 & 511,
+        virtual_address >> 21 & 511,
+        virtual_address >> 12 & 511,
+        virtual_address & 4095,
+    ]
+}
+
+// Bits 48 to 63 must repeat bit 47. >> on a signed integer copies the sign.
+priv fn is_canonical(virtual_address: u64) -> bool {
+    let signed = virtual_address.to_i64()
+    (signed << 16) >> 16 == signed
+}
+
+// ── Device registers ──────────────────────────────────────────────────
+
+const STATUS: u64 = 0x00
+const CONTROL: u64 = 0x04
+const DATA: u64 = 0x08
+
+const RX_READY: u32 = 1
+const TX_DONE: u32 = 2
+
+priv service Mmio {
+    fn read(register: u64) -> u32
+    fn write(register: u64, value: u32)
+}
+
+priv service Device {
+    fn receive(value: u32)
+    fn finish_send()
+    fn accesses() -> u64
+}
+
+// STATUS clears the bits that are written as 1, and reading DATA removes the
+// value. Neither behaves like memory.
+priv layer FakeNic: Mmio, Device {
+    let status: std.cell.Cell<u32> = std.cell.Cell.new(0)
+    let control: std.cell.Cell<u32> = std.cell.Cell.new(0)
+    let count: std.cell.Cell<u64> = std.cell.Cell.new(0)
+    let queue: std.sync.Mutex<std.VecDeque<u32>> = std.sync.Mutex.new(std.VecDeque.new())
+    fn read(register: u64) -> u32 {
+        count.set(count.get() + 1)
+        match register {
+            STATUS => status.get()
+            CONTROL => control.get()
+            DATA => queue.with { mut q => q.pop_front() ?? 0 }
+            _ => 0xFFFF_FFFF
+        }
+    }
+    fn write(register: u64, value: u32) {
+        count.set(count.get() + 1)
+        match register {
+            STATUS => status.set(status.get() & ~value)
+            CONTROL => control.set(value)
+            _ => {}
+        }
+    }
+    fn receive(value: u32) {
+        queue.with { mut q => q.push_back(value) }
+        status.set(status.get() | RX_READY)
+    }
+    fn finish_send() { status.set(status.get() | TX_DONE) }
+    fn accesses() -> u64 { count.get() }
+}
+
+priv fn set_bits(register: u64, bits: u32) needs { Mmio } {
+    Mmio.write(register, Mmio.read(register) | bits)
+}
+
+// The habit from ordinary registers: read, change, write back. Here it
+// writes a 1 to every pending bit and loses the other events.
+priv fn acknowledge_wrong(bit: u32) needs { Mmio } { set_bits(STATUS, bit) }
+
+priv fn acknowledge(bit: u32) needs { Mmio } { Mmio.write(STATUS, bit) }
+
+// ── GDT entries, decoded ──────────────────────────────────────────────
+
+@derive(Copy, Eq, Show)
+priv struct Segment {
+    present: bool
+    dpl: u64
+    executable: bool
+    long_mode: bool
+}
+
+priv fn decode_segment(raw: u64) -> Segment {
+    Segment {
+        present: raw.bit(47),
+        dpl: raw >> 45 & 3,
+        executable: raw.bit(43),
+        long_mode: raw.bit(53),
+    }
+}
+
+// ── ELF: what a loader checks first ───────────────────────────────────
+
+@derive(Copy, Eq, Show)
+priv enum ElfError { Truncated, BadMagic, NotElf64, NotLittleEndian }
+
+@derive(Copy, Eq, Show)
+priv struct ElfHeader {
+    machine: u16
+    entry: u64
+}
+
+// Length first. Each later step may then index without a check of its own.
+priv fn parse_elf(image: [u8]) -> ElfHeader fails { ElfError } {
+    if image.len() < 64 { fail ElfError.Truncated }
+    if !std.bytes.eq(image[..4], b"\x7FELF") { fail ElfError.BadMagic }
+    if image[4] != 2 { fail ElfError.NotElf64 }
+    if image[5] != 1 { fail ElfError.NotLittleEndian }
+    ElfHeader {
+        machine: std.bytes.load_u16_le(image, 18),
+        entry: std.bytes.load_u64_le(image, 24),
+    }
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // ── Page table entries ────────────────────────────────────────────
+    let absent = Entry { raw: 0 }
+    let code = Entry.new(0x1000, PRESENT) ?? absent
+    let data = Entry.new(0x20_0000, PRESENT | WRITABLE | USER | NO_EXECUTE) ?? absent
+    assert code.address() == .Some(0x1000) && !code.has(WRITABLE)
+    assert data.address() == .Some(0x20_0000) && data.has(NO_EXECUTE)
+    assert Entry.new(0x1234, PRESENT) == .None
+    // Swapped out: the address bits are the kernel's own note.
+    assert (Entry { raw: 0xABC000 }).address() == .None
+    assert allows([data, data, data, data], USER)
+    assert !allows([data, code, data, data], USER)
+
+    // ── Virtual addresses ─────────────────────────────────────────────
+    assert split(0x40_0078) == [0, 0, 2, 0, 0x78]
+    assert split(0xFFFF_8000_0000_0000) == [256, 0, 0, 0, 0]
+    assert split(0x0000_7FFF_FFFF_FFFF) == [255, 511, 511, 511, 4095]
+    assert is_canonical(0x0000_7FFF_FFFF_FFFF)
+    assert is_canonical(0xFFFF_8000_0000_0000)
+    assert !is_canonical(0x0000_8000_0000_0000)
+
+    // ── Device registers ──────────────────────────────────────────────
+    provide { FakeNic } {
+        set_bits(CONTROL, 0b01)
+        set_bits(CONTROL, 0b10)
+        assert Mmio.read(CONTROL) == 0b11
+        // Two reads, two writes, and the read above.
+        assert Device.accesses() == 5
+
+        Device.receive(7)
+        Device.receive(8)
+        Device.finish_send()
+        assert Mmio.read(STATUS) == RX_READY | TX_DONE
+        acknowledge(RX_READY)
+        assert Mmio.read(STATUS) == TX_DONE
+        // Reading twice is not the same as reading once.
+        assert Mmio.read(DATA) == 7
+        assert Mmio.read(DATA) == 8
+    }
+    provide { FakeNic } {
+        Device.receive(7)
+        Device.finish_send()
+        acknowledge_wrong(RX_READY)
+        // TX_DONE is gone too, and nobody handled it.
+        assert Mmio.read(STATUS) == 0
+    }
+
+    // ── GDT ───────────────────────────────────────────────────────────
+    let kernel_code = decode_segment(0x00AF_9A00_0000_FFFF)
+    assert kernel_code == Segment { present: true, dpl: 0, executable: true, long_mode: true }
+    let user_data = decode_segment(0x00CF_F200_0000_FFFF)
+    assert user_data == Segment { present: true, dpl: 3, executable: false, long_mode: false }
+    assert !decode_segment(0).present
+
+    // ── ELF ───────────────────────────────────────────────────────────
+    let image = Vec.zeroed_u8(64)
+    image.copy_from_slice(0, b"\x7FELF\x02\x01\x01", 0, 7)
+    image.put_u16_le(18, 62)
+    image.put_u64_le(24, 0x40_1000)
+    assert (try parse_elf(image)) == .Ok(ElfHeader { machine: 62, entry: 0x40_1000 })
+    assert (try parse_elf(image[..63])) == .Err(.Truncated)
+    image[5] = 2
+    assert (try parse_elf(image)) == .Err(.NotLittleEndian)
+    image[4] = 1
+    assert (try parse_elf(image)) == .Err(.NotElf64)
+    image[0] = 0
+    assert (try parse_elf(image)) == .Err(.BadMagic)
+
+    std.sys.Stdio.write_out("All kernel topic examples passed.\n")?
+}

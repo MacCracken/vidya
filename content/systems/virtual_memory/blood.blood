@@ -1,0 +1,248 @@
+// Vidya — Virtual Memory in Blood
+//
+// An MMU turns a virtual address into a physical one by walking four levels
+// of tables, and remembers the answer in the TLB. This file simulates that
+// with real x86-64 entry bits: physical memory is a list of frames, a table
+// is a frame of 512 entries, and an address space is the number of its top
+// table. On it runs what a kernel builds: demand paging, copy-on-write fork,
+// and the TLB flush that fork must not forget.
+namespace virtual_memory
+
+const PRESENT: u64 = 1
+const WRITABLE: u64 = 2
+const HUGE: u64 = 0x80
+// Bits 9 to 11 are ignored by the CPU and free for the kernel.
+const COPY_ON_WRITE: u64 = 0x200
+const ADDRESS_MASK: u64 = 0x000F_FFFF_FFFF_F000
+
+// ── Physical memory ───────────────────────────────────────────────────
+
+// A frame holds 512 words, whether they are page table entries or data.
+// refs counts how many address spaces map a data frame.
+priv struct Memory {
+    frames: Vec<Vec<u64>> = []
+    refs: Vec<u64> = []
+}
+
+priv fn Memory.new_frame(mut m: Memory) -> u64 {
+    m.frames.push(Vec.filled(512, 0))
+    m.refs.push(1)
+    m.frames.len() - 1
+}
+
+// ── The walk ──────────────────────────────────────────────────────────
+
+// Level 3 is the top table (PML4), level 0 the last one (PT).
+priv fn index_at(address: u64, level: u64) -> u64 { address >> (12 + 9 * level) & 511 }
+
+priv fn frame_of(entry: u64) -> u64 { (entry & ADDRESS_MASK) >> 12 }
+
+// Finds the entry for an address, and makes the tables on the way to it.
+priv fn leaf(mut m: Memory, root: u64, address: u64) -> (u64, u64) {
+    let table = root
+    for step in 0..3 {
+        let i = index_at(address, 3 - step)
+        if m.frames[table][i] & PRESENT == 0 {
+            // Entries hold physical addresses. The MMU has no other kind.
+            let fresh = m.new_frame()
+            m.frames[table][i] = fresh << 12 | PRESENT | WRITABLE
+        }
+        table = frame_of(m.frames[table][i])
+    }
+    (table, index_at(address, 0))
+}
+
+// ── An address space ──────────────────────────────────────────────────
+
+@derive(Copy)
+priv struct Region {
+    start: u64
+    end: u64
+    writable: bool
+}
+
+@derive(Copy)
+priv struct Cached {
+    frame: u64
+    writable: bool
+}
+
+@derive(Copy, Eq, Show)
+priv struct SegFault { address: u64 }
+
+priv struct Space {
+    root: u64
+    regions: Vec<Region>
+    resident: Vec<u64> = []
+    tlb: Map<u64, Cached>
+    hits: u64 = 0
+    walks: u64 = 0
+    faults: u64 = 0
+}
+
+// Like mmap: this records the region and maps nothing.
+priv fn Space.new(mut m: Memory, regions: [Region]) -> Space {
+    Space { root: m.new_frame(), regions: regions.to_vec(), tlb: Map.new() }
+}
+
+// Returns the physical address, after whatever work the access needs.
+priv fn Space.access(mut s: Space, mut m: Memory, address: u64, write: bool) -> u64
+    fails { SegFault }
+{
+    let page = address >> 12
+    let offset = address & 4095
+    if s.tlb.get_cloned(page) is .Some(hit) && (hit.writable || !write) {
+        s.hits += 1
+        return hit.frame << 12 | offset
+    }
+    s.walks += 1
+
+    // Is the address one the program may use at all?
+    let .Some(r) = s.regions.find_index({ r => address >= r.start && address < r.end }) else {
+        fail SegFault { address }
+    }
+    if write && !s.regions[r].writable { fail SegFault { address } }
+
+    let (table, i) = leaf(mut m, s.root, address)
+    let entry = m.frames[table][i]
+    if entry & PRESENT == 0 {
+        // Demand paging: the first touch gets a zeroed frame.
+        s.faults += 1
+        s.resident.push(page)
+        entry = m.new_frame() << 12 | PRESENT
+        if s.regions[r].writable { entry |= WRITABLE }
+    } else if write && entry & COPY_ON_WRITE != 0 {
+        s.faults += 1
+        let shared = frame_of(entry)
+        if m.refs[shared] > 1 {
+            let copy = m.new_frame()
+            m.frames[copy] = m.frames[shared].clone()
+            m.refs[shared] -= 1
+            entry = copy << 12 | PRESENT | WRITABLE
+        } else {
+            // The last one to hold it needs no copy.
+            entry = shared << 12 | PRESENT | WRITABLE
+        }
+    }
+    m.frames[table][i] = entry
+    s.tlb.insert(page, Cached { frame: frame_of(entry), writable: entry & WRITABLE != 0 })
+    frame_of(entry) << 12 | offset
+}
+
+priv fn Space.store(mut s: Space, mut m: Memory, address: u64, value: u64) fails { SegFault } {
+    let physical = s.access(mut m, address, true)?
+    m.frames[physical >> 12][(physical & 4095) / 8] = value
+}
+
+priv fn Space.load(mut s: Space, mut m: Memory, address: u64) -> u64 fails { SegFault } {
+    let physical = s.access(mut m, address, false)?
+    m.frames[physical >> 12][(physical & 4095) / 8]
+}
+
+// ── Fork ──────────────────────────────────────────────────────────────
+
+// Copies page tables, not pages. Every writable page becomes read-only in
+// both spaces, and the first write to one makes the copy.
+priv fn Space.fork(mut s: Space, mut m: Memory, flush: bool) -> Space {
+    let child = Space.new(mut m, s.regions)
+    for page in s.resident {
+        let (table, i) = leaf(mut m, s.root, page << 12)
+        let entry = m.frames[table][i]
+        if entry & WRITABLE != 0 { entry = entry & ~WRITABLE | COPY_ON_WRITE }
+        m.frames[table][i] = entry
+        m.refs[frame_of(entry)] += 1
+        let (child_table, j) = leaf(mut m, child.root, page << 12)
+        m.frames[child_table][j] = entry
+        child.resident.push(page)
+    }
+    // The parent's TLB still says these pages are writable.
+    if flush { s.tlb.clear() }
+    child
+}
+
+// ── Huge pages ────────────────────────────────────────────────────────
+
+// One entry in a page directory maps 2 MiB. Its low 21 address bits must be
+// zero, because the CPU takes them from the virtual address.
+priv fn huge_entry(physical: u64) -> Option<u64> {
+    if physical & 0x1F_FFFF != 0 { return .None }
+    .Some(physical | PRESENT | WRITABLE | HUGE)
+}
+
+priv fn entries_for(bytes: u64, page_size: u64) -> u64 { (bytes + page_size - 1) / page_size }
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // ── Splitting an address ──────────────────────────────────────────
+    let parts: Vec<u64> = [index_at(0x40_0078, 3 - i) for i in 0..4]
+    assert parts == [0, 0, 2, 0]
+    assert index_at(0xFFFF_8000_0000_0000, 3) == 256
+
+    let heap = Region { start: 0x40_0000, end: 0x41_0000, writable: true }
+    let code = Region { start: 0x10_0000, end: 0x10_2000, writable: false }
+    let passed = try {
+        // ── Demand paging ─────────────────────────────────────────────
+        let m = Memory {}
+        let s = Space.new(mut m, [heap, code])
+        // 16 pages are promised, and nothing but the top table exists.
+        assert m.frames.len() == 1
+        s.store(mut m, 0x40_0008, 42)?
+        assert s.faults == 1
+        // One data frame and three more tables
+        assert m.frames.len() == 5
+        assert s.load(mut m, 0x40_0008)? == 42
+        // Fresh memory reads as zero.
+        assert s.load(mut m, 0x40_1000)? == 0
+        assert s.faults == 2 && m.frames.len() == 6
+
+        // ── TLB ───────────────────────────────────────────────────────
+        let walks = s.walks
+        let hits = s.hits
+        for i in 0..100 { assert s.load(mut m, 0x40_0000 + i * 8)? == (if i == 1 { 42 } else { 0 }) }
+        assert s.walks == walks && s.hits == hits + 100
+
+        // ── Protection ────────────────────────────────────────────────
+        assert s.load(mut m, 0x10_0000)? == 0
+        assert (try s.store(mut m, 0x10_0000, 1)) == .Err(SegFault { address: 0x10_0000 })
+        assert (try s.load(mut m, 0x41_0000)) == .Err(SegFault { address: 0x41_0000 })
+        assert (try s.load(mut m, 0)) == .Err(SegFault { address: 0 })
+
+        // ── Copy-on-write fork ────────────────────────────────────────
+        let child = s.fork(mut m, true)
+        assert child.load(mut m, 0x40_0008)? == 42
+        // Reading shares: both map the same frame.
+        assert child.access(mut m, 0x40_0008, false)? == s.access(mut m, 0x40_0008, false)?
+        child.store(mut m, 0x40_0008, 7)?
+        assert child.load(mut m, 0x40_0008)? == 7
+        assert s.load(mut m, 0x40_0008)? == 42
+        assert child.access(mut m, 0x40_0008, false)? != s.access(mut m, 0x40_0008, false)?
+        // The parent is now the only one left on the old frame: no copy.
+        let frames = m.frames.len()
+        s.store(mut m, 0x40_0008, 43)?
+        assert m.frames.len() == frames
+        assert child.load(mut m, 0x40_0008)? == 7
+        // A read-only page is shared for good, and still not writable.
+        assert (try child.store(mut m, 0x10_0000, 1)).is_err()
+
+        // ── Fork without the flush ────────────────────────────────────
+        s.store(mut m, 0x40_2000, 1)?
+        let victim = s.fork(mut m, false)
+        // The parent writes through its stale entry, into the shared frame.
+        s.store(mut m, 0x40_2000, 99)?
+        assert victim.load(mut m, 0x40_2000)? == 99
+        true
+    } catch {
+        SegFault { address } => {
+            std.sys.Stdio.eprintln("segmentation fault at $address")
+            false
+        }
+    }
+    assert passed
+
+    // ── Huge pages ────────────────────────────────────────────────────
+    assert huge_entry(0x20_0000) == .Some(0x20_0083)
+    assert huge_entry(0x20_1000) == .None
+    assert entries_for(0x4000_0000, 4096) == 262_144
+    assert entries_for(0x4000_0000, 0x20_0000) == 512
+
+    std.sys.Stdio.write_out("All virtual memory examples passed.\n")?
+}

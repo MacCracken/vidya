@@ -56,11 +56,12 @@ topic: Cyrius reference first, then the others.
 
 ### Blood coverage
 
-56 topics have no `blood.blood`: every group but `fundamentals` and
-`languages`, and `systems` but for `syscalls_and_abi`. That one was written
-first to try C calls, C struct layout and raw bytes, and Blood has all three.
-What it lacks is inline assembly, which none of the 56 uses in C, Rust or Zig.
-So no group is blocked. One group at a time, `systems` next. Log each attempt with `scripts/blood_attempt.py`
+49 topics have no `blood.blood`: every group but `fundamentals`, `languages`
+and `systems`. Blood has C calls, C struct layout and raw bytes
+(`systems/syscalls_and_abi`). What it lacks is inline assembly, which none of
+the 49 uses in C, Rust or Zig, so no group is blocked. One group at a time,
+and read each finished example against its sources: a clean gate said nothing
+about four mistakes in `systems`. Log each attempt with `scripts/blood_attempt.py`
 ([ADR 0004](../adr/0004-blood-as-a-pinned-twelfth-language.md)).
 
 ---

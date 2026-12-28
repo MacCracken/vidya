@@ -1,0 +1,273 @@
+// Vidya — Allocators in Blood
+//
+// Programs in Blood get a bump allocator from the language: slices made
+// inside `provide { std.mem.Arena } { .. }` are freed together at the end of
+// the block. The four allocators here are built by hand to show how they
+// work. Each manages a byte buffer or a range of addresses, and hands out
+// offsets where C would hand out pointers. Running out of memory is an
+// ordinary answer (.None), and a bad free is a failure that names the block.
+namespace allocators
+
+// ── Alignment ─────────────────────────────────────────────────────────
+
+// Rounds up to a multiple of a power of two. For any other number the mask
+// is nonsense, so the contract refuses it.
+priv fn align_up(n: u64, align: u64) -> u64
+    requires align.popcount() == 1
+{
+    (n + align - 1) & ~(align - 1)
+}
+
+// ── Bump: a pointer that only moves forward ───────────────────────────
+
+priv struct Bump {
+    memory: Vec<u8>
+    next: u64 = 0
+}
+
+priv fn Bump.with_capacity(bytes: u64) -> Bump { Bump { memory: Vec.zeroed_u8(bytes) } }
+
+// Align first, then test. The subtraction cannot wrap, and `start + size`
+// could, for a hostile size.
+priv fn Bump.alloc(mut b: Bump, size: u64, align: u64) -> Option<u64> {
+    let start = align_up(b.next, align)
+    if start > b.memory.len() || size > b.memory.len() - start { return .None }
+    b.next = start + size
+    .Some(start)
+}
+
+// The only way to free is to free everything.
+priv fn Bump.reset(mut b: Bump) { b.next = 0 }
+
+// ── Slab: fixed-size slots, with the free list inside them ────────────
+
+const NO_SLOT: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+@derive(Copy, Eq, Show)
+priv struct DoubleFree { slot: u64 }
+
+// A free slot's first 8 bytes hold the number of the next free slot, so the
+// list costs no memory of its own.
+priv struct Slab {
+    memory: Vec<u8>
+    slot_size: u64
+    head: u64
+    live: Vec<bool>
+}
+
+priv fn Slab.new(slot_size: u64, count: u64) -> Slab
+    requires slot_size >= 8 && count >= 1
+{
+    let memory = Vec.zeroed_u8(slot_size * count)
+    for i in 0..count {
+        let next = if i + 1 < count { i + 1 } else { NO_SLOT }
+        memory.put_u64_le(i * slot_size, next)
+    }
+    Slab { memory, slot_size, head: 0, live: Vec.filled(count, false) }
+}
+
+priv fn Slab.alloc(mut s: Slab) -> Option<u64> {
+    if s.head == NO_SLOT { return .None }
+    let slot = s.head
+    s.head = std.bytes.load_u64_le(s.memory, slot * s.slot_size)
+    s.live[slot] = true
+    .Some(slot)
+}
+
+// Last freed, first reused: that slot is the one most likely in the cache.
+priv fn Slab.free(mut s: Slab, slot: u64) fails { DoubleFree } {
+    if !s.live[slot] { fail DoubleFree { slot } }
+    s.live[slot] = false
+    s.memory.put_u64_le(slot * s.slot_size, s.head)
+    s.head = slot
+}
+
+// ── Buddy: power-of-two blocks that split and merge ───────────────────
+
+const MIN_BLOCK: u64 = 4096
+const MAX_ORDER: u64 = 4
+
+@derive(Copy, Eq, Show)
+priv struct NotAllocated { at: u64 }
+
+// free[k] lists the free blocks of MIN_BLOCK << k bytes.
+priv struct Buddy {
+    free: Vec<Vec<u64>>
+    order_of: Map<u64, u64>
+}
+
+priv fn Buddy.new() -> Buddy {
+    let free: Vec<Vec<u64>> = Vec.filled(MAX_ORDER + 1, [])
+    free[MAX_ORDER].push(0)
+    Buddy { free, order_of: Map.new() }
+}
+
+priv fn order_for(size: u64) -> Option<u64> {
+    for order in 0..=MAX_ORDER {
+        if size <= MIN_BLOCK << order { return .Some(order) }
+    }
+    .None
+}
+
+priv fn Buddy.alloc(mut b: Buddy, size: u64) -> Option<u64> {
+    let .Some(want) = order_for(size) else { return .None }
+    let order = want
+    while order < MAX_ORDER && b.free[order].is_empty() { order += 1 }
+    let .Some(at) = b.free[order].try_pop() else { return .None }
+    // Halve it until it fits, and keep each upper half for later.
+    while order > want {
+        order -= 1
+        b.free[order].push(at + (MIN_BLOCK << order))
+    }
+    b.order_of.insert(at, want)
+    .Some(at)
+}
+
+// A block and its buddy differ in one address bit, so XOR finds it. Merging
+// repeats for as long as the buddy is free as well.
+priv fn Buddy.release(mut b: Buddy, at: u64) fails { NotAllocated } {
+    let .Some(order) = b.order_of.remove(at) else { fail NotAllocated { at } }
+    let block = at
+    while order < MAX_ORDER {
+        let buddy = block ^ (MIN_BLOCK << order)
+        let .Some(i) = b.free[order].find_index({ x => x == buddy }) else { break }
+        let _ = b.free[order].swap_remove(i) ?? 0
+        block = std.num.min(block, buddy)
+        order += 1
+    }
+    b.free[order].push(block)
+}
+
+// ── Pool: handles that notice reuse ───────────────────────────────────
+
+// A plain index would silently read whatever moved in after a free. The
+// generation goes up at each removal, so an old handle stops matching.
+@derive(Copy, Eq, Show)
+priv struct Handle {
+    index: u64
+    generation: u64
+}
+
+priv struct Pool {
+    values: Vec<Option<str>> = []
+    generations: Vec<u64> = []
+    spare: Vec<u64> = []
+}
+
+priv fn Pool.insert(mut p: Pool, value: str) -> Handle {
+    if p.spare.try_pop() is .Some(index) {
+        p.values[index] = .Some(value.clone())
+        return Handle { index, generation: p.generations[index] }
+    }
+    p.values.push(.Some(value.clone()))
+    p.generations.push(0)
+    Handle { index: p.values.len() - 1, generation: 0 }
+}
+
+priv fn Pool.get(p: Pool, h: Handle) -> Option<str> {
+    if p.generations[h.index] != h.generation { return .None }
+    p.values[h.index].clone()
+}
+
+priv fn Pool.remove(mut p: Pool, h: Handle) -> Option<str> {
+    if p.generations[h.index] != h.generation { return .None }
+    p.generations[h.index] += 1
+    p.spare.push(h.index)
+    p.values[h.index].take()
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // ── Alignment ─────────────────────────────────────────────────────
+    assert align_up(0, 8) == 0
+    assert align_up(3, 8) == 8
+    assert align_up(8, 8) == 8
+    assert align_up(4097, 4096) == 8192
+
+    // ── Bump ──────────────────────────────────────────────────────────
+    let bump = Bump.with_capacity(64)
+    assert bump.alloc(3, 1) == .Some(0)
+    // Without alignment this would start at 3.
+    assert bump.alloc(8, 8) == .Some(8)
+    assert bump.next == 16
+    assert bump.alloc(49, 1) == .None
+    assert bump.alloc(std.u64.MAX, 1) == .None
+    assert bump.alloc(48, 1) == .Some(16)
+    bump.reset()
+    assert bump.alloc(1, 1) == .Some(0)
+
+    // ── Slab ──────────────────────────────────────────────────────────
+    let slab = Slab.new(32, 8)
+    for i in 0..8 { assert slab.alloc() == .Some(i) }
+    assert slab.alloc() == .None
+    assert (try slab.free(3)).is_ok()
+    assert (try slab.free(1)).is_ok()
+    assert (try slab.free(1)) == .Err(DoubleFree { slot: 1 })
+    assert slab.alloc() == .Some(1)
+    assert slab.alloc() == .Some(3)
+
+    // Why use-after-free is a security bug: the freed slot holds a link.
+    // Writing to it through a stale pointer decides what alloc returns
+    // after next, and here that is slot 6, which is still in use.
+    assert (try slab.free(1)).is_ok()
+    slab.memory.put_u64_le(32, 6)
+    assert slab.alloc() == .Some(1)
+    assert slab.live[6]
+    assert slab.alloc() == .Some(6)
+
+    // ── Buddy: 64 KiB in blocks of 4 to 64 KiB ────────────────────────
+    let buddy = Buddy.new()
+    assert buddy.alloc(5000) == .Some(0)
+    assert buddy.alloc(4096) == .Some(8192)
+    assert buddy.alloc(4096) == .Some(12288)
+    assert buddy.alloc(65536) == .None
+    // 5000 bytes took 8192: the rest of the block is wasted.
+    assert order_for(5000) == .Some(1)
+    assert order_for(65537) == .None
+    assert (try buddy.release(8192)).is_ok()
+    // Its buddy is still in use, so there is nothing to merge with yet.
+    assert buddy.free[0] == [8192]
+    assert (try buddy.release(12288)).is_ok()
+    assert (try buddy.release(0)).is_ok()
+    // Everything merged back into one block.
+    assert buddy.free[MAX_ORDER] == [0]
+    assert buddy.free[0].is_empty()
+    assert (try buddy.release(0)) == .Err(NotAllocated { at: 0 })
+
+    // ── Pool ──────────────────────────────────────────────────────────
+    let pool = Pool {}
+    let a = pool.insert("a")
+    let b = pool.insert("b")
+    assert pool.get(a) == .Some("a")
+    assert pool.remove(a) == .Some("a")
+    let c = pool.insert("c")
+    // c took over a's slot, and the old handle does not reach it.
+    assert c.index == a.index && c != a
+    assert pool.get(a) == .None
+    assert pool.remove(a) == .None
+    assert pool.get(b) == .Some("b") && pool.get(c) == .Some("c")
+
+    std.sys.Stdio.write_out("All allocator examples passed.\n")?
+}
+
+test "buddy blocks never overlap, and all of them merge back" (seed: u64, mut random: std.Tape) {
+    let buddy = Buddy.new()
+    let held: Vec<(u64, u64)> = []
+    for _ in 0..40 {
+        if held.is_empty() || random.bool() {
+            let size = 1 + random.pick(20_000)
+            if buddy.alloc(size) is .Some(at) { held.push((at, size)) }
+        } else {
+            let (at, _) = held.swap_remove(random.pick(held.len()))?
+            buddy.release(at)?
+        }
+        for i in 0..held.len() {
+            for j in 0..i {
+                let (x, n) = held[i]
+                let (y, m) = held[j]
+                assert x + n <= y || y + m <= x
+            }
+        }
+    }
+    for h in held { buddy.release(h.0)? }
+    assert buddy.free[MAX_ORDER] == [0]
+}

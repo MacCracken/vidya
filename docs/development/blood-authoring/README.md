@@ -10,21 +10,25 @@ Use it for every compile of an example, the first draft included.
 
 ## Blood 0.0.25 (2026-12-28, Claude Opus 5.6)
 
-[`0.0.25.jsonl`](0.0.25.jsonl): 24 topics, 64 attempts.
+[`0.0.25.jsonl`](0.0.25.jsonl): 31 topics, 79 attempts.
 
 | | `fundamentals` | `languages` | `systems` | All |
 |---|---|---|---|---|
-| Topics | 14 | 9 | 1 | 24 |
-| First draft compiled (`blood check`) | 10 | 2 | 0 | 12 |
-| First draft passed the whole gate | 4 | 2 | 0 | 6 |
-| Attempts until every topic passed | 28 | 21 | 2 | 51 |
+| Topics | 14 | 9 | 8 | 31 |
+| First draft compiled (`blood check`) | 10 | 2 | 7 | 19 |
+| First draft passed the whole gate | 4 | 2 | 7 | 13 |
+| Attempts until every topic passed | 28 | 21 | 9 | 58 |
 | Most attempts for one topic | 3 | 4 | 2 | 4 |
-| Revisions after passing | 2 | 8 | 3 | 13 |
+| Revisions after passing | 2 | 8 | 11 | 21 |
 
 `fundamentals` uses Blood the way its manual does. `languages` asks what its
 type system can and cannot express, and that is where the guesses were wrong.
-`systems` is one topic, `syscalls_and_abi`, chosen to try C calls, C struct
-layout and raw bytes together.
+In `systems`, `syscalls_and_abi` came first and alone, to try C calls, C struct
+layout and raw bytes together. The other seven, drafted as one batch, all
+passed at once. Two things differ from the earlier batches: 24 topics' worth of
+errors were in context by then, and these seven are mostly integers, structs
+and vectors, which ask little of the borrow checker. The log cannot say how
+much each of the two did.
 
 | Topic | First draft compiled | Passed on attempt | What stopped the others |
 |---|---|---|---|
@@ -52,6 +56,7 @@ layout and raw bytes together.
 | module_systems | **no** | 4 | `unsupported_type`; `view_escapes`; no program to run |
 | trait_and_typeclass_systems | **no** | 4 | `unbound_name`; `trait_call`; lint `unsafe_text_push_byte` |
 | syscalls_and_abi | **no** | 2 | `extern_signature`, twice |
+| allocators, boot_and_startup, filesystems, interrupt_handling, kernel_topics, process_and_scheduling, virtual_memory | yes, all seven | 1 | |
 
 ### What the errors were
 
@@ -71,16 +76,22 @@ layout and raw bytes together.
 - **A slice after C's `...`.** Each variadic value is one register, and a slice
   is a pointer and a length, so the two are passed separately.
 - **A function that does not exist**, `std.num.to_hex`. It was the only
-  invented name in 24 drafts; signatures were searched for before each batch.
+  invented name in 31 drafts; signatures were searched for before each batch.
 - **Tests that prove nothing.** Four property tests in three files asserted
   only inside a branch that a run could skip. Lint found every one.
 
 ### Passing is not the same as being right
 
-- **Planted bugs.** Of 85 bugs planted in finished examples, 13 got through. One
-  changes nothing for any valid input. The other twelve were gaps in the
+- **Mistakes that a clean first pass hid.** Four of the seven `systems` drafts
+  that passed at once were wrong, and only reading them against their sources
+  showed it. Renaming a file to its own name deleted it. The boot model refused
+  a mode switch one step before the CPU would. The double-fault table lacked
+  two newer exceptions. And two early returns in a `main` could have ended the
+  program, successfully, with nothing checked.
+- **Planted bugs.** Of 121 bugs planted in finished examples, 17 got through. One
+  changes nothing for any valid input. The other sixteen were gaps in the
   examples' own checks, mostly a rule tested from one side only, and are fixed.
-  Four of the 13 were in topics that had passed on their first attempt.
+  Eight of the 17 were in topics that had passed on their first attempt.
 - **A hollow assertion.** `syscalls_and_abi` passed while comparing 0 with
   0 + 0: it read malloc's totals before anything had used malloc. Asking for a
   total above zero showed it.
@@ -110,7 +121,8 @@ layout and raw bytes together.
   `systems` draft, tried how a manifest admits a C call, and showed that `main`
   has to `provide` an `extern service` itself.
 - **The topics are not independent.** They were drafted in batches of five,
-  nine and nine, so each batch had seen the errors of the one before.
+  nine, nine, one and seven, so each batch had seen the errors of the ones
+  before.
 - **The gate changed once.** Until attempt 2 of `iterators`, lint advice failed
   it too. The two attempts that only advice stopped carry
   `"stopped_by_advice_only": true`. Under the final rule, one more first draft
@@ -120,7 +132,7 @@ layout and raw bytes together.
   attempt 1 and `pattern_matching` attempt 1. Outputs are as printed.
 - **One line was removed.** The first run of `syscalls_and_abi` stopped in the
   checker's own reading of the `@ffi` line, before Blood saw the file.
-- 24 topics, one model, one run each.
+- 31 topics, one model, one run each.
 
 ## Fields
 
