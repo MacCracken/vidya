@@ -12,7 +12,12 @@
 #   blood check   types and ownership of every definition, tests included
 #   blood lint    no errors or warnings (the role gofmt and vet play for Go)
 #   blood test    runs the `test` blocks, when the file has any
-#   blood run     runs main()
+#   blood run     runs the main() of the file's first namespace
+#
+# Calling C takes permission in the package's manifest. An example asks for it
+# with the symbols it uses, on a line of its own:
+#   // @ffi getpid syscall
+# Without that line the package gets none, and a C call does not compile.
 #
 # Blood is pre-alpha and promises no compatibility before 1.0, so the corpus
 # targets one exact release. This line is the only place that names it: the
@@ -31,8 +36,21 @@ trap 'rm -rf "$work"' EXIT
 
 name="$(basename "$1")"
 cp "$1" "$work/$name"
-printf 'Package { name: "vidya_example" }\n' > "$work/package.blood"
 cd "$work"
+
+# These words go into the manifest, so the whole line must be C identifiers.
+symbols="$(sed -nE 's|^// @ffi(( [A-Za-z0-9_]+)+)$|\1|p' "$name")"
+ffi=""
+if [[ -n "$symbols" ]]; then
+    # shellcheck disable=SC2086  # split into words on purpose
+    ffi=", ffi: Ffi { symbols: [$(printf '"%s", ' $symbols)] }"
+fi
+printf 'Package { name: "vidya_example"%s }\n' "$ffi" > package.blood
+entry="$(sed -n 's/^namespace \([A-Za-z0-9_.]*\).*/\1/p' "$name" | head -1)"
+if [[ -z "$entry" ]]; then
+    echo "$name has no namespace line"
+    exit 1
+fi
 
 # --frozen: no network, no version download. --db: the package's store lives
 # and dies with $work instead of piling up in the user's cache, one per run.
@@ -62,4 +80,5 @@ fi
 if grep -qE '^test[[:space:]]*"' "$name"; then
     blood_q test
 fi
-blood --frozen run "$name"
+# By name, not by file: `blood run FILE` ignores package.blood and its ffi.
+blood --frozen --db "$work/.store" run "$entry.main"

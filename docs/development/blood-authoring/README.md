@@ -10,19 +10,21 @@ Use it for every compile of an example, the first draft included.
 
 ## Blood 0.0.25 (2026-12-28, Claude Opus 5.6)
 
-[`0.0.25.jsonl`](0.0.25.jsonl): 23 topics, 59 attempts.
+[`0.0.25.jsonl`](0.0.25.jsonl): 24 topics, 64 attempts.
 
-| | `fundamentals` | `languages` | Both |
-|---|---|---|---|
-| Topics | 14 | 9 | 23 |
-| First draft compiled (`blood check`) | 10 | 2 | 12 |
-| First draft passed the whole gate | 4 | 2 | 6 |
-| Attempts until every topic passed | 28 | 21 | 49 |
-| Most attempts for one topic | 3 | 4 | 4 |
-| Revisions after passing | 2 | 8 | 10 |
+| | `fundamentals` | `languages` | `systems` | All |
+|---|---|---|---|---|
+| Topics | 14 | 9 | 1 | 24 |
+| First draft compiled (`blood check`) | 10 | 2 | 0 | 12 |
+| First draft passed the whole gate | 4 | 2 | 0 | 6 |
+| Attempts until every topic passed | 28 | 21 | 2 | 51 |
+| Most attempts for one topic | 3 | 4 | 2 | 4 |
+| Revisions after passing | 2 | 8 | 3 | 13 |
 
 `fundamentals` uses Blood the way its manual does. `languages` asks what its
 type system can and cannot express, and that is where the guesses were wrong.
+`systems` is one topic, `syscalls_and_abi`, chosen to try C calls, C struct
+layout and raw bytes together.
 
 | Topic | First draft compiled | Passed on attempt | What stopped the others |
 |---|---|---|---|
@@ -49,6 +51,7 @@ type system can and cannot express, and that is where the guesses were wrong.
 | pattern_matching | **no** | 3 | unsupported `ownership`, twice |
 | module_systems | **no** | 4 | `unsupported_type`; `view_escapes`; no program to run |
 | trait_and_typeclass_systems | **no** | 4 | `unbound_name`; `trait_call`; lint `unsafe_text_push_byte` |
+| syscalls_and_abi | **no** | 2 | `extern_signature`, twice |
 
 ### What the errors were
 
@@ -65,17 +68,22 @@ type system can and cannot express, and that is where the guesses were wrong.
   takes too, so the close belongs in a `defer`.
 - **Struct literals in a `for` header** do not parse. Bind the value first.
 - **`blood run` starts the first namespace's `main`**, whatever the others hold.
+- **A slice after C's `...`.** Each variadic value is one register, and a slice
+  is a pointer and a length, so the two are passed separately.
 - **A function that does not exist**, `std.num.to_hex`. It was the only
-  invented name in 23 drafts; signatures were searched for before each batch.
+  invented name in 24 drafts; signatures were searched for before each batch.
 - **Tests that prove nothing.** Four property tests in three files asserted
   only inside a branch that a run could skip. Lint found every one.
 
 ### Passing is not the same as being right
 
-- **Planted bugs.** Of 64 bugs planted in finished examples, 9 got through. One
-  changes nothing for any valid input. The other eight were gaps in the
+- **Planted bugs.** Of 85 bugs planted in finished examples, 13 got through. One
+  changes nothing for any valid input. The other twelve were gaps in the
   examples' own checks, mostly a rule tested from one side only, and are fixed.
-  Four of the nine were in topics that had passed on their first attempt.
+  Four of the 13 were in topics that had passed on their first attempt.
+- **A hollow assertion.** `syscalls_and_abi` passed while comparing 0 with
+  0 + 0: it read malloc's totals before anything had used malloc. Asking for a
+  total above zero showed it.
 - **False comments.** The gate cannot read prose. Trying 23 claims from the
   `languages` comments as small programs found three false ones: that a
   function without `needs` cannot observe anything outside, that a constant
@@ -92,12 +100,15 @@ type system can and cannot express, and that is where the guesses were wrong.
   Before `languages` it added the `language`, `ownership`, `packages` and
   `traps` guides. It searched `std.sig` before each batch. Forking tasks,
   layers with state, and writing a deriver were looked up in Blood's own
-  source, so `macro_systems` had a working deriver to follow. This measures
+  source, so `macro_systems` had a working deriver to follow. Before `systems` it added
+  the `ffi` and `bytes` guides. This measures
   writing Blood with its manual open, not from memory.
 - **The first compiles are not in the log.** Small probe files came before
   the corpus, to learn how `blood run` behaves. The first ones were meant to
   pass, and failed with `untyped_literal` and `service_wiring`. Another probe,
-  between attempts, printed the values behind the two false assertions.
+  between attempts, printed the values behind the two false assertions. One more, before the
+  `systems` draft, tried how a manifest admits a C call, and showed that `main`
+  has to `provide` an `extern service` itself.
 - **The topics are not independent.** They were drafted in batches of five,
   nine and nine, so each batch had seen the errors of the one before.
 - **The gate changed once.** Until attempt 2 of `iterators`, lint advice failed
@@ -107,7 +118,9 @@ type system can and cannot express, and that is where the guesses were wrong.
 - **Some fields were corrected.** The recorder first logged `tracing` attempt 1
   as stopped at `lint` (it was `run`), and missed the code of `iterators`
   attempt 1 and `pattern_matching` attempt 1. Outputs are as printed.
-- 23 topics, one model, one run each.
+- **One line was removed.** The first run of `syscalls_and_abi` stopped in the
+  checker's own reading of the `@ffi` line, before Blood saw the file.
+- 24 topics, one model, one run each.
 
 ## Fields
 

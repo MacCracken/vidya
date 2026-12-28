@@ -194,6 +194,9 @@ fn main() { }
   The script runs `blood check` and `blood test` as well, so both are safe to
   use. Put the checks a reader should see in `main()`, and use `test` blocks
   for property tests and for swapping services.
+- To call C, name every symbol on a line of its own, `// @ffi getpid syscall`,
+  outside the header comment. The checker puts them in the package's manifest,
+  and a C function that is not listed does not compile. Only libc is linked.
 - Lint errors and warnings fail the gate. Advice is printed only: do not add
   `@derive(Copy)` to an iterator or a timer to silence `unmarked_copy`.
 - Start with `namespace <topic>` under the header comment, and mark helpers

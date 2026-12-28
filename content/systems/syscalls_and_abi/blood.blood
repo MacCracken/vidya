@@ -1,0 +1,287 @@
+// Vidya — Syscalls and ABI in Blood
+//
+// Blood has no inline assembly, so the SYSCALL instruction is out of reach:
+// libc's syscall() issues it here. An `extern service` declares C functions
+// with their types, and the compiler applies the C ABI to every call. C
+// access is a capability. The package lists each symbol it may use (the
+// @ffi line below), and a function that calls C says so in `needs`.
+// @repr(C) gives a struct the layout C expects. For x86-64 Linux with glibc.
+
+// @ffi getpid syscall clock_gettime pipe read write close lldiv mallinfo2 snprintf
+namespace syscalls_and_abi
+
+// ── Syscall numbers: a stable ABI, and a different one per CPU ────────
+
+const NR_WRITE: i64 = 1
+const NR_GETPID: i64 = 39
+const NR_CLOCK_GETTIME: i64 = 228
+
+const CLOCK_MONOTONIC: i32 = 1
+
+// A compiler can keep x86-64 numbers internally and translate on output.
+// AArch64 Linux has no open(2) at all, only openat.
+priv fn aarch64_number(x86_64: i64) -> Option<i64> {
+    match x86_64 {
+        0 => .Some(63)
+        1 => .Some(64)
+        3 => .Some(57)
+        9 => .Some(222)
+        39 => .Some(172)
+        60 => .Some(93)
+        _ => .None
+    }
+}
+
+// ── What the kernel returns ───────────────────────────────────────────
+
+// One register carries both answers: -4095 to -1 is a negated errno, and
+// anything else is the result. A mapped address can look negative too, so
+// `raw < 0` alone is the wrong test.
+priv fn decode(raw: i64) -> i64 fails { std.os.Errno } {
+    if raw < 0 && raw >= -4095 { fail std.os.Errno { code: (-raw).to_i32() } }
+    raw
+}
+
+// ── Structs with C layout ─────────────────────────────────────────────
+
+@repr(C)
+@derive(Copy)
+priv struct Timespec {
+    sec: i64 = 0
+    nsec: i64 = 0
+}
+
+priv fn Timespec.to_ns(t: Timespec) -> i64 { t.sec * 1_000_000_000 + t.nsec }
+
+// 16 bytes: comes back in two registers, RAX and RDX.
+@repr(C)
+@derive(Copy)
+priv struct LongDiv {
+    quot: i64
+    rem: i64
+}
+
+// 80 bytes: too big for registers. The caller passes a hidden pointer to
+// the space for it in RDI, and every other argument moves up by one.
+@repr(C)
+priv struct MallInfo {
+    arena: u64
+    ordblks: u64
+    smblks: u64
+    hblks: u64
+    hblkhd: u64
+    usmblks: u64
+    fsmblks: u64
+    uordblks: u64
+    fordblks: u64
+    keepcost: u64
+}
+
+// The order of fields decides the padding: 1 + 7 + 8 + 1 + 7 bytes here.
+@repr(C)
+@derive(Copy)
+priv struct Padded {
+    tag: u8
+    value: u64
+    flag: u8
+}
+
+// The same fields, largest first: 8 + 1 + 1 + 6.
+@repr(C)
+@derive(Copy)
+priv struct Reordered {
+    value: u64
+    tag: u8
+    flag: u8
+}
+
+// Without @repr(C) the compiler picks the order itself, and packs this one
+// as tightly. Passing it to C would be a bug.
+@derive(Copy)
+priv struct Unordered {
+    tag: u8
+    value: u64
+    flag: u8
+}
+
+// ── The C functions ───────────────────────────────────────────────────
+
+// `fails { std.os.Errno }` turns a negative result into a failure that
+// holds errno. A slice becomes a pointer and a length, `mut` a pointer to
+// write through, and `...` marks where C's variadic arguments begin. After
+// it each value is one register, so a slice is refused there: @ptr passes
+// the pointer alone, and the length is spelled out. One symbol can be
+// declared several times with different arguments.
+priv extern service Sys {
+    fn getpid() -> i32 = "getpid"
+    // Declared variadic because C declares it so, though getpid ignores the 0.
+    fn syscall1(nr: i64, ...arg: i64) -> i64 fails { std.os.Errno } = "syscall"
+    fn syscall_write(nr: i64, ...fd: i64, @ptr buf: [u8], len: u64) -> i64
+        fails { std.os.Errno } = "syscall"
+    fn syscall_clock(nr: i64, ...clock: i64, mut ts: Timespec) -> i64 fails { std.os.Errno } = "syscall"
+    fn clock_gettime(clock: i32, mut ts: Timespec) -> i32 fails { std.os.Errno } = "clock_gettime"
+    fn pipe(@ptr mut fds: [i32]) -> i32 fails { std.os.Errno } = "pipe"
+    fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "read"
+    fn write(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno } = "write"
+    fn close(fd: i32) -> i32 fails { std.os.Errno } = "close"
+    fn lldiv(numerator: i64, denominator: i64) -> LongDiv = "lldiv"
+    fn mallinfo2() -> MallInfo = "mallinfo2"
+    fn format(mut buf: [u8], fmt: std.ffi.CStr, ...n: i32, x: f64) -> i32 = "snprintf"
+}
+
+// ── The calling convention, as a compiler sees it ─────────────────────
+
+const CALL_REGS: [str; 6] = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"]
+
+// The fourth differs: SYSCALL itself overwrites rcx (with the return
+// address) and r11 (with the flags).
+const SYSCALL_REGS: [str; 6] = ["rdi", "rsi", "rdx", "r10", "r8", "r9"]
+
+@derive(Copy)
+priv enum Arg { Int, Float }
+
+// System V AMD64: integers and floats are counted separately, and what does
+// not fit goes on the stack, 8 bytes each.
+priv fn place_args(args: [Arg], big_return: bool) -> Vec<str> {
+    let ints: u64 = if big_return { 1 } else { 0 }
+    let floats: u64 = 0
+    let stacked: u64 = 0
+    let places: Vec<str> = []
+    for arg in args {
+        match arg {
+            .Int if ints < 6 => {
+                places.push(CALL_REGS[ints].clone())
+                ints += 1
+            }
+            .Float if floats < 8 => {
+                places.push("xmm$floats")
+                floats += 1
+            }
+            _ => {
+                places.push("stack+${stacked * 8}")
+                stacked += 1
+            }
+        }
+    }
+    places
+}
+
+// RSP must be a multiple of 16 at each CALL. CALL then pushes 8 bytes, so a
+// function starts 8 off, and its pushes and locals have to make that good.
+priv fn frame_size(pushes: u64, locals: u64) -> u64 {
+    let used = 8 + pushes * 8 + locals
+    locals + (16 - used % 16) % 16
+}
+
+// ── Using the kernel ──────────────────────────────────────────────────
+
+priv fn pipe_round_trip() needs { Sys } fails { std.os.Errno } {
+    let fds: [i32; 2] = [0, 0]
+    let _ = Sys.pipe(mut fds)?
+    defer {
+        let _ = Sys.close(fds[0]) ?? 0
+        let _ = Sys.close(fds[1]) ?? 0
+    }
+
+    // write(2) by number, then by its libc wrapper.
+    assert Sys.syscall_write(NR_WRITE, fds[1].to_i64(), b"hello", 5)? == 5
+    let buf: [u8; 16] = [0; 16]
+    // A read returns what is there, which can be less than the buffer.
+    assert Sys.read(fds[0], mut buf)? == 5
+    assert std.bytes.eq(buf[..5], b"hello")
+
+    // Integers go out in memory order: x86-64 stores the low byte first.
+    let wire: Vec<u8> = []
+    wire.push_u32_le(0x11223344)
+    assert Sys.write(fds[1], wire)? == 4
+    assert Sys.read(fds[0], mut buf)? == 4
+    assert buf[0] == 0x44 && buf[3] == 0x11
+}
+
+priv fn use_libc() needs { Sys } fails { std.os.Errno } {
+    // The wrapper and the bare syscall agree.
+    assert Sys.syscall1(NR_GETPID, 0)? == Sys.getpid().to_i64()
+
+    // A bad descriptor: the kernel says -9, libc says -1 with errno 9, and
+    // here it is a failure that cannot be ignored.
+    let bad = try Sys.syscall_write(NR_WRITE, 999, b"x", 1)
+    assert bad is .Err(e) && e.code == std.os.EBADF && e.name() == "EBADF"
+
+    // A struct filled in by C. libc answers from the vDSO, without entering
+    // the kernel, and syscall() does enter it. They read the same clock.
+    let first = Timespec {}
+    let second = Timespec {}
+    let _ = Sys.clock_gettime(CLOCK_MONOTONIC, mut first)?
+    let _ = Sys.syscall_clock(NR_CLOCK_GETTIME, 1, mut second)?
+    assert first.to_ns() > 0
+    assert second.to_ns() >= first.to_ns()
+
+    // Structs returned in registers, and through the hidden pointer.
+    let d = Sys.lldiv(-17, 5)
+    assert d.quot == -3 && d.rem == -2
+    // A live allocation, so that malloc has something to report.
+    let block: Vec<u64> = Vec.filled(1000, 1)
+    let info = Sys.mallinfo2()
+    assert block.len() == 1000 && info.uordblks >= 8000
+    assert info.arena == info.uordblks + info.fordblks
+
+    // Variadic: AL has to say how many vector registers are in use. The
+    // compiler sets it, because it knows this call is variadic.
+    let text: [u8; 32] = [0; 32]
+    assert Sys.format(mut text, c"%d %.2f", 42, 2.5) == 7
+    assert std.bytes.eq(text[..7], b"42 2.50")
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // ── Calls into C ──────────────────────────────────────────────────
+    let code = try {
+        provide { Sys } {
+            use_libc()?
+            pipe_round_trip()?
+        }
+        0
+    } catch {
+        std.os.Errno { code } => code
+    }
+    assert code == 0
+
+    // ── Kernel return values ──────────────────────────────────────────
+    assert (decode(42) ?? -1) == 42
+    assert (try decode(-13)) is .Err(e) && e.name() == "EACCES"
+    assert (try decode(-4095)).is_err()
+    assert (try decode(-4096)).is_ok()
+
+    // ── Numbers differ between CPUs ───────────────────────────────────
+    let known: Vec<(i64, i64)> = [(0, 63), (1, 64), (3, 57), (9, 222), (39, 172), (60, 93)]
+    for k in known { assert aarch64_number(k.0) == .Some(k.1) }
+    assert aarch64_number(2) == .None
+
+    // ── Layout ────────────────────────────────────────────────────────
+    assert std.mem.size_of<Timespec>() == 16
+    assert (Timespec { sec: 2, nsec: 5 }).to_ns() == 2_000_000_005
+    assert std.mem.size_of<LongDiv>() == 16
+    assert std.mem.size_of<MallInfo>() == 80
+    assert std.mem.size_of<Padded>() == 24
+    assert std.mem.size_of<Reordered>() == 16
+    assert std.mem.size_of<Unordered>() == 16
+    assert std.mem.align_of<Padded>() == 8
+
+    // ── Argument registers ────────────────────────────────────────────
+    assert place_args([.Int, .Int, .Int, .Int], false) == ["rdi", "rsi", "rdx", "rcx"]
+    assert place_args([.Int, .Float, .Int], false) == ["rdi", "xmm0", "rsi"]
+    // Nine floats: xmm0 to xmm7, then the stack.
+    let nine = place_args([.Float, .Float, .Float, .Float, .Float, .Float, .Float, .Float, .Float], false)
+    assert nine[1] == "xmm1" && nine[7] == "xmm7" && nine[8] == "stack+0"
+    // The hidden pointer takes rdi.
+    assert place_args([.Int], true) == ["rsi"]
+    let eight = place_args([.Int, .Int, .Int, .Int, .Int, .Int, .Int, .Int], false)
+    assert eight[5] == "r9" && eight[6] == "stack+0" && eight[7] == "stack+8"
+    for i in 0..6 { assert (CALL_REGS[i] == SYSCALL_REGS[i]) == (i != 3) }
+
+    // ── Stack alignment ───────────────────────────────────────────────
+    assert frame_size(0, 0) == 8
+    assert frame_size(1, 0) == 0
+    assert frame_size(1, 20) == 32
+
+    std.sys.Stdio.write_out("All syscall and ABI examples passed.\n")?
+}

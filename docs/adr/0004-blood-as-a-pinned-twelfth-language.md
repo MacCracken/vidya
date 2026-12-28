@@ -27,6 +27,10 @@ Blood is the corpus's twelfth language: `blood.blood`, `Lang.BLOOD`.
 - **One checker for both validators.** `scripts/blood_check.sh` runs `blood
   check`, `lint`, `test` and `run` in a throwaway package. `blood run` alone
   is not a gate: it exits 0 on a file whose unreached code does not type-check.
+- **C access is asked for in the file.** Blood grants C symbols in a package
+  manifest, which a lone example does not have. An example names them on a
+  `// @ffi` line, the checker writes the manifest, and any other symbol is
+  refused.
 - **Coverage arrives by group**, `fundamentals` first. `vidya gaps` reports
   the rest.
 
@@ -36,7 +40,7 @@ Blood is the corpus's twelfth language: `blood.blood`, `Lang.BLOOD`.
   and property tests built in, and a record of how well an AI writes it
   ([the attempt log](../development/blood-authoring/README.md)).
 - **Negative** — `complete` in `vidya stats` and `GET /stats` falls from 80 to
-  the number of topics that have a Blood file (23 on the day of this ADR). Each version move can break
+  the number of topics that have a Blood file (24 on the day of this ADR). Each version move can break
   every Blood file at once. The CI content job downloads another 140 MB, and
   installs clang, which Blood links with.
 - **Neutral** — vyakarana has no Blood grammar, so `vidya code` prints Blood

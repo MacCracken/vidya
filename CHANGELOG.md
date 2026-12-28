@@ -14,19 +14,21 @@ compile-time ownership and typed services. It is pre-alpha, so the corpus
 targets one exact release, 0.0.25
 ([ADR 0004](docs/adr/0004-blood-as-a-pinned-twelfth-language.md)).
 
-- **23 examples**, `blood.blood` in every `fundamentals` and `languages` topic:
-  903 examples in all. The other 57 topics have none yet.
+- **24 examples**, `blood.blood` in every `fundamentals` and `languages` topic
+  and in `systems/syscalls_and_abi`: 904 examples in all. The other 56 topics
+  have none yet.
 - **`blood` works wherever a language does**: `code`, `compare`, `info`,
   `gaps`, `stats`, `languages`, `validate` and the HTTP routes. vyakarana has
   no Blood grammar, so `code` prints it uncoloured and `/code` sends an empty
   `tokens` list.
 - **`scripts/blood_check.sh`**, called by the content gate and by `vidya
   validate`. It runs `blood check`, `lint`, `test` and `run`. `blood run` alone
-  exits 0 on a file whose unreached code does not type-check.
+  exits 0 on a file whose unreached code does not type-check. An example that
+  calls C names the symbols on a `// @ffi` line, and gets no others.
 - **CI** installs the pinned release and clang. Under `VIDYA_STRICT=1` the gate
   refuses any other Blood version.
 - **A log of every compile** made while the examples were written, with the
-  exact errors: 12 of 23 first drafts compiled
+  exact errors: 12 of 24 first drafts compiled
   ([`docs/development/blood-authoring/`](docs/development/blood-authoring/README.md)).
   `scripts/blood_attempt.py` records it.
 - `cyrius test` checks that every language is in every table (230 tests, from
@@ -34,8 +36,8 @@ targets one exact release, 0.0.25
 
 ### Changed — `complete` counts twelve languages
 
-`vidya stats` and `GET /stats` now answer `complete: 23` and `languages: 12`,
-from 80 and 11, and `GET /gaps` lists the 57 topics that have no Blood file. A
+`vidya stats` and `GET /stats` now answer `complete: 24` and `languages: 12`,
+from 80 and 11, and `GET /gaps` lists the 56 topics that have no Blood file. A
 consumer that reads `complete` as "the corpus is finished" will see it drop.
 No topic lost an example.
 
