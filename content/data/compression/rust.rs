@@ -113,8 +113,9 @@ fn main() {
     let d3 = decode(&t3, 512).expect("decode succeeds");
     assert_eq!(d3, s3, "Hello roundtrip");
 
-    // 4. Decompression bomb guard: token claims length 200, cap is 10
-    let bomb = vec![1u8, 200u8];
+    // 4. Decompression bomb guard: token claims length 200, cap is 10. A
+    // literal comes first, so that the token's offset is valid.
+    let bomb = vec![0u8, b'A', 1u8, 200u8];
     assert!(decode(&bomb, 10).is_none(), "bomb guard rejects oversize");
     // ...and a back-reference before the start of output is rejected, not a panic
     assert!(decode(&[5u8, 3u8], 512).is_none(), "malformed offset rejected");

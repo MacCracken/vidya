@@ -1,121 +1,81 @@
 # Vidya — Bloom and Glow — Cyrius reference (runnable)
 #
-# Single-channel intensity framebuffer (16x16 bytes) with a 1-pixel
-# radius additive bloom. Each pixel above THRESHOLD adds half its
-# intensity to its 4 cardinal neighbors, with per-channel saturation
-# clamp at 255 (the wrap gotcha called out in concept.toml).
+# Additive bloom of radius 1 on a 16x16 framebuffer with one byte of intensity per
+# pixel. A pixel at or above THRESHOLD adds half its intensity to its 4 cardinal
+# neighbours. Every add clamps at 255: a byte that wraps would turn the brightest
+# pixels dark.
 #
-# Two buffers: src is read-only during the bloom pass; dst starts as
-# a copy of src and accumulates the additive contributions. Reading
-# from src and writing to dst means the order of pixel processing
-# doesn't change the output (the "build the bloom layer separately"
-# best practice).
-#
-# Tests cover the five canonical cases:
-#   1. Empty input → empty output (nothing to glow).
-#   2. Single bright pixel → source preserved, 4 neighbors brightened.
-#   3. Saturation clamp: neighbor near 255 doesn't wrap.
-#   4. Threshold cutoff: dim pixel below threshold contributes nothing.
-#   5. Edge pixel: only in-bounds neighbors receive glow.
-#   6. Two adjacent bright pixels → contributions sum (with clamp).
+# Two buffers: src is only read during the pass; dst starts as a copy of src and
+# collects the glow. Because no pixel reads what another one wrote, the order in which
+# the pixels are visited cannot change the result.
 
-include "lib/string.cyr"
-include "lib/fmt.cyr"
-include "lib/alloc.cyr"
 include "lib/assert.cyr"
 
-var FB_W = 16;
-var FB_H = 16;
-var FB_BYTES = 256;
-var THRESHOLD = 128;
-var GLOW_FRAC = 2;          # contribution = intensity / GLOW_FRAC
+const FB_W = 16;
+const FB_H = 16;
+const FB_BYTES = FB_W * FB_H;
+const THRESHOLD = 128;
+const GLOW_DIV = 2;           # glow = intensity / GLOW_DIV
 
-var src_buf: u8[256];
-var dst_buf: u8[256];
+var src_buf: u8[FB_BYTES];
+var dst_buf: u8[FB_BYTES];
 
-fn fb_clear(fb) {
+fn fb_clear(fb: *u8): i64 {
     memset(fb, 0, FB_BYTES);
     return 0;
 }
 
-fn fb_set(fb, x, y, val) {
-    if (x < 0) { return 0; }
-    if (x >= FB_W) { return 0; }
-    if (y < 0) { return 0; }
-    if (y >= FB_H) { return 0; }
-    store8(fb + y * FB_W + x, val);
-    return 1;
+fn in_bounds(x, y): bool { return x >= 0 && x < FB_W && y >= 0 && y < FB_H; }
+
+fn fb_set(fb: *u8, x, y, val): i64 {
+    if (in_bounds(x, y)) { fb[y * FB_W + x] = val; }
+    return 0;
 }
 
-fn fb_get(fb, x, y) {
-    if (x < 0) { return 0; }
-    if (x >= FB_W) { return 0; }
-    if (y < 0) { return 0; }
-    if (y >= FB_H) { return 0; }
-    return load8(fb + y * FB_W + x);
+fn fb_get(fb: *u8, x, y): i64 {
+    if (!in_bounds(x, y)) { return 0; }
+    return fb[y * FB_W + x];
 }
 
-# Saturating add — clamps at 255 to prevent the wrap gotcha.
-fn sat_add(a, b) {
+# Add that stops at 255 instead of wrapping.
+fn sat_add(a, b): i64 {
     var s = a + b;
-    if (s > 255) { return 255; }
-    return s;
+    return if (s > 255) { 255 } else { s };
 }
 
-# Add `delta` to dst[x, y], with bounds check + saturation clamp.
-fn fb_add(fb, x, y, delta) {
-    if (x < 0) { return 0; }
-    if (x >= FB_W) { return 0; }
-    if (y < 0) { return 0; }
-    if (y >= FB_H) { return 0; }
-    var off = y * FB_W + x;
-    var cur = load8(fb + off);
-    store8(fb + off, sat_add(cur, delta));
-    return 1;
+# Add glow to one pixel. Off the edge of the screen it lands nowhere.
+fn fb_add(fb: *u8, x, y, glow): i64 {
+    if (!in_bounds(x, y)) { return 0; }
+    var at = y * FB_W + x;
+    fb[at] = sat_add(fb[at], glow);
+    return 0;
 }
 
-# Apply 1-pixel additive bloom from src into dst. dst is initialised
-# to a copy of src so non-bright pixels still pass through unchanged.
-fn apply_bloom(src, dst, threshold) {
-    # Copy src → dst so dst already contains the base image.
-    var i = 0;
-    while (i < FB_BYTES) {
-        store8(dst + i, load8(src + i));
-        i = i + 1;
-    }
-    # Add glow contributions from each bright pixel.
-    var y = 0;
-    while (y < FB_H) {
-        var x = 0;
-        while (x < FB_W) {
-            var v = load8(src + y * FB_W + x);
-            if (v >= threshold) {
-                var glow = v / GLOW_FRAC;
-                fb_add(dst, x - 1, y, glow);  # left
-                fb_add(dst, x + 1, y, glow);  # right
-                fb_add(dst, x, y - 1, glow);  # up
-                fb_add(dst, x, y + 1, glow);  # down
-            }
-            x = x + 1;
+fn apply_bloom(src: *u8, dst: *u8, threshold): i64 {
+    memcpy(dst, src, FB_BYTES);          # the base image shows through unchanged
+    for y in 0..FB_H {
+        for x in 0..FB_W {
+            var v = src[y * FB_W + x];
+            if (v < threshold) { continue; }
+            var glow = v / GLOW_DIV;
+            fb_add(dst, x - 1, y, glow);
+            fb_add(dst, x + 1, y, glow);
+            fb_add(dst, x, y - 1, glow);
+            fb_add(dst, x, y + 1, glow);
         }
-        y = y + 1;
     }
     return 0;
 }
 
-fn count_lit(fb) {
+fn count_lit(fb: *u8): i64 {
     var n = 0;
-    var i = 0;
-    while (i < FB_BYTES) {
-        if (load8(fb + i) != 0) { n = n + 1; }
-        i = i + 1;
+    for i in 0..FB_BYTES {
+        if (fb[i] != 0) { n += 1; }
     }
     return n;
 }
 
-fn main() {
-    alloc_init();
-
+fn main(): i64 {
     test_group("bloom_and_glow");
 
     # --- Test 1: empty input → empty output ---
@@ -184,5 +144,5 @@ fn main() {
     return assert_summary();
 }
 
-var r = main();
-syscall(SYS_EXIT, r);
+var exit_code = main();
+sys_exit_group(exit_code);

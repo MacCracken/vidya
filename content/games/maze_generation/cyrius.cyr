@@ -9,240 +9,187 @@ include "lib/fmt.cyr"
 include "lib/alloc.cyr"
 include "lib/assert.cyr"
 
-# --- Grid + wall constants ---
-var GW = 8;
-var GH = 8;
-var GN = 64;
+# --- Grid + walls ---
+# A cell is one index, y * GW + x.
+const GW = 8;
+const GH = 8;
+const GN = GW * GH;
 
-var WN = 1;       # north wall bit
-var WS = 2;       # south
-var WE = 4;       # east
-var WW = 8;       # west
-var WALLS_ALL = 15;
+# A cell's walls are a set of bits. One bit also names a direction: the wall
+# you go through.
+enum Wall { WN = 1; WS = 2; WE = 4; WW = 8; WALLS_ALL = 15; }
 
-# --- State ---
-var maze: u8[64];        # wall bits per cell, 1=wall present
-var visited: u8[64];     # visited flag per cell
-var dfs_stack: i64[64];  # DFS stack (cell indices, i64 each)
-var nbuf: i64[4];        # scratch: 4 candidate neighbors × i64
+const N_DIRS = 4;
+var directions: i64[N_DIRS] = { WN, WS, WW, WE };
 
-# --- Deterministic PRNG (64-bit LCG, matches game_ai_decisions) ---
-# Knuth's MMIX multiplier/increment with the high bits as output. That is
-# PCG's state step without PCG's permuted output, so it is an LCG, not PCG.
-var _rng_state = 12345;
+var maze: u8[GN];                   # wall bits per cell, 1 = wall present
+var visited: bool[GN];
 
-fn rng_seed(s) { _rng_state = s; }
+fn idx(x, y): i64 { return y * GW + x; }
 
-fn rng_next() {
-    _rng_state = _rng_state * 6364136223846793005 + 1442695040888963407;
-    # Logical >> on cyrius — top bits give better distribution. Mask to
-    # keep result positive so % below behaves predictably.
-    return (_rng_state >> 33) & 2147483647;
+fn opposite(dir: Wall): i64 {
+    match dir {
+        WN => { return WS; }
+        WS => { return WN; }
+        WE => { return WW; }
+        WW => { return WE; }
+        _ => { return 0; }
+    }
 }
 
-fn rng_range(max) {
-    if (max <= 0) { return 0; }
-    var r = rng_next();
-    if (r < 0) { r = 0 - r; }
-    return r - (r / max) * max;
+# The cell on the other side of wall `dir`, or -1 at the grid's border.
+fn neighbor(cell, dir: Wall): i64 {
+    var x = cell % GW;
+    var y = cell / GW;
+    match dir {
+        WN => { return if (y > 0) { cell - GW } else { -1 }; }
+        WS => { return if (y < GH - 1) { cell + GW } else { -1 }; }
+        WE => { return if (x < GW - 1) { cell + 1 } else { -1 }; }
+        WW => { return if (x > 0) { cell - 1 } else { -1 }; }
+        _ => { return -1; }
+    }
 }
 
-# --- Helpers ---
+fn is_open(cell, dir: Wall): bool { return (maze[cell] & dir) == 0; }
 
-fn idx(x, y) { return y * GW + x; }
-
-fn opposite_dir(d) {
-    if (d == WN) { return WS; }
-    if (d == WS) { return WN; }
-    if (d == WE) { return WW; }
-    if (d == WW) { return WE; }
+fn maze_init(): i64 {
+    for i in 0..GN {
+        maze[i] = WALLS_ALL;
+        visited[i] = false;
+    }
     return 0;
 }
 
-fn maze_init() {
-    var i = 0;
-    while (i < GN) {
-        store8(&maze + i, WALLS_ALL);
-        store8(&visited + i, 0);
-        i = i + 1;
-    }
+# --- Deterministic PRNG (64-bit LCG, matches games/ai_decisions) ---
+# Knuth's MMIX multiplier/increment with the high bits as output. That is
+# PCG's state step without PCG's permuted output, so it is an LCG, not PCG.
+var rng_state = 12345;
+
+fn rng_seed(seed): i64 {
+    rng_state = seed;
+    return 0;
 }
 
-# Encode a candidate neighbor as one i64: (dir<<24) | (nx<<8) | ny.
-# Decode via masks below. This avoids allocating a struct per neighbor.
-fn enc_neighbor(dir, nx, ny) {
-    return (dir * 16777216) + (nx * 256) + ny;
-}
-fn dec_dir(e) { return (e >> 24) & 255; }
-fn dec_nx(e)  { return (e >> 8)  & 255; }
-fn dec_ny(e)  { return e & 255; }
-
-fn collect_unvisited(x, y) {
-    var n = 0;
-    # north
-    if (y > 0) {
-        var ni = idx(x, y - 1);
-        if (load8(&visited + ni) == 0) {
-            store64(&nbuf + n * 8, enc_neighbor(WN, x, y - 1));
-            n = n + 1;
-        }
-    }
-    # south
-    if (y < GH - 1) {
-        var ni = idx(x, y + 1);
-        if (load8(&visited + ni) == 0) {
-            store64(&nbuf + n * 8, enc_neighbor(WS, x, y + 1));
-            n = n + 1;
-        }
-    }
-    # west
-    if (x > 0) {
-        var ni = idx(x - 1, y);
-        if (load8(&visited + ni) == 0) {
-            store64(&nbuf + n * 8, enc_neighbor(WW, x - 1, y));
-            n = n + 1;
-        }
-    }
-    # east
-    if (x < GW - 1) {
-        var ni = idx(x + 1, y);
-        if (load8(&visited + ni) == 0) {
-            store64(&nbuf + n * 8, enc_neighbor(WE, x + 1, y));
-            n = n + 1;
-        }
-    }
-    return n;
+# The top 31 bits of the state: an LCG's low bits repeat after a few steps.
+# `>>` fills with zeros, so the result is never negative.
+fn rng_next(): i64 {
+    rng_state = rng_state * 6364136223846793005 + 1442695040888963407;
+    return rng_state >> 33;
 }
 
-# Carve a passage between (x,y) and (nx,ny) by clearing the
-# corresponding wall bits on BOTH cells (mark wall as gone).
-fn carve(x, y, dir, nx, ny) {
-    var ci = idx(x, y);
-    var ni = idx(nx, ny);
-    var cv = load8(&maze + ci);
-    var nv = load8(&maze + ni);
-    # Clear bit `dir` on current; clear opposite bit on neighbor.
-    var od = opposite_dir(dir);
-    store8(&maze + ci, cv & (255 - dir));
-    store8(&maze + ni, nv & (255 - od));
+# A value in [0, max)
+fn rng_range(max): i64 {
+    if (max <= 0) { return 0; }
+    return rng_next() % max;
 }
 
-# Iterative recursive backtracker. Walls are removed as we visit.
-fn maze_generate(start_x, start_y) {
+# --- Generation ---
+
+# Write the directions that lead to an unvisited cell to `found`; return how many.
+fn collect_unvisited(cell, found: *i64): i64 {
+    var count = 0;
+    for i in 0..N_DIRS {
+        var n = neighbor(cell, directions[i]);
+        if (n >= 0 && !visited[n]) {
+            found[count] = directions[i];
+            count += 1;
+        }
+    }
+    return count;
+}
+
+# Open the wall between a cell and its neighbour. Both cells store that wall, so
+# both lose their bit. Returns the neighbour.
+fn carve(cell, dir: Wall): i64 {
+    var next = neighbor(cell, dir);
+    maze[cell] &= ~dir;
+    maze[next] &= ~opposite(dir);
+    return next;
+}
+
+# The recursion is a stack of cells, the path from the start to here. A cell is
+# pushed once, when it is visited, so the stack never needs more than GN entries.
+fn maze_generate(start_x, start_y): i64 {
     maze_init();
-    var sp = 0;
-    var start = idx(start_x, start_y);
-    store64(&dfs_stack + sp * 8, start);
-    sp = sp + 1;
-    store8(&visited + start, 1);
+    var path: i64[GN];
+    var found: i64[N_DIRS];
+    path[0] = idx(start_x, start_y);
+    visited[path[0]] = true;
+    var depth = 1;
 
-    while (sp > 0) {
-        var top = load64(&dfs_stack + (sp - 1) * 8);
-        var tx = top % GW;
-        var ty = top / GW;
-        var k = collect_unvisited(tx, ty);
-        if (k == 0) {
-            # backtrack
-            sp = sp - 1;
-        } else {
-            var pick = rng_range(k);
-            var enc = load64(&nbuf + pick * 8);
-            var d = dec_dir(enc);
-            var nx = dec_nx(enc);
-            var ny = dec_ny(enc);
-            carve(tx, ty, d, nx, ny);
-            store8(&visited + idx(nx, ny), 1);
-            store64(&dfs_stack + sp * 8, idx(nx, ny));
-            sp = sp + 1;
+    while (depth > 0) {
+        var cell = path[depth - 1];
+        var count = collect_unvisited(cell, &found);
+        if (count == 0) {
+            depth -= 1;             # dead end: backtrack
+            continue;
         }
+        var next = carve(cell, found[rng_range(count)]);
+        visited[next] = true;
+        path[depth] = next;
+        depth += 1;
     }
+    return 0;
 }
 
 # --- Verification helpers ---
 
-fn count_visited() {
-    var i = 0;
-    var n = 0;
-    while (i < GN) {
-        if (load8(&visited + i) != 0) { n = n + 1; }
-        i = i + 1;
+fn count_visited(): i64 {
+    var count = 0;
+    for i in 0..GN {
+        if (visited[i]) { count += 1; }
     }
-    return n;
+    return count;
 }
 
-# Count walls present across the grid. Each interior wall is shared
-# between two cells, so we count carefully: walls on the N/W edges of
-# each cell (avoiding double-count) + grid border. For a perfect maze
-# on n cells, exactly (n-1) interior walls have been removed.
-fn count_removed_walls() {
+# These two find the borders from x and y, not through neighbor(), so that a
+# mistake there cannot hide itself.
+
+# Two cells share each interior wall, so count only a cell's north and west
+# walls, and not those on the border. A perfect maze on n cells has exactly
+# (n-1) interior walls removed.
+fn count_removed_walls(): i64 {
     var removed = 0;
-    var y = 0;
-    while (y < GH) {
-        var x = 0;
-        while (x < GW) {
-            var w = load8(&maze + idx(x, y));
-            # check N (only if y > 0, else it's the border)
-            if (y > 0) {
-                if ((w & WN) == 0) { removed = removed + 1; }
-            }
-            # check W (only if x > 0)
-            if (x > 0) {
-                if ((w & WW) == 0) { removed = removed + 1; }
-            }
-            x = x + 1;
+    for y in 0..GH {
+        for x in 0..GW {
+            if (y > 0 && is_open(idx(x, y), WN)) { removed += 1; }
+            if (x > 0 && is_open(idx(x, y), WW)) { removed += 1; }
         }
-        y = y + 1;
     }
     return removed;
 }
 
-# Wall consistency: for every cell, if its E wall is gone, its eastern
-# neighbor's W wall must also be gone. Same for N/S.
-fn walls_consistent() {
-    var y = 0;
-    while (y < GH) {
-        var x = 0;
-        while (x < GW) {
-            var w = load8(&maze + idx(x, y));
-            # east
-            if (x < GW - 1) {
-                var nw = load8(&maze + idx(x + 1, y));
-                var east_open = ((w & WE) == 0);
-                var nw_west_open = ((nw & WW) == 0);
-                if (east_open != nw_west_open) { return 0; }
-            }
-            # south
-            if (y < GH - 1) {
-                var sw = load8(&maze + idx(x, y + 1));
-                var south_open = ((w & WS) == 0);
-                var sw_north_open = ((sw & WN) == 0);
-                if (south_open != sw_north_open) { return 0; }
-            }
-            x = x + 1;
+# If a cell's E wall is gone, its eastern neighbor's W wall must also be gone.
+# Same for S and N.
+fn walls_consistent(): bool {
+    for y in 0..GH {
+        for x in 0..GW {
+            var cell = idx(x, y);
+            if (x < GW - 1 && is_open(cell, WE) != is_open(idx(x + 1, y), WW)) { return false; }
+            if (y < GH - 1 && is_open(cell, WS) != is_open(idx(x, y + 1), WN)) { return false; }
         }
-        y = y + 1;
     }
-    return 1;
+    return true;
 }
 
 # --- Tests ---
 
-fn test_init_state() {
+fn test_init_state(): i64 {
     maze_init();
-    assert_eq(load8(&maze + 0), WALLS_ALL, "init: cell 0 has all walls");
-    assert_eq(load8(&maze + 63), WALLS_ALL, "init: cell 63 has all walls");
-    assert_eq(load8(&visited + 0), 0, "init: cell 0 not visited");
+    assert_eq(maze[0], WALLS_ALL, "init: cell 0 has all walls");
+    assert_eq(maze[63], WALLS_ALL, "init: cell 63 has all walls");
+    assert(!visited[0], "init: cell 0 not visited");
     return 0;
 }
 
-fn test_full_coverage() {
+fn test_full_coverage(): i64 {
     rng_seed(42);
     maze_generate(0, 0);
     assert_eq(count_visited(), GN, "all 64 cells visited");
     return 0;
 }
 
-fn test_perfect_maze_wall_count() {
+fn test_perfect_maze_wall_count(): i64 {
     rng_seed(42);
     maze_generate(0, 0);
     # Perfect maze: exactly (cells - 1) interior walls removed.
@@ -250,62 +197,58 @@ fn test_perfect_maze_wall_count() {
     return 0;
 }
 
-fn test_wall_consistency() {
+fn test_wall_consistency(): i64 {
     rng_seed(42);
     maze_generate(0, 0);
-    assert_eq(walls_consistent(), 1, "wall pairs are consistent (E↔W, N↔S)");
+    assert(walls_consistent(), "wall pairs are consistent (E↔W, N↔S)");
     return 0;
 }
 
-fn test_determinism() {
+fn test_determinism(): i64 {
     # Same seed produces same maze.
     rng_seed(42);
     maze_generate(0, 0);
-    var first_cell_walls = load8(&maze + 0);
-    var mid_cell_walls = load8(&maze + 27);
-    var last_cell_walls = load8(&maze + 63);
+    var first_cell_walls = maze[0];
+    var mid_cell_walls = maze[27];
+    var last_cell_walls = maze[63];
 
     rng_seed(42);
     maze_generate(0, 0);
-    assert_eq(load8(&maze + 0),  first_cell_walls,  "deterministic: cell 0 same");
-    assert_eq(load8(&maze + 27), mid_cell_walls,    "deterministic: cell 27 same");
-    assert_eq(load8(&maze + 63), last_cell_walls,   "deterministic: cell 63 same");
+    assert_eq(maze[0], first_cell_walls, "deterministic: cell 0 same");
+    assert_eq(maze[27], mid_cell_walls, "deterministic: cell 27 same");
+    assert_eq(maze[63], last_cell_walls, "deterministic: cell 63 same");
     return 0;
 }
 
-fn test_different_seeds_differ() {
+fn test_different_seeds_differ(): i64 {
     # Two different seeds must produce different mazes (with high probability).
     # Compare cell by cell: a SUM of wall bits is 960 - 12*(E/W carves)
     # - 3*(N/S carves), which only sees how the 63 carves split by axis.
     rng_seed(1);
     maze_generate(0, 0);
-    var snap1: u8[64];
-    var i = 0;
-    while (i < GN) { snap1[i] = load8(&maze + i); i = i + 1; }
+    var first: u8[GN];
+    for i in 0..GN { first[i] = maze[i]; }
 
     rng_seed(2);
     maze_generate(0, 0);
     var differing = 0;
-    i = 0;
-    while (i < GN) {
-        if (snap1[i] != load8(&maze + i)) { differing = differing + 1; }
-        i = i + 1;
+    for i in 0..GN {
+        if (first[i] != maze[i]) { differing += 1; }
     }
-
     assert(differing > 0, "different seeds produce different mazes");
     return 0;
 }
 
-fn test_starting_cell_visited() {
+fn test_starting_cell_visited(): i64 {
     rng_seed(42);
     maze_generate(3, 5);
-    assert_eq(load8(&visited + idx(3, 5)), 1, "start cell is marked visited");
+    assert(visited[idx(3, 5)], "start cell is marked visited");
     # And every other cell, since it's a perfect maze
     assert_eq(count_visited(), GN, "all cells reachable from non-corner start");
     return 0;
 }
 
-fn main() {
+fn main(): i64 {
     alloc_init();
     test_init_state();
     test_full_coverage();
@@ -318,4 +261,4 @@ fn main() {
 }
 
 var exit_code = main();
-syscall(60, exit_code);
+sys_exit_group(exit_code);

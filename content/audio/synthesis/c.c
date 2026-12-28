@@ -190,7 +190,8 @@ int main(void) {
     }
     {
         Adsr e; adsr_init(&e); adsr_set_params(&e, 4, 4, 16384, 4);
-        Voice v = {WAVE_SINE, 0, 8192};
+        /* From the sine's peak: at phase 0 the sample is 0 anyway */
+        Voice v = {WAVE_SINE, 16384, 8192};
         check(voice_step(&v, &e) == 0, "voice silent when idle");
     }
     {

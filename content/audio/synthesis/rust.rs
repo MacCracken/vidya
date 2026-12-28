@@ -216,11 +216,13 @@ fn main() {
         assert_eq!(e.step(), ONE);   // attack done in one sample
         assert_eq!(e.step(), 16384); // decay done in one sample
     }
-    // voice silent when idle
+    // voice silent when idle. It starts at the sine's peak: at phase 0 the
+    // sample is 0 whatever the envelope does.
     {
         let mut e = Adsr::new();
         e.set_params(4, 4, 16384, 4);
         let mut v = Voice::new(Waveform::Sine, 8192);
+        v.phase = 16384;
         assert_eq!(v.step(&mut e), 0);
     }
     // voice audible when gated

@@ -3,12 +3,10 @@
 # Quantum computing concepts and patterns — state representation,
 # gate operations, measurement, and algorithm structure.
 #
-# Cyrius uses i64 arithmetic. We represent quantum amplitudes as
-# fixed-point integers (scaled by 1000 for ~0.1% precision) and
-# probabilities as integers out of 1000 (permille).
-#
-# For real quantum simulation, see the Rust/Python/C implementations
-# which use proper floating-point complex arithmetic.
+# Amplitudes are fixed-point integers scaled by 1000 (about 0.1%
+# precision) and probabilities are out of 1000, so each step can be
+# followed by hand and checked exactly. A real simulator uses complex
+# numbers of two f64s; every amplitude here is real.
 
 include "lib/string.cyr"
 include "lib/fmt.cyr"
@@ -20,34 +18,32 @@ include "lib/assert.cyr"
 # ================================================================
 
 # Fixed-point scale: 1.0 = 1000
-var SCALE = 1000;
+const SCALE = 1000;
 
 # 1/sqrt(2) ≈ 0.7071 → 707 in fixed-point
-var FRAC_1_SQRT2 = 707;
+const FRAC_1_SQRT2 = 707;
 
 # Common probabilities (out of 1000)
-var PROB_0 = 0;
-var PROB_HALF = 500;
-var PROB_FULL = 1000;
+const PROB_0 = 0;
+const PROB_HALF = 500;
+const PROB_FULL = 1000;
 
 # Qubit states: |0⟩ and |1⟩
 # A qubit state is (alpha, beta) where |psi⟩ = alpha|0⟩ + beta|1⟩
 # Probability of measuring |0⟩ = |alpha|^2, |1⟩ = |beta|^2
 
-fn test_qubit_basics() {
+fn probability(amplitude): i64 { return amplitude * amplitude / SCALE; }
+
+fn test_qubit_basics(): i64 {
     # |0⟩ state: alpha=1.0, beta=0.0
-    var alpha_0 = SCALE;
-    var beta_0 = 0;
-    var prob_0 = (alpha_0 * alpha_0) / SCALE;
-    var prob_1 = (beta_0 * beta_0) / SCALE;
+    var prob_0 = probability(SCALE);
+    var prob_1 = probability(0);
     assert_eq(prob_0, PROB_FULL, "|0> measures 0 with certainty");
     assert_eq(prob_1, PROB_0, "|0> never measures 1");
 
     # |1⟩ state: alpha=0.0, beta=1.0
-    var alpha_1 = 0;
-    var beta_1 = SCALE;
-    prob_0 = (alpha_1 * alpha_1) / SCALE;
-    prob_1 = (beta_1 * beta_1) / SCALE;
+    prob_0 = probability(0);
+    prob_1 = probability(SCALE);
     assert_eq(prob_0, PROB_0, "|1> never measures 0");
     assert_eq(prob_1, PROB_FULL, "|1> measures 1 with certainty");
 
@@ -65,18 +61,18 @@ fn test_qubit_basics() {
 # Matrix: H = (1/√2) * [[1,  1],
 #                         [1, -1]]
 
-fn hadamard(alpha, beta) {
+fn hadamard(alpha, beta): (i64, i64) {
     # new_alpha = (alpha + beta) / sqrt(2)
     # new_beta  = (alpha - beta) / sqrt(2)
     # In fixed-point: multiply by 707, divide by 1000
-    var new_alpha = ((alpha + beta) * FRAC_1_SQRT2) / SCALE;
-    var new_beta = ((alpha - beta) * FRAC_1_SQRT2) / SCALE;
+    var new_alpha = (alpha + beta) * FRAC_1_SQRT2 / SCALE;
+    var new_beta = (alpha - beta) * FRAC_1_SQRT2 / SCALE;
     # Both amplitudes come back at once: multi-value return (`return (a, b);`
     # puts them in two registers; the caller binds `var a, b = hadamard(..);`).
     return (new_alpha, new_beta);
 }
 
-fn test_hadamard() {
+fn test_hadamard(): i64 {
     # H|0⟩: alpha=1000, beta=0
     # new_alpha = (1000+0)*707/1000 = 707
     # new_beta  = (1000-0)*707/1000 = 707
@@ -87,11 +83,11 @@ fn test_hadamard() {
     # H|1>: alpha=0, beta=1000 → (707, -707), the phase flip
     var g_alpha, g_beta = hadamard(0, SCALE);
     assert_eq(g_alpha, 707, "H|1> alpha = 1/sqrt(2)");
-    assert_eq(g_beta, 0 - 707, "H|1> beta = -1/sqrt(2)");
+    assert_eq(g_beta, -707, "H|1> beta = -1/sqrt(2)");
 
     # Probabilities: each ~500 (50%)
-    var p0 = (h_alpha * h_alpha) / SCALE;
-    var p1 = (h_beta * h_beta) / SCALE;
+    var p0 = probability(h_alpha);
+    var p1 = probability(h_beta);
     # 707*707/1000 = 499 (rounding from fixed-point)
     assert(p0 >= 499, "H|0> P(0) ~ 50%");
     assert(p0 <= 501, "H|0> P(0) ~ 50% upper");
@@ -106,26 +102,28 @@ fn test_hadamard() {
 # CNOT|00⟩ = |00⟩    CNOT|10⟩ = |11⟩
 # CNOT|01⟩ = |01⟩    CNOT|11⟩ = |10⟩
 #
-# 2-qubit state vector: [|00⟩, |01⟩, |10⟩, |11⟩]
-# CNOT swaps amplitudes of |10⟩ and |11⟩
+# 2-qubit state vector: the amplitudes of |00⟩, |01⟩, |10⟩, |11⟩
+# (the control, qubit 0, is the left bit). CNOT swaps those of |10⟩ and |11⟩.
 
-fn test_cnot() {
+struct TwoQubits { a00; a01; a10; a11; }
+
+fn cnot(state: *TwoQubits): i64 {
+    var tmp = state.a10;
+    state.a10 = state.a11;
+    state.a11 = tmp;
+    return 0;
+}
+
+fn test_cnot(): i64 {
     # State |10⟩: amplitudes [0, 0, 1000, 0]
-    var a00 = 0;
-    var a01 = 0;
-    var a10 = SCALE;
-    var a11 = 0;
-
-    # CNOT: swap a10 and a11
-    var tmp = a10;
-    a10 = a11;
-    a11 = tmp;
+    var state = TwoQubits { 0, 0, SCALE, 0 };
+    cnot(&state);
 
     # Result should be |11⟩: [0, 0, 0, 1000]
-    assert_eq(a00, 0, "CNOT|10> -> |11>: a00=0");
-    assert_eq(a01, 0, "CNOT|10> -> |11>: a01=0");
-    assert_eq(a10, 0, "CNOT|10> -> |11>: a10=0");
-    assert_eq(a11, SCALE, "CNOT|10> -> |11>: a11=1");
+    assert_eq(state.a00, 0, "CNOT|10> -> |11>: a00=0");
+    assert_eq(state.a01, 0, "CNOT|10> -> |11>: a01=0");
+    assert_eq(state.a10, 0, "CNOT|10> -> |11>: a10=0");
+    assert_eq(state.a11, SCALE, "CNOT|10> -> |11>: a11=1");
     return 0;
 }
 
@@ -140,31 +138,27 @@ fn test_cnot() {
 #   Measure qubit 0 as |1⟩ → qubit 1 is |1⟩
 # This is the EPR pair that Einstein called "spooky action"
 
-fn test_bell_state() {
+fn test_bell_state(): i64 {
     # Start: |00⟩ = [1000, 0, 0, 0]
     # After H on qubit 0: (|0⟩+|1⟩)/√2 ⊗ |0⟩ = [707, 0, 707, 0]
-    # H acts on the (|0x⟩, |1x⟩) pairs: (a00, a10) and (a01, a11).
+    # H on qubit 0 mixes the pairs that differ in it: |00⟩ with |10⟩, |01⟩ with |11⟩.
     var a00, a10 = hadamard(SCALE, 0);
     var a01, a11 = hadamard(0, 0);
-
-    # After CNOT: swap a10 ↔ a11
-    var tmp = a10;
-    a10 = a11;
-    a11 = tmp;
+    var state = TwoQubits { a00, a01, a10, a11 };
+    # After CNOT: |10⟩ and |11⟩ swapped
+    cnot(&state);
 
     # Bell state: [707, 0, 0, 707]
-    assert_eq(a00, 707, "Bell a00 = 1/sqrt(2)");
-    assert_eq(a01, 0, "Bell a01 = 0");
-    assert_eq(a10, 0, "Bell a10 = 0");
-    assert_eq(a11, 707, "Bell a11 = 1/sqrt(2)");
+    assert_eq(state.a00, 707, "Bell a00 = 1/sqrt(2)");
+    assert_eq(state.a01, 0, "Bell a01 = 0");
+    assert_eq(state.a10, 0, "Bell a10 = 0");
+    assert_eq(state.a11, 707, "Bell a11 = 1/sqrt(2)");
 
     # Probabilities: P(00) = P(11) = 50%, P(01) = P(10) = 0%
-    var p00 = (a00 * a00) / SCALE;
-    var p11 = (a11 * a11) / SCALE;
-    assert(p00 >= 499, "Bell P(00) ~ 50%");
-    assert(p11 >= 499, "Bell P(11) ~ 50%");
-    assert_eq(a01, 0, "Bell P(01) = 0%");
-    assert_eq(a10, 0, "Bell P(10) = 0%");
+    assert(probability(state.a00) >= 499, "Bell P(00) ~ 50%");
+    assert(probability(state.a11) >= 499, "Bell P(11) ~ 50%");
+    assert_eq(probability(state.a01), 0, "Bell P(01) = 0%");
+    assert_eq(probability(state.a10), 0, "Bell P(10) = 0%");
     return 0;
 }
 
@@ -182,35 +176,31 @@ fn test_bell_state() {
 #
 # For 2 qubits (4 items), 1 iteration suffices
 
-fn test_grover_concept() {
+fn test_grover_concept(): i64 {
     # 2-qubit Grover: searching 4 items for item 3 (|11⟩)
-    var N = 4;
-    var target = 3;
+    const N = 4;
+    const TARGET = 3;
 
     # Optimal iterations: floor(π/4 * √N) = floor(π/4 * 2) ≈ 1
     # (π/4 * 2 ≈ 1.57, floor = 1)
 
     # Run that one iteration on the 4 amplitudes (all real, scale 1000).
     # 1. H⊗2 on |00⟩: uniform superposition, every amplitude 1/2 = 500.
-    var amp: i64[4];
-    var k = 0;
-    while (k < N) { amp[k] = SCALE / 2; k = k + 1; }
+    var amp: i64[N];
+    for k in 0..N { amp[k] = SCALE / 2; }
     # 2a. Oracle: flip the sign of the target amplitude.
-    amp[target] = 0 - amp[target];
+    amp[TARGET] = -amp[TARGET];
     # 2b. Diffusion: reflect every amplitude about the mean (a → 2·mean − a).
     var sum = 0;
-    k = 0;
-    while (k < N) { sum = sum + amp[k]; k = k + 1; }
+    for k in 0..N { sum += amp[k]; }
     var mean = sum / N;                       # (3·500 − 500) / 4 = 250
-    k = 0;
-    while (k < N) { amp[k] = 2 * mean - amp[k]; k = k + 1; }
+    for k in 0..N { amp[k] = 2 * mean - amp[k]; }
 
     # After 1 Grover iteration on 2 qubits, P(target) = 1.0
     # This is exact for N=4 — the algorithm finds it with certainty
-    assert_eq(amp[target], SCALE, "2-qubit Grover: target amplitude = 1.0");
+    assert_eq(amp[TARGET], SCALE, "2-qubit Grover: target amplitude = 1.0");
     assert_eq(amp[0], 0, "2-qubit Grover: non-target amplitude = 0");
-    var p_target = (amp[target] * amp[target]) / SCALE;
-    assert_eq(p_target, PROB_FULL, "2-qubit Grover: certain find");
+    assert_eq(probability(amp[TARGET]), PROB_FULL, "2-qubit Grover: certain find");
 
     # Speedup: classical needs O(N)=4 queries, quantum needs O(√N)=2
     # But for N=4, Grover needs exactly 1 oracle call
@@ -232,23 +222,23 @@ fn test_grover_concept() {
 # NISQ (Noisy Intermediate-Scale Quantum): 50-1000 qubits,
 # high error rates, no full error correction yet.
 
-fn test_noise_model() {
+fn test_noise_model(): i64 {
     # Gate fidelity: 99.5% = 995/1000
-    var gate_fidelity = 995;
+    const GATE_FIDELITY = 995;
 
     # After 10 gates: fidelity ≈ 0.995^10 ≈ 0.951 → 951/1000
     # (approximate with integer math)
     var circuit_fidelity = SCALE;
-    for (var i = 0; i < 10; i = i + 1) {
-        circuit_fidelity = (circuit_fidelity * gate_fidelity) / SCALE;
+    for i in 0..10 {
+        circuit_fidelity = circuit_fidelity * GATE_FIDELITY / SCALE;
     }
     assert(circuit_fidelity > 900, "10 gates: fidelity > 90%");
     assert(circuit_fidelity < SCALE, "10 gates: fidelity < 100%");
 
     # After 100 gates: fidelity ≈ 0.995^100 ≈ 0.606
     circuit_fidelity = SCALE;
-    for (var i = 0; i < 100; i = i + 1) {
-        circuit_fidelity = (circuit_fidelity * gate_fidelity) / SCALE;
+    for i in 0..100 {
+        circuit_fidelity = circuit_fidelity * GATE_FIDELITY / SCALE;
     }
     assert(circuit_fidelity > 500, "100 gates: fidelity > 50%");
     assert(circuit_fidelity < 700, "100 gates: fidelity < 70%");
@@ -257,7 +247,7 @@ fn test_noise_model() {
     return 0;
 }
 
-fn main() {
+fn main(): i64 {
     alloc_init();
     test_qubit_basics();
     test_hadamard();
@@ -267,5 +257,6 @@ fn main() {
     test_noise_model();
     return assert_summary();
 }
+
 var exit_code = main();
-syscall(60, exit_code);
+sys_exit_group(exit_code);

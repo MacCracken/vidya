@@ -1,159 +1,130 @@
 # Vidya — IPC — Cyrius reference (runnable)
 #
 # In-memory simulation of the three load-bearing IPC primitives:
-#   1. Shared memory region — multi-reader visibility.
+#   1. Shared memory region — what one process writes, another reads.
 #   2. Bounded FIFO pipe with full/empty semantics.
-#   3. Named-endpoint message channel (Unix-socket-shaped).
+#   3. Named-endpoint message channel (Unix-socket-shaped): a send fails
+#      unless the endpoint is listening and has room.
 #
-# Tests:
-#   1. shm_write from "proc A" → shm_read from "proc B" sees same byte.
-#   2. shm region capacity bound enforced.
-#   3. Pipe write/read FIFO order.
-#   4. Pipe full → write returns 0 (the bounded-queue gotcha).
-#   5. Pipe empty → read returns -1.
-#   6. Channel send/recv between named endpoints.
-#   7. Channel recv from absent endpoint returns -1.
+# Every queue has a fixed size, so a slow reader makes the writer fail
+# (or, in a kernel, wait) instead of using up memory.
 
+include "lib/syscalls.cyr"
 include "lib/string.cyr"
 include "lib/fmt.cyr"
 include "lib/alloc.cyr"
 include "lib/assert.cyr"
 
 # === Shared memory ===
-var SHM_REGION_CAP = 4;
-var SHM_BYTES_PER_REGION = 64;
-var shm_buf: u8[256];               # 4 regions * 64 bytes
-var shm_used: i64[4];               # 4 × 8 — bytes in use per region
+const SHM_REGIONS = 4;
+const SHM_REGION_SZ = 64;
+var shm_buf: u8[SHM_REGIONS * SHM_REGION_SZ];
 
-fn shm_init() {
-    memset(&shm_buf, 0, SHM_REGION_CAP * SHM_BYTES_PER_REGION);
-    memset(&shm_used, 0, SHM_REGION_CAP * 8);
-    return 0;
+# Where that byte is in shm_buf, or -1 if it is out of bounds
+fn shm_index(region, offset): i64 {
+    if (region < 0 || region >= SHM_REGIONS) { return -1; }
+    if (offset < 0 || offset >= SHM_REGION_SZ) { return -1; }
+    return region * SHM_REGION_SZ + offset;
 }
 
-# shm_write(region, offset, byte) — returns 1 on success, 0 if OOB.
-fn shm_write(region, offset, byte) {
-    if (region < 0) { return 0; }
-    if (region >= SHM_REGION_CAP) { return 0; }
-    if (offset < 0) { return 0; }
-    if (offset >= SHM_BYTES_PER_REGION) { return 0; }
-    store8(&shm_buf + region * SHM_BYTES_PER_REGION + offset, byte);
-    var used = load64(&shm_used + region * 8);
-    if (offset + 1 > used) {
-        store64(&shm_used + region * 8, offset + 1);
-    }
-    return 1;
+fn shm_write(region, offset, byte): bool {
+    var at = shm_index(region, offset);
+    if (at < 0) { return false; }
+    shm_buf[at] = byte;
+    return true;
 }
 
-# shm_read(region, offset) — returns byte (0..255), or -1 if OOB.
-fn shm_read(region, offset) {
-    if (region < 0) { return 0 - 1; }
-    if (region >= SHM_REGION_CAP) { return 0 - 1; }
-    if (offset < 0) { return 0 - 1; }
-    if (offset >= SHM_BYTES_PER_REGION) { return 0 - 1; }
-    return load8(&shm_buf + region * SHM_BYTES_PER_REGION + offset);
+# Returns the byte (0..255), or -1 if it is out of bounds.
+fn shm_read(region, offset): i64 {
+    var at = shm_index(region, offset);
+    if (at < 0) { return -1; }
+    return shm_buf[at];
 }
 
 # === Pipe (bounded FIFO) ===
-var PIPE_CAP = 8;
-var pipe_buf: u8[8];
-var pipe_head = 0;              # next read position
-var pipe_count = 0;             # bytes currently in pipe
+const PIPE_CAP = 8;
 
-fn pipe_init() {
-    memset(&pipe_buf, 0, PIPE_CAP);
-    pipe_head = 0;
-    pipe_count = 0;
-    return 0;
-}
+# A ring: the bytes waiting are the `count` ones from `head` on, going round
+# from the end of buf to its start.
+struct Pipe { head; count; buf: u8[PIPE_CAP]; }
 
-fn pipe_write_byte(byte) {
-    if (pipe_count >= PIPE_CAP) { return 0; }
-    var tail = pipe_head + pipe_count;
-    if (tail >= PIPE_CAP) { tail = tail - PIPE_CAP; }
-    store8(&pipe_buf + tail, byte);
-    pipe_count = pipe_count + 1;
-    return 1;
-}
+impl Pipe {
+    fn init(self: *Pipe): i64 {
+        self.head = 0;
+        self.count = 0;
+        return 0;
+    }
 
-# pipe_read_byte() — returns byte (0..255), or -1 if empty.
-fn pipe_read_byte() {
-    if (pipe_count == 0) { return 0 - 1; }
-    var b = load8(&pipe_buf + pipe_head);
-    pipe_head = pipe_head + 1;
-    if (pipe_head >= PIPE_CAP) { pipe_head = 0; }
-    pipe_count = pipe_count - 1;
-    return b;
+    # Returns false if the pipe is full.
+    fn write(self: *Pipe, byte): bool {
+        if (self.count == PIPE_CAP) { return false; }
+        self.buf[(self.head + self.count) % PIPE_CAP] = byte;
+        self.count += 1;
+        return true;
+    }
+
+    # Returns the byte (0..255), or -1 if the pipe is empty.
+    fn read(self: *Pipe): i64 {
+        if (self.count == 0) { return -1; }
+        var b = self.buf[self.head];
+        self.head = (self.head + 1) % PIPE_CAP;
+        self.count -= 1;
+        return b;
+    }
 }
 
 # === Channel (named endpoint message channel) ===
-# Endpoints are integer IDs. Each endpoint has its own RX queue.
-var CHAN_CAP = 4;               # 4 endpoints
-var CHAN_QUEUE_CAP = 8;         # 8 messages per endpoint
-var chan_open: i64[4];              # 4 × 8 — 1 = endpoint open, 0 = closed
-var chan_queue: i64[32];            # 4 × 8 messages × 8 bytes per i64
-var chan_count: i64[4];             # 4 × 8 — messages waiting per endpoint
+# An endpoint's name is its index here; a Unix socket's is a path.
+const ENDPOINTS = 4;
+const QUEUE_CAP = 8;
 
-fn chan_init() {
-    memset(&chan_open, 0, CHAN_CAP * 8);
-    memset(&chan_queue, 0, CHAN_CAP * CHAN_QUEUE_CAP * 8);
-    memset(&chan_count, 0, CHAN_CAP * 8);
-    return 0;
+struct Endpoint { listening: bool; count; queue: i64[QUEUE_CAP]; }
+var endpoints: Endpoint[ENDPOINTS];
+
+# The endpoint of that name, or 0 if there can be none
+fn endpoint(name): *Endpoint {
+    if (name < 0 || name >= ENDPOINTS) { return 0; }
+    var first: *Endpoint = &endpoints;
+    return first + name;
 }
 
-fn chan_listen(endpoint) {
-    if (endpoint < 0) { return 0; }
-    if (endpoint >= CHAN_CAP) { return 0; }
-    store64(&chan_open + endpoint * 8, 1);
-    return 1;
+fn ep_listen(name): bool {
+    var e: *Endpoint = endpoint(name);
+    if (e == 0) { return false; }
+    e.listening = true;
+    return true;
 }
 
-# ipc_chan_send(dst, msg) — returns 1 on success, 0 if dst not listening or queue full.
-# NB: these are prefixed to avoid shadowing the stdlib. Defining `chan_send`, `chan_recv`
-# here would collide with lib/thread.cyr ("last definition wins"), which
-# silently redirects any stdlib code path that calls them into this file's
-# demo versions. That class of shadow segfaulted gpu_memory_pooling once a
-# single stdlib allocation was added.
-fn ipc_chan_send(dst, msg) {
-    if (dst < 0) { return 0; }
-    if (dst >= CHAN_CAP) { return 0; }
-    if (load64(&chan_open + dst * 8) != 1) { return 0; }
-    var n = load64(&chan_count + dst * 8);
-    if (n >= CHAN_QUEUE_CAP) { return 0; }
-    store64(&chan_queue + dst * CHAN_QUEUE_CAP * 8 + n * 8, msg);
-    store64(&chan_count + dst * 8, n + 1);
-    return 1;
+# Returns false if nobody listens there or the queue is full.
+fn ep_send(name, msg): bool {
+    var e: *Endpoint = endpoint(name);
+    if (e == 0 || !e.listening) { return false; }
+    if (e.count == QUEUE_CAP) { return false; }
+    e.queue[e.count] = msg;
+    e.count += 1;
+    return true;
 }
 
-# ipc_chan_recv(endpoint) — returns msg, or -1 if empty / not open.
-fn ipc_chan_recv(endpoint) {
-    if (endpoint < 0) { return 0 - 1; }
-    if (endpoint >= CHAN_CAP) { return 0 - 1; }
-    if (load64(&chan_open + endpoint * 8) != 1) { return 0 - 1; }
-    var n = load64(&chan_count + endpoint * 8);
-    if (n == 0) { return 0 - 1; }
-    var msg = load64(&chan_queue + endpoint * CHAN_QUEUE_CAP * 8);
-    # Shift queue down (FIFO) — small queue, naive O(n).
-    var i = 0;
-    while (i < n - 1) {
-        var nxt = load64(&chan_queue + endpoint * CHAN_QUEUE_CAP * 8 + (i + 1) * 8);
-        store64(&chan_queue + endpoint * CHAN_QUEUE_CAP * 8 + i * 8, nxt);
-        i = i + 1;
-    }
-    store64(&chan_count + endpoint * 8, n - 1);
+# Returns the oldest message, or -1 if there is none or nobody listens.
+fn ep_recv(name): i64 {
+    var e: *Endpoint = endpoint(name);
+    if (e == 0 || !e.listening || e.count == 0) { return -1; }
+    var msg = e.queue[0];
+    e.count -= 1;
+    # Move the rest down: the queue is short. A ring, as in Pipe, would not.
+    for i in 0..e.count { e.queue[i] = e.queue[i + 1]; }
     return msg;
 }
 
-fn main() {
+fn main(): i64 {
     alloc_init();
 
     test_group("ipc");
 
     # === Shared memory ===
-    shm_init();
     # "Process A" writes byte 0xA1 at region 1, offset 5
     var ok_w = shm_write(1, 5, 0xA1);
-    assert_eq(ok_w, 1, "shm_write succeeds");
+    assert(ok_w, "shm_write succeeds");
     # "Process B" reads from the same region/offset → sees the same byte
     var got = shm_read(1, 5);
     assert_eq(got, 0xA1, "shm: writer/reader see same byte");
@@ -161,58 +132,54 @@ fn main() {
     assert_eq(shm_read(2, 5), 0, "other region untouched");
     # OOB write rejected
     var oob_w = shm_write(1, 99, 0xFF);
-    assert_eq(oob_w, 0, "shm OOB write rejected");
+    assert(!oob_w, "shm OOB write rejected");
     # OOB read returns -1
     var oob_r = shm_read(1, 99);
-    assert_eq(oob_r, 0 - 1, "shm OOB read → -1");
+    assert_eq(oob_r, -1, "shm OOB read → -1");
 
     # === Pipe ===
-    pipe_init();
+    var pipe: Pipe;
+    pipe.init();
     # FIFO order: write A B C, read A B C
-    pipe_write_byte(65);    # 'A'
-    pipe_write_byte(66);    # 'B'
-    pipe_write_byte(67);    # 'C'
-    assert_eq(pipe_read_byte(), 65, "pipe FIFO: A first");
-    assert_eq(pipe_read_byte(), 66, "pipe FIFO: B second");
-    assert_eq(pipe_read_byte(), 67, "pipe FIFO: C third");
+    pipe.write('A');
+    pipe.write('B');
+    pipe.write('C');
+    assert_eq(pipe.read(), 'A', "pipe FIFO: A first");
+    assert_eq(pipe.read(), 'B', "pipe FIFO: B second");
+    assert_eq(pipe.read(), 'C', "pipe FIFO: C third");
     # Empty after drain
-    assert_eq(pipe_read_byte(), 0 - 1, "pipe empty → -1");
+    assert_eq(pipe.read(), -1, "pipe empty → -1");
 
     # Pipe full → write returns 0
-    pipe_init();
-    var i = 0;
-    while (i < PIPE_CAP) {
-        pipe_write_byte(i + 100);
-        i = i + 1;
-    }
-    var full_w = pipe_write_byte(99);
-    assert_eq(full_w, 0, "pipe full → write rejected");
+    pipe.init();
+    for i in 0..PIPE_CAP { pipe.write(i + 100); }
+    var full_w = pipe.write(99);
+    assert(!full_w, "pipe full → write rejected");
 
     # Drain one, write succeeds again (ring buffer wrap-around)
-    pipe_read_byte();
-    var post_drain = pipe_write_byte(99);
-    assert_eq(post_drain, 1, "post-drain write succeeds (ring wrap)");
+    pipe.read();
+    var post_drain = pipe.write(99);
+    assert(post_drain, "post-drain write succeeds (ring wrap)");
 
     # === Channel ===
-    chan_init();
     # Send to endpoint that's not listening → fail
-    var no_listen = ipc_chan_send(1, 0xDEADBEEF);
-    assert_eq(no_listen, 0, "send to non-listening endpoint rejected");
+    var no_listen = ep_send(1, 0xDEADBEEF);
+    assert(!no_listen, "send to non-listening endpoint rejected");
     # Listen + send
-    chan_listen(1);
-    var sent1 = ipc_chan_send(1, 0xCAFE);
-    var sent2 = ipc_chan_send(1, 0xBABE);
-    assert_eq(sent1, 1, "send #1 ok");
-    assert_eq(sent2, 1, "send #2 ok");
+    ep_listen(1);
+    var sent1 = ep_send(1, 0xCAFE);
+    var sent2 = ep_send(1, 0xBABE);
+    assert(sent1, "send #1 ok");
+    assert(sent2, "send #2 ok");
     # Recv FIFO
-    assert_eq(ipc_chan_recv(1), 0xCAFE, "recv #1 = first sent");
-    assert_eq(ipc_chan_recv(1), 0xBABE, "recv #2 = second sent");
-    assert_eq(ipc_chan_recv(1), 0 - 1, "recv on empty → -1");
+    assert_eq(ep_recv(1), 0xCAFE, "recv #1 = first sent");
+    assert_eq(ep_recv(1), 0xBABE, "recv #2 = second sent");
+    assert_eq(ep_recv(1), -1, "recv on empty → -1");
     # Recv from endpoint that never listened → -1
-    assert_eq(ipc_chan_recv(2), 0 - 1, "recv on unopened endpoint → -1");
+    assert_eq(ep_recv(2), -1, "recv on unopened endpoint → -1");
 
     return assert_summary();
 }
 
-var r = main();
-syscall(SYS_EXIT, r);
+var exit_code = main();
+sys_exit_group(exit_code);

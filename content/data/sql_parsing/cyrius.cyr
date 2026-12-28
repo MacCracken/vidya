@@ -4,168 +4,149 @@
 include "lib/syscalls.cyr"
 include "lib/string.cyr"
 include "lib/alloc.cyr"
-include "lib/freelist.cyr"
 include "lib/fmt.cyr"
 include "lib/assert.cyr"
 
 enum Tok {
-    T_EOF = 0; T_IDENT = 1; T_INT = 2; T_STAR = 3;
-    T_EQ = 4; T_LPAREN = 5; T_RPAREN = 6; T_COMMA = 7;
-    T_SELECT = 10; T_FROM = 11; T_WHERE = 12;
+    T_EOF = 0; T_IDENT; T_INT; T_STAR; T_EQ; T_LPAREN; T_RPAREN; T_COMMA;
+    T_SELECT = 10; T_FROM; T_WHERE;
     T_ERR = 99;   # a byte the lexer does not know — reported, never skipped
 }
 
-# Token buffer: SQL_TOK_CAP slots of 24 bytes (kind, ptr, len); the last slot
-# is reserved for T_EOF, so a query needing more tokens is REJECTED (-1)
-# instead of silently truncated.
-enum SqlCap { SQL_TOK_CAP = 64; }
+# text points into the query, so a token costs no copy; it is not
+# NUL-terminated, hence len
+struct Token { kind: Tok; text; len; }
 
-var _toks = 0;
-var _ntoks = 0;
+# The last slot is reserved for T_EOF, so a query needing more tokens is
+# REJECTED (-1) instead of silently truncated.
+const TOK_CAP = 64;
+var toks: Token[TOK_CAP];
+var ntoks = 0;
 
-fn _tset(i, t, p, l) {
-    store64(_toks + i * 24, t);
-    store64(_toks + i * 24 + 8, p);
-    store64(_toks + i * 24 + 16, l);
+fn tok(i): *Token {
+    var first: *Token = &toks;
+    return first + i;
 }
-fn _tt(i) { return load64(_toks + i * 24); }
 
-fn _upper(c) { if (c >= 97) { if (c <= 122) { return c - 32; } } return c; }
-
-fn _is_alpha(c) {
-    if (c >= 65) { if (c <= 90)  { return 1; } }
-    if (c >= 97) { if (c <= 122) { return 1; } }
-    if (c == 95) { return 1; }
+# Write slot ntoks without counting it
+fn tok_set(kind: Tok, text, len): i64 {
+    var t: *Token = tok(ntoks);
+    t.kind = kind;
+    t.text = text;
+    t.len = len;
     return 0;
 }
 
-fn _is_alnum(c) {
-    if (_is_alpha(c)) { return 1; }
-    if (c >= 48) { if (c <= 57) { return 1; } }
-    return 0;
+fn upper(c): i64 { return if (c >= 'a' && c <= 'z') { c - 32 } else { c }; }
+
+fn is_blank(c): bool { return c == ' ' || c == '\t'; }
+
+fn is_decimal(c): bool { return c >= '0' && c <= '9'; }
+
+fn is_letter(c): bool {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_';
 }
 
-fn _kw(p, l, kw) {
-    var kl = strlen(kw);
-    if (l != kl) { return 0; }
-    for (var i = 0; i < l; i = i + 1) {
-        if (_upper(load8(p + i)) != load8(kw + i)) { return 0; }
+fn is_alnum(c): bool { return is_letter(c) || is_decimal(c); }
+
+# Case-insensitive, for a keyword kw in upper case
+fn word_is(text: *u8, len, kw: *u8): bool {
+    if (len != strlen(kw)) { return false; }
+    for i in 0..len {
+        if (upper(text[i]) != kw[i]) { return false; }
     }
-    return 1;
+    return true;
 }
 
-fn _classify(p, l) {
-    if (_kw(p, l, "SELECT")) { return T_SELECT; }
-    if (_kw(p, l, "FROM"))   { return T_FROM; }
-    if (_kw(p, l, "WHERE"))  { return T_WHERE; }
+# A keyword's token kind, else T_IDENT
+fn word_kind(text, len): i64 {
+    if (word_is(text, len, "SELECT")) { return T_SELECT; }
+    if (word_is(text, len, "FROM")) { return T_FROM; }
+    if (word_is(text, len, "WHERE")) { return T_WHERE; }
     return T_IDENT;
 }
 
-# Scan identifier length from position
-# NB: these are prefixed to avoid shadowing the stdlib. Defining `_scan_ident`
-# here would collide with lib/vyakarana.cyr ("last definition wins"), which
-# silently redirects any stdlib code path that calls them into this file's
-# demo versions. That class of shadow segfaulted gpu_memory_pooling once a
-# single stdlib allocation was added.
-fn _sql_scan_ident(sql, start, slen) {
-    var pos = start;
-    var done = 0;
-    while (done == 0) {
-        if (pos >= slen) { done = 1; continue; }
-        if (_is_alnum(load8(sql + pos)) == 0) { done = 1; continue; }
-        pos = pos + 1;
+fn punct_kind(c): i64 {
+    switch (c) {
+        case '*': return T_STAR;
+        case '=': return T_EQ;
+        case '(': return T_LPAREN;
+        case ')': return T_RPAREN;
+        case ',': return T_COMMA;
     }
-    return pos;
+    return T_ERR;
 }
 
-fn tokenize(sql) {
-    var pos = 0;
-    var n = 0;
+# Fills toks and ends them with T_EOF. Returns the number of tokens before
+# it, or -1 if the query has more than TOK_CAP - 1.
+fn tokenize(sql: *u8): i64 {
     var slen = strlen(sql);
+    var pos = 0;
+    ntoks = 0;
     while (pos < slen) {
-        if (n >= SQL_TOK_CAP - 1) {
-            _tset(n, T_EOF, 0, 0);
-            _ntoks = n;
-            return 0 - 1;
-        }
-        var c = load8(sql + pos);
-        if (c == 32) { pos = pos + 1; continue; }
-        if (c == 9)  { pos = pos + 1; continue; }
-
-        if (_is_alpha(c)) {
-            var end = _sql_scan_ident(sql, pos, slen);
-            _tset(n, _classify(sql + pos, end - pos), sql + pos, end - pos);
-            n = n + 1;
-            pos = end;
+        var c = sql[pos];
+        if (is_blank(c)) {
+            pos += 1;
             continue;
         }
-
-        if (c >= 48) {
-            if (c <= 57) {
-                var end = pos;
-                var d2 = 0;
-                while (d2 == 0) {
-                    if (end >= slen) { d2 = 1; continue; }
-                    var dc = load8(sql + end);
-                    if (dc < 48) { d2 = 1; continue; }
-                    if (dc > 57) { d2 = 1; continue; }
-                    end = end + 1;
-                }
-                _tset(n, T_INT, sql + pos, end - pos);
-                n = n + 1;
-                pos = end;
-                continue;
-            }
+        if (ntoks == TOK_CAP - 1) {
+            tok_set(T_EOF, 0, 0);
+            return -1;
         }
 
-        if (c == 42) { _tset(n, T_STAR, sql + pos, 1); }
-        elif (c == 61) { _tset(n, T_EQ, sql + pos, 1); }
-        elif (c == 40) { _tset(n, T_LPAREN, sql + pos, 1); }
-        elif (c == 41) { _tset(n, T_RPAREN, sql + pos, 1); }
-        elif (c == 44) { _tset(n, T_COMMA, sql + pos, 1); }
-        else { _tset(n, T_ERR, sql + pos, 1); }   # every slot n counts is written
-        n = n + 1;
-        pos = pos + 1;
+        var start = pos;
+        pos += 1;
+        var kind = T_ERR;
+        if (is_letter(c)) {
+            while (pos < slen && is_alnum(sql[pos])) { pos += 1; }
+            kind = word_kind(sql + start, pos - start);
+        } elif (is_decimal(c)) {
+            while (pos < slen && is_decimal(sql[pos])) { pos += 1; }
+            kind = T_INT;
+        } else {
+            kind = punct_kind(c);
+        }
+        tok_set(kind, sql + start, pos - start);
+        ntoks += 1;
     }
-    _tset(n, T_EOF, 0, 0);
-    _ntoks = n;
-    return n;
+    tok_set(T_EOF, 0, 0);
+    return ntoks;
 }
 
-fn main() {
+fn main(): i64 {
     alloc_init();
-    fl_init();
-    _toks = fl_alloc(SQL_TOK_CAP * 24);
-    if (_toks == 0) { return 1; }
 
     test_group("sql tokenizer");
 
     tokenize("SELECT * FROM users WHERE id = 1");
-    assert_eq(_tt(0), T_SELECT, "SELECT");
-    assert_eq(_tt(1), T_STAR, "*");
-    assert_eq(_tt(2), T_FROM, "FROM");
-    assert_eq(_tt(3), T_IDENT, "users");
-    assert_eq(_tt(4), T_WHERE, "WHERE");
-    assert_eq(_tt(5), T_IDENT, "id");
-    assert_eq(_tt(6), T_EQ, "=");
-    assert_eq(_tt(7), T_INT, "1");
+    assert_eq(tok(0).kind, T_SELECT, "SELECT");
+    assert_eq(tok(1).kind, T_STAR, "*");
+    assert_eq(tok(2).kind, T_FROM, "FROM");
+    assert_eq(tok(3).kind, T_IDENT, "users");
+    assert_eq(tok(4).kind, T_WHERE, "WHERE");
+    assert_eq(tok(5).kind, T_IDENT, "id");
+    assert_eq(tok(6).kind, T_EQ, "=");
+    assert_eq(tok(7).kind, T_INT, "1");
 
     # Case insensitive
     tokenize("select * from T");
-    assert_eq(_tt(0), T_SELECT, "lowercase select");
-    assert_eq(_tt(2), T_FROM, "lowercase from");
+    assert_eq(tok(0).kind, T_SELECT, "lowercase select");
+    assert_eq(tok(2).kind, T_FROM, "lowercase from");
 
     # Unknown byte: a T_ERR token, not whatever the previous query left in
     # that slot (slot 1 held T_STAR from "select * from T").
     tokenize("SELECT ; FROM");
-    assert_eq(_tt(1), T_ERR, "';' is a T_ERR token, not a stale slot");
-    assert_eq(_tt(2), T_FROM, "lexing continues after the error token");
+    assert_eq(tok(1).kind, T_ERR, "';' is a T_ERR token, not a stale slot");
+    assert_eq(tok(2).kind, T_FROM, "lexing continues after the error token");
 
     # Capacity: 70 tokens do not fit 64 slots — rejected, not truncated.
-    assert_eq(tokenize("* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * "), 0 - 1, "over-capacity query rejected");
+    var stars: u8[71];
+    memset(&stars, '*', 70);
+    stars[70] = 0;
+    assert_eq(tokenize(&stars), -1, "over-capacity query rejected");
 
     return assert_summary();
 }
 
-var r = main();
-syscall(SYS_EXIT, r);
+var exit_code = main();
+sys_exit_group(exit_code);

@@ -7,6 +7,128 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.0.3] — 2026-12-28
+
+The Cyrius examples are written in today's Cyrius, vidya builds with cyrius
+6.8.5, and 32 checks in the other languages that could not fail now can.
+
+### Changed — all 80 Cyrius examples
+
+Most of them dated from when Cyrius had little but i64 words and raw memory,
+and still read that way. Every one is rewritten to the current language, with
+every check it had: the labels and expected values that the other languages
+mirror are the same.
+
+| Uses in the 80 examples | Before | After |
+|---|---|---|
+| raw `load64` / `store64` and their narrow forms | 1,198 | 20 |
+| raw `syscall(..)` | 113 | 0 |
+| structs | 20 | 118 |
+| `const` | 3 | 238 |
+| ranges, `for i in 0..n` | 5 | 221 |
+| `while` | 239 | 38 |
+| `bool` types and values | 0 | 407 |
+| `if` as a value | 0 | 46 |
+| compound assignment | 0 | 220 |
+
+- They are 1,735 lines shorter, 18,507 to 16,772. The 20 raw loads and stores
+  left are where the bytes are the subject.
+- `fundamentals` and `languages` now show what the language has and they did
+  not: threads, a mutex and a channel in `concurrency`; `?` and typed errors in
+  `error_handling`; spans in `tracing`; slices and `defer` in
+  `memory_management`; constant-time comparison and `secret` in `security`;
+  matching on a sum type's payload in `pattern_matching`; trait bounds and a
+  list of `dyn` in `trait_and_typeclass_systems`; all four derives in
+  `macro_systems`.
+- Each passes a stricter check than the gate's: no compiler warning, the same
+  result with bounds checks on, `cyrius fmt` and `cyrius lint` clean. Bugs
+  planted in both versions get past the checks a little less often: 226 of 833
+  now, 266 of 912 before.
+
+### Fixed — bugs the rewrite found
+
+- **`ai/neural_networks`** wrote 4 values into a 3-slot array. As
+  `store64(&a + 24, v)` nothing can see that; as `a[3] = v` the compiler warned.
+- **`networking/fundamentals`**: a socket could send to a peer that had closed,
+  and a reused socket read a byte of the previous connection.
+- **`data/page_management`**: `page_alloc` ignored a failed read or write.
+- **`data/sql_parsing`** refused a query of exactly 63 tokens and a space.
+- **`data/serialization`** told `decode_frame` that a 64-byte buffer held 1,024.
+- **`graphics/sprite_rendering`**: a sprite wider than the screen that starts left
+  of it lost its right-hand columns.
+- **`systems/kernel_topics`**: `write` and `read` returned the buffer's address, not
+  the count. **`systems/filesystems`**: a name of 16 bytes or more was compared
+  past the end of its field.
+- **`games/grid_pathfinding`**: A* could queue a cell twice, so its open set had no
+  proven bound. A new check fails if a step off the grid's edge wraps.
+- Checks that could not fail now can, in `compilers/linking_and_loading` (four),
+  `data/compression`, `data/serialization`, `networking/http_and_web_protocols`,
+  `networking/tls_and_encryption` and `audio/synthesis`.
+
+### Fixed — checks that could not fail, in nine languages
+
+Five checks fed a guard an input that something else refused first, so they
+passed with the guard taken out. The rewrite found them in Cyrius, and the other
+ports had the same ones. Only the inputs changed: labels, expected values and
+counts are as they were.
+
+| Check | What refused it first | Now | Ports |
+|---|---|---|---|
+| `audio/synthesis`, an idle voice is silent | the sine's first sample is 0 anyway | the voice starts at the sine's peak | C, Go, Python, Rust, Shell, TypeScript, Zig |
+| `data/compression`, the bomb guard | the match pointed before the output | a literal comes first | the same without C, and both assembly ports |
+| `data/serialization`, an oversize frame | the payload was missing | the frame is complete | C, Go, Python, Rust, Shell, TypeScript, Zig |
+| `networking/tls_and_encryption`, a legacy cipher | the client did not offer it | both sides offer it | the same seven, and both assembly ports |
+| `networking/http_and_web_protocols`, the body cap | the body was missing | the body is there | C |
+
+Each of the 32 was run with its guard switched off: the old check passed, and
+the new one fails.
+
+### Fixed — false statements about Cyrius
+
+- `macro_systems` said that `==` on a struct calls `T_eq`. Only `+ - * /` can be
+  defined. `module_systems` said both that the order of definitions matters and
+  that it does not (it does not), and that `mod` prefixes functions only: it has
+  covered globals and constants since 6.7.23.
+- `concept.toml`: the ten Cyrius patterns used `//` comments, which do not compile.
+  Each is now code that was built. Gone or corrected: `break` that may not leave a
+  loop, no negative literals, `~` in a kernel, nested `for` loops, loop variables
+  that leak, and what a kernel's initializers do.
+- Also in `concept.toml`: ninja compares mtimes (`build_systems` said it hashes
+  inputs), and C reads a `for` loop's bound on every pass, as Cyrius does.
+- **The Cyrius reference** (`content/cyrius/language/`): the guide for agents had
+  `assert_summary` returning the number of passes, and called a correct test shape
+  wrong. `*p` through a narrow pointer reads its own width, not 8 bytes.
+
+### Added
+
+- **`current_idioms`** in `content/cyrius/language/agents.cyml`: the current form
+  beside each old one, and what trips you on the way. Every row was built and run.
+
+### Changed — toolchain
+
+- **cyrius 6.7.24 → 6.8.5**, with bayan 1.11.9, sandhi 1.14.15, sigil 3.16.2 and
+  sakshi 2.7.3 from its stdlib. vidya needed no change for it. 143 HTTP requests,
+  14 of them malformed or unusual, are answered byte for byte as by 3.0.2, and so
+  are the commands compared.
+- vidya's own source uses `const`, compound assignment, negative literals and array
+  subscripts, and ends through `sys_exit_group`. No behaviour changes.
+- The other languages needed nothing: CI installs the latest release of each, and
+  was green on Rust 1.101, TypeScript 7.1, Go 1.27.5 and Zig 0.17.1 on 2026-12-28.
+
+### Performance
+
+- Medians of 11 alternating runs of `tests/vidya.bcyr` against 3.0.2, over the same
+  content: ten of twelve rows are within 5 %, but for `reg_get_miss`, which moves by
+  more between runs of one binary. **`load_all` is 27 % slower (3.75 → 4.78 ms) and
+  `load_concept` 19 %.** Loading the whole corpus, which happens at start and on a
+  hot reload, takes 11 % longer.
+- That is where this build's functions land in memory, not more work. The count of
+  instructions is the same (7.58 and 7.59 billion for 60 loads), the TOML scanner's
+  machine code is identical, and the same compiler and library run at 3.0.2's speed
+  when the program includes its modules in another order.
+- The binary grew by 74,392 B to 2,235,352 B, and by 66,184 B to 2,726,840 B on
+  aarch64: the library is larger.
+
 ## [3.0.2] — 2026-12-28
 
 Blood joins the corpus as its twelfth language, in half of the topics, CI checks

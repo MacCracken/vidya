@@ -114,7 +114,8 @@ function main(): void {
   const trunc = new Uint8Array([100, 0x42, 0x43, 0x44, 0x45, 0x46]);
   if (decodeFrame(trunc, MAX_MSG_SIZE) !== null) throw new Error("trunc");
 
-  const over = encodeVarint(9999n);
+  // Complete, so only its length can be the reason
+  const over = encodeFrame(new Uint8Array(9999));
   if (decodeFrame(over, MAX_MSG_SIZE) !== null) throw new Error("oversize");
 
   console.log("serialization: 15/15 ok");

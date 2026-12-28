@@ -116,8 +116,9 @@ int main(void) {
     uint16_t srv[] = { TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384 };
     uint16_t cli[] = { TLS_AES_128_GCM_SHA256, TLS_CHACHA20_POLY1305_SHA256 };
     assert(pick_cipher(srv, 2, cli, 2) == TLS_AES_128_GCM_SHA256);
-    uint16_t srv_legacy[] = { TLS_RSA_AES_128_CBC_SHA };
-    assert(pick_cipher(srv_legacy, 1, cli, 2) == 0);
+    /* Both sides have it, and it is refused all the same */
+    uint16_t legacy[] = { TLS_RSA_AES_128_CBC_SHA };
+    assert(pick_cipher(legacy, 1, legacy, 1) == 0);
 
     Cert leaf = {100, 200}, inter = {200, 300}, root = {300, 300};
     Cert chain[] = { leaf, inter, root };

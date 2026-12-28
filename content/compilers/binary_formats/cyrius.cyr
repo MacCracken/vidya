@@ -1,106 +1,134 @@
 # Vidya — Binary Formats in Cyrius
 #
-# PATTERN-FOCUSED: documents the ELF64 executable format through
-# Cyrius's own output, and checks it against the running binary
-# (/proc/self/exe) rather than against literals.
+# The ELF64 executable format, read back from this program's own file (/proc/self/exe) through two
+# packed structs, Ehdr and Phdr, so the checks run against a real header and not against literals.
 #
-# The bootstrap shape (the seed and the early cc2 compiler) was the
-# simplest valid Linux executable: a flat ELF, no dynamic linking, no
-# relocations, no section headers:
-#   Bytes 0-63:   ELF header (64 bytes)
-#   Bytes 64-119: Program header (56 bytes, one RWX PT_LOAD)
-#   Bytes 120+:   Machine code + data      (entry = BASE + 120)
-#
-# Today's compiler, cycc (6.7.18), still emits a static ET_EXEC with no
-# dynamic linking, but with TWO PT_LOADs — code R+X and data R+W (W^X by
-# default since v6.3.12; CYRIUS_WX=0 opts back into one RWE segment) —
-# so the entry is BASE + 64 + 2*56 = 0x4000B0, plus a small section
-# header table (5 entries) for tools. The kernel reads only the ELF
-# header and the program headers.
+# The bootstrap shape (the seed and the first compiler) is the simplest valid Linux executable:
+#   bytes 0-63 ELF header, 64-119 one RWX PT_LOAD, 120+ code and data (entry = BASE + 120)
+# cycc, today's compiler, also writes a static ET_EXEC, but with TWO PT_LOADs, code R+X and data R+W
+# (W^X; CYRIUS_WX=0 gives one RWE segment), so its entry is BASE + 64 + 2 * 56 = 0x4000B0. It adds a
+# small section table for tools: the kernel reads only the ELF header and the program headers.
+# The last part covers Mach-O on Apple Silicon.
 
 include "lib/string.cyr"
 include "lib/fmt.cyr"
 include "lib/alloc.cyr"
 include "lib/assert.cyr"
 include "lib/syscalls.cyr"
+include "lib/io.cyr"
+
+# Struct fields are packed in declaration order, so a struct with the format's field widths IS the
+# file layout. The asserts stop the build if a field is missing or has the wrong width.
+struct Ehdr {
+    e_ident: u8[16];      # magic, class, byte order, version, ABI
+    e_type: u16;          # @16
+    e_machine: u16;       # @18
+    e_version: u32;
+    e_entry: u64;         # @24, the virtual address of the first instruction
+    e_phoff: u64;         # @32, file offset of the program headers
+    e_shoff: u64;         # @40, file offset of the section headers, 0 for none
+    e_flags: u32;
+    e_ehsize: u16;        # @52
+    e_phentsize: u16;     # @54
+    e_phnum: u16;         # @56
+    e_shentsize: u16;
+    e_shnum: u16;         # @60
+    e_shstrndx: u16;
+}
+#assert sizeof(Ehdr) == 64, "an ELF64 header is 64 bytes"
+
+struct Phdr {
+    p_type: u32;
+    p_flags: u32;         # @4
+    p_offset: u64;        # @8, where the segment starts in the file
+    p_vaddr: u64;         # @16, where it is mapped
+    p_paddr: u64;
+    p_filesz: u64;        # @32
+    p_memsz: u64;         # @40, the part beyond p_filesz is zero-filled
+    p_align: u64;         # @48
+}
+#assert sizeof(Phdr) == 56, "an ELF64 program header is 56 bytes"
+
+enum SegType { PT_LOAD = 1; PT_DYNAMIC = 2; PT_INTERP = 3; }
+enum SegFlags { PF_X = 1; PF_W = 2; PF_R = 4; }
+
+const BASE = 0x400000;                                 # where a static executable is mapped
+const HEADERS = sizeof(Ehdr) + sizeof(Phdr);           # the one-segment bootstrap shape
 
 # The running program's own first 256 bytes: ELF header + program headers.
 var self_hdr: u8[256];
 var self_hdr_len = 0;
 
-# Read /proc/self/exe's header once. Returns 1 on success, 0 on failure.
-fn read_self_header() {
-    if (self_hdr_len > 0) { return 1; }
-    var fd = syscall(SYS_OPEN, "/proc/self/exe", 0, 0);
-    if (fd < 0) { return 0; }
-    var n = syscall(SYS_READ, fd, &self_hdr, 256);
-    syscall(SYS_CLOSE, fd);
-    if (n < 64) { return 0; }
+# Read /proc/self/exe's header, once.
+fn read_self_header(): bool {
+    if (self_hdr_len > 0) { return true; }
+    var fd = file_open("/proc/self/exe", O_RDONLY, 0);
+    if (fd < 0) { return false; }
+    var n = file_read(fd, &self_hdr, 256);
+    file_close(fd);
+    if (n < sizeof(Ehdr)) { return false; }
     self_hdr_len = n;
-    return 1;
+    return true;
+}
+
+fn self_ehdr(): *Ehdr { return &self_hdr; }
+
+fn self_phdr(i): *Phdr {
+    var first: *Phdr = &self_hdr + sizeof(Ehdr);
+    return first + i;
 }
 
 # ================================================================
-# Binary Layout — the bootstrap (seed / cc2) shape
+# Binary Layout — the bootstrap shape
 # ================================================================
-# The bootstrap output is the simplest valid ELF:
 #   ehdr (64B) + phdr (56B) + code (NB) + data (MB)
 # All in one PT_LOAD segment. No gaps, no alignment padding.
-# (cycc's current two-segment layout is checked from /proc/self/exe below.)
+# (cycc's two-segment layout is checked from /proc/self/exe below.)
 
-fn test_binary_layout() {
-    var ehdr_size = 64;
-    var phdr_size = 56;
-    var header_total = ehdr_size + phdr_size;
-    assert_eq(header_total, 120, "header overhead = 120 bytes");
+fn test_binary_layout(): i64 {
+    assert_eq(HEADERS, 120, "header overhead = 120 bytes");
 
-    # Code starts at offset 120
-    var code_start = header_total;
+    # Code starts right after the headers.
+    var code_start = HEADERS;
     assert_eq(code_start, 120, "code starts at byte 120");
 
-    # Data (string literals, variables) follows code
-    # For a seed binary with 79 bytes of code+data:
+    # Data (string literals, variables) follows the code. The seed's "Hello, Cyrius!" has 79 bytes
+    # of code and data:
     var seed_code_data = 79;
-    var seed_total = header_total + seed_code_data;
-    assert_eq(seed_total, 199, "seed binary = 199 bytes");
+    assert_eq(HEADERS + seed_code_data, 199, "seed binary = 199 bytes");
 
-    # For stage1a with constant-folded output:
-    # mov rdi, result (7B) + push rdi (1B) + 16 bytes template = 24B code
-    # But code is padded to 24B (3 qwords) for alignment
-    var stage1a_code = 24;
-    var stage1a_total = header_total + stage1a_code;
-    assert_eq(stage1a_total, 144, "stage1a output = 144 bytes");
+    # stage1a folded a whole program into exit(result):
+    #   mov rdi, imm64 (10B) + mov rax, imm64 (10B) + syscall (2B) = 22B
+    # padded with two nops to 24B, so it can be copied as 3 qwords.
+    var stage1a_code = 10 + 10 + 2 + 2;
+    assert_eq(HEADERS + stage1a_code, 144, "stage1a output = 144 bytes");
     return 0;
 }
 
 # ================================================================
 # ELF Header — 64 bytes, read back from the running binary
 # ================================================================
-# Field offsets (ELF64): e_ident[16], e_type @16, e_machine @18,
-# e_entry @24, e_phoff @32, e_ehsize @52, e_phentsize @54, e_phnum @56,
-# e_shnum @60.
 
-fn test_elf_header_constants() {
-    assert_eq(read_self_header(), 1, "read /proc/self/exe");
-    var h = &self_hdr;
+fn test_elf_header_constants(): i64 {
+    assert(read_self_header(), "read /proc/self/exe");
+    var h: *Ehdr = self_ehdr();
     # Magic: \x7fELF
-    assert_eq(load8(h + 0), 0x7F, "magic 0x7F");
-    assert_eq(load8(h + 1), 0x45, "magic 'E'");
-    assert_eq(load8(h + 2), 0x4C, "magic 'L'");
-    assert_eq(load8(h + 3), 0x46, "magic 'F'");
-    assert_eq(load8(h + 4), 2, "EI_CLASS = ELFCLASS64");
-    assert_eq(load8(h + 5), 1, "EI_DATA = ELFDATA2LSB (little-endian)");
-    assert_eq(load16(h + 16), 2, "e_type = ET_EXEC (not PIE, not shared)");
-    assert_eq(load16(h + 18), 62, "e_machine = EM_X86_64 (0x3E)");
-    assert_eq(load16(h + 52), 64, "e_ehsize = 64");
-    assert_eq(load16(h + 54), 56, "e_phentsize = 56");
-    assert_eq(load64(h + 32), 64, "e_phoff = 64: program headers follow the ELF header");
-    # The first instruction sits right after the program headers:
-    # entry = BASE + 64 + e_phnum * 56 (0x4000B0 for cycc's two headers;
-    # it was BASE + 120 = 0x400078 for the one-header bootstrap shape).
-    var phnum = load16(h + 56);
-    assert_eq(load64(h + 24), 0x400000 + 64 + phnum * 56, "e_entry = BASE + headers");
-    assert(load16(h + 60) > 0, "cycc emits a section header table (e_shnum > 0)");
+    assert_eq(h.e_ident[0], 0x7F, "magic 0x7F");
+    assert_eq(h.e_ident[1], 'E', "magic 'E'");
+    assert_eq(h.e_ident[2], 'L', "magic 'L'");
+    assert_eq(h.e_ident[3], 'F', "magic 'F'");
+    assert_eq(h.e_ident[4], 2, "EI_CLASS = ELFCLASS64");
+    assert_eq(h.e_ident[5], 1, "EI_DATA = ELFDATA2LSB (little-endian)");
+    assert_eq(h.e_type, 2, "e_type = ET_EXEC (not PIE, not shared)");
+    assert_eq(h.e_machine, 62, "e_machine = EM_X86_64 (0x3E)");
+    assert_eq(h.e_ehsize, 64, "e_ehsize = 64");
+    assert_eq(h.e_phentsize, 56, "e_phentsize = 56");
+    assert_eq(h.e_phoff, 64, "e_phoff = 64: program headers follow the ELF header");
+    # The first instruction sits right after the program headers: 0x4000B0 for cycc's two,
+    # 0x400078 for the bootstrap's one.
+    var headers = sizeof(Ehdr) + h.e_phnum * sizeof(Phdr);
+    assert_eq(h.e_entry, BASE + headers, "e_entry = BASE + headers");
+    assert(h.e_shnum > 0, "cycc emits a section header table (e_shnum > 0)");
     return 0;
 }
 
@@ -109,29 +137,24 @@ fn test_elf_header_constants() {
 # ================================================================
 # The bootstrap shape used ONE PT_LOAD for everything, flags R+W+X (7).
 # cycc splits code (R+X) from data (R+W), so no page is both writable
-# and executable (W^X). Phdr field offsets: p_type @0, p_flags @4,
-# p_offset @8, p_vaddr @16, p_filesz @32, p_memsz @40, p_align @48.
+# and executable (W^X).
 
-fn test_program_header_constants() {
-    assert_eq(read_self_header(), 1, "read /proc/self/exe");
-    var h = &self_hdr;
-    var phnum = load16(h + 56);
+fn test_program_header_constants(): i64 {
+    assert(read_self_header(), "read /proc/self/exe");
+    var phnum = self_ehdr().e_phnum;
     assert_eq(phnum, 2, "cycc: two PT_LOADs (code, data)");
-    assert(64 + phnum * 56 <= self_hdr_len, "both program headers were read");
-    var code = h + 64;
-    var data = h + 64 + 56;
-    var pf_r = 4;
-    var pf_w = 2;
-    var pf_x = 1;
-    assert_eq(load32(code), 1, "phdr 0 is PT_LOAD");
-    assert_eq(load32(code + 4), pf_r + pf_x, "code segment R+X (no W)");
-    assert_eq(load32(data), 1, "phdr 1 is PT_LOAD");
-    assert_eq(load32(data + 4), pf_r + pf_w, "data segment R+W (no X): W^X");
-    assert_eq(load64(code + 8), 0, "code p_offset = 0 (the headers are mapped too)");
-    assert_eq(load64(code + 16), 0x400000, "code p_vaddr = 0x400000 (static base)");
-    assert_eq(load64(code + 48), 0x1000, "p_align = 4 KB page");
+    assert(sizeof(Ehdr) + phnum * sizeof(Phdr) <= self_hdr_len, "both program headers were read");
+    var code: *Phdr = self_phdr(0);
+    var data: *Phdr = self_phdr(1);
+    assert_eq(code.p_type, PT_LOAD, "phdr 0 is PT_LOAD");
+    assert_eq(code.p_flags, PF_R | PF_X, "code segment R+X (no W)");
+    assert_eq(data.p_type, PT_LOAD, "phdr 1 is PT_LOAD");
+    assert_eq(data.p_flags, PF_R | PF_W, "data segment R+W (no X): W^X");
+    assert_eq(code.p_offset, 0, "code p_offset = 0 (the headers are mapped too)");
+    assert_eq(code.p_vaddr, BASE, "code p_vaddr = 0x400000 (static base)");
+    assert_eq(code.p_align, 0x1000, "p_align = 4 KB page");
     # p_memsz may exceed p_filesz: the excess is zero-filled (variables).
-    assert(load64(data + 40) >= load64(data + 32), "data p_memsz >= p_filesz");
+    assert(data.p_memsz >= data.p_filesz, "data p_memsz >= p_filesz");
     return 0;
 }
 
@@ -142,8 +165,8 @@ fn test_program_header_constants() {
 # bootstrap shape set e_shoff = e_shnum = 0 and still ran; cycc emits a
 # small table (checked above) so tools like readelf and gdb can see it.
 
-fn test_no_sections() {
-    # What a static executable does not need for a static bootstrap binary:
+fn test_no_sections(): i64 {
+    # What a static bootstrap binary does without:
     # .symtab  — no symbols to look up
     # .strtab  — no symbol names
     # .shstrtab — no section names
@@ -154,8 +177,7 @@ fn test_no_sections() {
     # Each section header is 64 bytes. A typical binary has ~20:
     var shdr_size = 64;
     var typical_count = 20;
-    var savings = shdr_size * typical_count;
-    assert_eq(savings, 1280, "saved 1280 bytes vs typical binary");
+    assert_eq(shdr_size * typical_count, 1280, "saved 1280 bytes vs typical binary");
     return 0;
 }
 
@@ -168,26 +190,21 @@ fn test_no_sections() {
 #   GOT/PLT — indirection for external symbols
 #   .dynstr, .dynsym — dynamic symbol tables
 #
-# Cyrius avoids all of this. Every symbol is resolved at compile time.
-# Every address is absolute. The binary is self-contained.
+# A Cyrius executable has none of this. Every symbol is resolved at compile
+# time, every address is absolute, and the file is self-contained.
 
-fn test_no_dynamic_linking() {
-    # PT_INTERP = 3 (dynamic linker path segment)
-    # PT_DYNAMIC = 2 (dynamic linking info segment)
-    # Neither appears in the running binary's program headers.
-    var pt_interp = 3;
-    var pt_dynamic = 2;
-    assert_eq(read_self_header(), 1, "read /proc/self/exe");
-    var phnum = load16(&self_hdr + 56);
-    var dyn_seen = 0;
-    var i = 0;
-    while (i < phnum) {
-        var t = load32(&self_hdr + 64 + i * 56);
-        if (t == pt_interp) { dyn_seen = 1; }
-        if (t == pt_dynamic) { dyn_seen = 1; }
-        i = i + 1;
+fn has_dynamic_segment(phnum): bool {
+    for i in 0..phnum {
+        var t = self_phdr(i).p_type;
+        if (t == PT_INTERP || t == PT_DYNAMIC) { return true; }
     }
-    assert_eq(dyn_seen, 0, "no PT_INTERP / PT_DYNAMIC: statically linked");
+    return false;
+}
+
+fn test_no_dynamic_linking(): i64 {
+    assert(read_self_header(), "read /proc/self/exe");
+    var phnum = self_ehdr().e_phnum;
+    assert(!has_dynamic_segment(phnum), "no PT_INTERP / PT_DYNAMIC: statically linked");
 
     # Dynamic binary program header count: typically 5+
     # PT_PHDR + PT_INTERP + PT_LOAD(code) + PT_LOAD(data) + PT_DYNAMIC
@@ -196,24 +213,25 @@ fn test_no_dynamic_linking() {
 
     # Each additional program header = 56 bytes overhead:
     # 3 more than cycc's 2 (4 more than the bootstrap's 1).
-    assert_eq((dynamic_phnum - phnum) * 56, 168, "dynamic adds 168 bytes of phdrs over cycc's");
+    var extra = (dynamic_phnum - phnum) * sizeof(Phdr);
+    assert_eq(extra, 168, "dynamic adds 168 bytes of phdrs over cycc's");
     return 0;
 }
 
 # ================================================================
 # No Relocations — absolute addressing
 # ================================================================
-# Cyrius emits absolute addresses (BASE + offset) at compile time.
+# A default build has absolute addresses (BASE + offset) in its code.
 # No relocation entries needed. No fixup pass at load time.
 # This works because:
-#   1. The binary is always loaded at BASE_ADDR (not PIE)
+#   1. The binary is always loaded at BASE (`cyrius build --pie` makes a
+#      relocatable one, with RIP-relative addresses instead)
 #   2. All function addresses are known during compilation
 #   3. All data addresses are known after code emission
 
-fn test_absolute_addressing() {
+fn test_absolute_addressing(): i64 {
     # Bootstrap shape: code starts right after the one 56-byte phdr.
-    var base = 0x400000;
-    var code_start = base + 120;
+    var code_start = BASE + HEADERS;
 
     # Function at code offset 200:
     var func_offset = 200;
@@ -228,7 +246,7 @@ fn test_absolute_addressing() {
     var data_start = code_start + code_padded;
     # Variable 0 at data_start, variable 1 at data_start + 8, etc.
     var var0_addr = data_start;
-    var var1_addr = data_start + 8;
+    var var1_addr = data_start + sizeof(i64);
     assert_eq(var1_addr - var0_addr, 8, "variables are 8 bytes apart");
 
     # All of these addresses are constants baked into the machine code.
@@ -244,25 +262,18 @@ fn test_absolute_addressing() {
 # To emit a binary: memcpy the template, patch p_filesz and p_memsz,
 # then append code and data.
 
-fn test_template_optimization() {
+fn test_template_optimization(): i64 {
     # Template: 120 bytes = 15 qwords
-    var template_bytes = 120;
-    var template_qwords = template_bytes / 8;
-    assert_eq(template_qwords, 15, "15 qwords");
+    assert_eq(HEADERS / 8, 15, "15 qwords");
 
     # Fields that need patching (byte offsets from start):
-    # p_filesz at offset 96 (ehdr 64 + phdr field at 32)
-    # p_memsz  at offset 104 (ehdr 64 + phdr field at 40)
-    var filesz_byte = 64 + 32;
-    var memsz_byte = 64 + 40;
+    var filesz_byte = sizeof(Ehdr) + offsetof(Phdr, p_filesz);
+    var memsz_byte = sizeof(Ehdr) + offsetof(Phdr, p_memsz);
     assert_eq(filesz_byte, 96, "p_filesz at byte 96");
     assert_eq(memsz_byte, 104, "p_memsz at byte 104");
 
-    # These are in qword 12 and qword 13 of the template
-    var filesz_qword = filesz_byte / 8;
-    var memsz_qword = memsz_byte / 8;
-    assert_eq(filesz_qword, 12, "p_filesz in qword 12");
-    assert_eq(memsz_qword, 13, "p_memsz in qword 13");
+    assert_eq(filesz_byte / 8, 12, "p_filesz in qword 12");
+    assert_eq(memsz_byte / 8, 13, "p_memsz in qword 13");
 
     # Patching is a single MOV per field:
     # mov [output + 96], total_file_size
@@ -274,13 +285,11 @@ fn test_template_optimization() {
 # Minimal Binary Sizes — comparison
 # ================================================================
 
-fn test_size_comparison() {
-    var headers = 120;
-
+fn test_size_comparison(): i64 {
     # exit(0): xor edi,edi (2B) + mov eax,60 (5B) + syscall (2B)
     var exit_code = 2 + 5 + 2;
     assert_eq(exit_code, 9, "exit(0) = 9 bytes");
-    var exit_binary = headers + exit_code;
+    var exit_binary = HEADERS + exit_code;
     assert_eq(exit_binary, 129, "exit binary = 129 bytes");
 
     # exit(42): mov rdi,42 (7B) + mov rax,60 (7B) + syscall (2B)
@@ -291,13 +300,11 @@ fn test_size_comparison() {
 
     # Cyrius seed: Hello, Cyrius! (write + exit)
     var seed = 199;
-    var seed_code = seed - headers;
-    assert_eq(seed_code, 79, "seed = 79 bytes code+data");
+    assert_eq(seed - HEADERS, 79, "seed = 79 bytes code+data");
 
     # stage1a constant output: always 144 bytes
     var stage1a = 144;
-    var stage1a_code = stage1a - headers;
-    assert_eq(stage1a_code, 24, "stage1a output = 24 bytes code");
+    assert_eq(stage1a - HEADERS, 24, "stage1a output = 24 bytes code");
 
     # C hello (static, stripped): ~800KB
     # That's 6200x larger than the exit binary
@@ -308,15 +315,14 @@ fn test_size_comparison() {
 }
 
 # ================================================================
-# Apple Silicon Mach-O ARM64 — v5.3.x learnings
+# Apple Silicon Mach-O ARM64
 # ================================================================
-# Cyrius on Apple Silicon targets Mach-O arm64 executables via
-# CYRIUS_MACHO_ARM=1. The kernel has strict requirements and the
-# BSD raw-SVC interface has subtle conventions that differ from
-# Linux. These facts are baked into EMITMACHO_ARM64 + ESYSCALL +
-# ESYSXLAT as of v5.3.1 / v5.3.6 / v5.3.13.
+# With CYRIUS_MACHO_ARM=1 the aarch64 compiler writes Mach-O arm64
+# executables (EMITMACHO_ARM64, ESYSCALL and ESYSXLAT in its source).
+# The kernel has strict requirements, and the BSD raw-SVC interface has
+# subtle conventions that differ from Linux.
 
-fn test_mach_o_header_constants() {
+fn test_mach_o_header_constants(): i64 {
     # FEEDFACF — 64-bit Mach-O magic (little-endian stored, bytes
     # at file offset 0..3 read CF FA ED FE).
     var magic = 0xFEEDFACF;
@@ -326,8 +332,10 @@ fn test_mach_o_header_constants() {
     var cputype_arm64 = 0x0100000C;
     assert_eq(cputype_arm64, 16777228, "CPU_TYPE_ARM64");
 
-    # Required flags for Apple Silicon: MH_NOUNDEFS(1) | MH_DYLDLINK(4) |
-    # MH_TWOLEVEL(0x80) | MH_PIE(0x00200000) = 0x00200085.
+    # The flags clang sets: MH_NOUNDEFS(1) | MH_DYLDLINK(4) |
+    # MH_TWOLEVEL(0x80) | MH_PIE(0x00200000) = 0x00200085. Apple Silicon
+    # refuses an image without MH_PIE. cycc leaves MH_NOUNDEFS out
+    # (0x00200084): its images import symbols from libSystem.
     var flags_required = 0x00200085;
     assert_eq(flags_required, 2097285, "required mach_header flags");
 
@@ -337,7 +345,7 @@ fn test_mach_o_header_constants() {
     return 0;
 }
 
-fn test_pie_relative_addressing() {
+fn test_pie_relative_addressing(): i64 {
     # PIE mandatory on Apple Silicon → absolute addressing via
     # MOVZ/MOVK breaks under ASLR slide. EMITMACHO_ARM64 emits
     # adrp+add pairs: adrp xN, <page>; add xN, xN, #<lo12>.
@@ -355,7 +363,7 @@ fn test_pie_relative_addressing() {
     return 0;
 }
 
-fn test_bsd_syscall_error_convention() {
+fn test_bsd_syscall_error_convention(): i64 {
     # BSD raw SVC on macOS signals errors via the CPU carry flag —
     # on error: carry=1, x0 = errno (small positive). On success:
     # carry=0, x0 = return value. Linux uses -errno in x0.
@@ -369,11 +377,10 @@ fn test_bsd_syscall_error_convention() {
     return 0;
 }
 
-fn test_bsd_svc_whitelist() {
+fn test_bsd_svc_whitelist(): i64 {
     # Raw `svc #0x80` works on Apple Silicon for a whitelist of BSD
     # syscalls when the binary has LC_LOAD_DYLIB libSystem.B.dylib
-    # in its load graph. No __stubs, no __got, no chained fixups
-    # needed for this whitelist.
+    # in its load graph. This whitelist needs no __stubs and no __got.
     #
     # Linux x86 → BSD translation (baked into ESYSXLAT):
     #   read  0→3   write 1→4   open 2→5   close 3→6
@@ -383,8 +390,8 @@ fn test_bsd_svc_whitelist() {
     # mmap flags DIFFER between platforms:
     #   Linux: MAP_PRIVATE(2) | MAP_ANONYMOUS(0x20) = 0x22 = 34
     #   macOS: MAP_PRIVATE(2) | MAP_ANON(0x1000)    = 0x1002 = 4098
-    # Cross-platform code tries 0x22, falls back to 0x1002 on
-    # negative return (v5.3.13 PP_IFDEF_PASS fix).
+    # The kernel does not translate them, so code for both picks the value
+    # by target, under `#ifdef CYRIUS_TARGET_MACOS`.
     var linux_anon_flags = 0x22;
     var macos_anon_flags = 0x1002;
     assert_eq(linux_anon_flags, 34, "Linux MAP_PRIVATE|MAP_ANONYMOUS");
@@ -392,13 +399,14 @@ fn test_bsd_svc_whitelist() {
     return 0;
 }
 
-fn test_mach_o_segment_layout() {
-    # Multi-page __TEXT (v5.3.6+): __TEXT spans (1 + ceil((cp+spos)/16384))
-    # pages. __DATA appears only when totvar > 0, placed right after __TEXT.
-    # __LINKEDIT follows.
+fn test_mach_o_segment_layout(): i64 {
+    # Segments in file order: __PAGEZERO (no bytes), __TEXT, __DATA_CONST
+    # (the import table), __DATA (the variables), __LINKEDIT (symbols and
+    # the code signature). Each starts on a 16 KB page. An LC_SEGMENT_64
+    # is 72 bytes plus 80 for each section it lists.
     var pagezero_size = 72;
     var linkedit_size = 72;
-    var data_seg_size = 152;
+    var data_seg_size = 72 + 80;
     assert_eq(pagezero_size, 72, "__PAGEZERO LC");
     assert_eq(linkedit_size, 72, "__LINKEDIT LC");
     assert_eq(data_seg_size, 152, "__DATA LC (72 + 1 section)");
@@ -409,7 +417,7 @@ fn test_mach_o_segment_layout() {
     return 0;
 }
 
-fn main() {
+fn main(): i64 {
     alloc_init();
     test_binary_layout();
     test_elf_header_constants();
@@ -426,5 +434,6 @@ fn main() {
     test_mach_o_segment_layout();
     return assert_summary();
 }
+
 var exit_code = main();
-syscall(60, exit_code);
+sys_exit_group(exit_code);

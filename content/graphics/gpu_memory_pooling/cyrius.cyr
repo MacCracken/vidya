@@ -1,82 +1,60 @@
 # Vidya — GPU Memory Pooling — Cyrius reference (runnable)
 #
-# Bump allocator over a 1024-byte pool — the "transient per-frame,
-# reset on frame boundary" shape from concept.toml. Bump-pointer
-# pool_alloc returns offsets within the pool; alloc_aligned rounds up to
-# the requested alignment first; pool_reset moves the bump pointer
-# back to zero, recycling the entire pool atomically.
+# A bump allocator over a 1024-byte pool: the shape for memory that lives for one frame.
+# pool_alloc hands out the next bytes and moves one offset forward; alloc_aligned rounds
+# that offset up first; pool_reset sets it back to 0 at the frame boundary, which frees
+# everything at once. Nothing is freed on its own, so there is nothing to track.
 #
-# Tests:
-#   1. Initial state: bump_offset = 0.
-#   2. pool_alloc(100) returns 0; bump_offset = 100.
-#   3. pool_alloc(200) returns 100; bump_offset = 300.
-#   4. pool_alloc(1000) returns -1 (exhausted); bump_offset unchanged.
-#   5. reset: bump_offset = 0; pool is fresh.
-#   6. alloc_aligned(N, 16) rounds bump up to a 16-byte boundary.
-#   7. pool_alloc(0) is a no-op (returns current offset, no advance).
-#   8. Many small allocs: total advance == sum of sizes (no overhead).
+# The allocator returns OFFSETS into the pool, as a GPU sub-allocator does: the caller
+# adds them to the block's GPU address. Offset 0 is a real result, so failure is -1.
 
-include "lib/string.cyr"
-include "lib/fmt.cyr"
-# NB: this file includes the stdlib allocator, so the pool's own entry point
-# is `pool_alloc`, NOT `alloc`. Naming it `alloc` shadowed lib/alloc.cyr's
-# `alloc` ("last definition wins"), which meant every stdlib call that
-# allocates internally — vec_push, map_set, str_builder — was silently routed
-# into this bump pool, which returns OFFSETS, not addresses. Adding a single
-# vec_push to the old shape segfaults (rc=139) before printing a line.
-include "lib/alloc.cyr"
 include "lib/assert.cyr"
 
-var POOL_SIZE = 1024;
-var pool: u8[1024];             # 1024 bytes (a bare top-level `var pool[1024]` is 1024 i64 SLOTS)
+const POOL_SIZE = 1024;
+
+var pool: u8[POOL_SIZE];
 var bump_offset = 0;
 
-fn pool_init() {
+fn pool_init(): i64 {
     memset(&pool, 0, POOL_SIZE);
     bump_offset = 0;
     return 0;
 }
 
-fn pool_reset() {
+fn pool_reset(): i64 {
     bump_offset = 0;
     return 0;
 }
 
-fn pool_used() {
-    return bump_offset;
-}
+fn pool_used(): i64 { return bump_offset; }
 
-fn pool_free() {
-    return POOL_SIZE - bump_offset;
-}
+fn pool_free(): i64 { return POOL_SIZE - bump_offset; }
 
-# Round n up to the nearest multiple of `align` (must be power of 2).
-fn align_up(n, align) {
-    var mask = align - 1;
-    return (n + mask) - ((n + mask) & mask);
-}
+# Round n up to a multiple of `align`, a power of 2.
+fn align_up(n, align): i64 { return (n + align - 1) & ~(align - 1); }
 
-# pool_alloc(size) — returns offset within the pool, or -1 on exhaustion.
-# Size 0 is a no-op (returns current offset without advancing).
-fn pool_alloc(size) {
-    if (size == 0) { return bump_offset; }
-    if (bump_offset + size > POOL_SIZE) { return 0 - 1; }
+# Offset of `size` free bytes, or -1 if they do not fit. Size 0 takes nothing and returns
+# the current offset.
+#
+# Not named `alloc`: that would replace the standard library's own `alloc`, and every
+# library call that needs memory would get one of these offsets and use it as an address.
+fn pool_alloc(size): i64 {
+    if (bump_offset + size > POOL_SIZE) { return -1; }
     var off = bump_offset;
-    bump_offset = bump_offset + size;
+    bump_offset += size;
     return off;
 }
 
-# alloc_aligned(size, align) — rounds bump_offset up to `align` first.
-# `align` must be a power of 2.
-fn alloc_aligned(size, align) {
-    var aligned = align_up(bump_offset, align);
-    if (aligned + size > POOL_SIZE) { return 0 - 1; }
-    bump_offset = aligned + size;
-    return aligned;
+# The same, with the offset rounded up to `align` (a power of 2). The bytes skipped are
+# lost until the next reset.
+fn alloc_aligned(size, align): i64 {
+    var off = align_up(bump_offset, align);
+    if (off + size > POOL_SIZE) { return -1; }
+    bump_offset = off + size;
+    return off;
 }
 
-fn main() {
-    alloc_init();
+fn main(): i64 {
     pool_init();
 
     test_group("gpu_memory_pooling");
@@ -86,18 +64,15 @@ fn main() {
     assert_eq(pool_free(), 1024, "init: free = POOL_SIZE");
 
     # --- Test 2: first alloc returns 0 ---
-    var off1 = pool_alloc(100);
-    assert_eq(off1, 0, "pool_alloc(100) returns 0");
+    assert_eq(pool_alloc(100), 0, "pool_alloc(100) returns 0");
     assert_eq(pool_used(), 100, "used = 100 after first alloc");
 
     # --- Test 3: second alloc returns previous bump ---
-    var off2 = pool_alloc(200);
-    assert_eq(off2, 100, "pool_alloc(200) returns 100");
+    assert_eq(pool_alloc(200), 100, "pool_alloc(200) returns 100");
     assert_eq(pool_used(), 300, "used = 300 after second alloc");
 
     # --- Test 4: exhaustion returns -1 sentinel ---
-    var off3 = pool_alloc(1000);
-    assert_eq(off3, 0 - 1, "pool_alloc(1000) returns -1 (exhausted)");
+    assert_eq(pool_alloc(1000), -1, "pool_alloc(1000) returns -1 (exhausted)");
     assert_eq(pool_used(), 300, "used unchanged after failed alloc");
 
     # --- Test 5: reset recycles the pool ---
@@ -105,31 +80,24 @@ fn main() {
     assert_eq(pool_used(), 0, "reset: used = 0");
     assert_eq(pool_free(), 1024, "reset: free = POOL_SIZE");
 
-    var off_post_reset = pool_alloc(50);
-    assert_eq(off_post_reset, 0, "alloc after reset returns 0");
+    assert_eq(pool_alloc(50), 0, "alloc after reset returns 0");
 
     # --- Test 6: alloc_aligned rounds up ---
     # bump = 50; align to 16 → next 16-byte boundary is 64.
-    var off_a = alloc_aligned(32, 16);
-    assert_eq(off_a, 64, "alloc_aligned(32, 16) returns 64 (rounded from 50)");
+    assert_eq(alloc_aligned(32, 16), 64, "alloc_aligned(32, 16) returns 64 (rounded from 50)");
     assert_eq(pool_used(), 96, "used = 64 + 32");
 
     # --- Test 7: pool_alloc(0) no-op ---
-    var noop = pool_alloc(0);
-    assert_eq(noop, 96, "pool_alloc(0) returns current offset");
+    assert_eq(pool_alloc(0), 96, "pool_alloc(0) returns current offset");
     assert_eq(pool_used(), 96, "pool_alloc(0) does not advance");
 
     # --- Test 8: many small allocs sum exactly ---
     pool_reset();
-    var i = 0;
-    while (i < 10) {
-        pool_alloc(8);
-        i = i + 1;
-    }
+    for i in 0..10 { pool_alloc(8); }
     assert_eq(pool_used(), 80, "10 × pool_alloc(8) = 80 bytes, no overhead");
 
     return assert_summary();
 }
 
-var r = main();
-syscall(SYS_EXIT, r);
+var exit_code = main();
+sys_exit_group(exit_code);

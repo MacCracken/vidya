@@ -164,9 +164,10 @@ declare -a TRUNC=(100 66 67 68 69 70)
 decode_frame TRUNC 6 PAYLOAD_OUT $MAX_MSG_SIZE
 check $FRAME_CONSUMED -1 "truncated"
 
-# Oversize length rejected
+# Oversize length rejected: a complete frame, so only its length is wrong
 encode_varint 9999
-declare -a OVER; OVER=("${ENC[@]}"); OVER_LEN=$ENC_LEN
+declare -a OVER; OVER=("${ENC[@]}"); OVER_LEN=$((ENC_LEN + 9999))
+for (( i = ENC_LEN; i < OVER_LEN; i++ )); do OVER[i]=0; done
 decode_frame OVER $OVER_LEN PAYLOAD_OUT $MAX_MSG_SIZE
 check $FRAME_CONSUMED -1 "oversize"
 

@@ -1,153 +1,156 @@
 # Tracing & Structured Logging — Cyrius reference (runnable)
-# Patterns: sakshi error codes, log levels, spans, output targets
-# sakshi ships in the cyrius stdlib (folded at 6.5.24): include "lib/sakshi.cyr".
+# lib/sakshi.cyr, the stdlib's logger: packed error codes, levels, spans, key-value
+# fields, output targets. Events go to stderr unless told otherwise.
 
 include "lib/string.cyr"
 include "lib/fmt.cyr"
 include "lib/alloc.cyr"
-include "lib/assert.cyr"
-include "lib/bench.cyr"
+include "lib/io.cyr"
 include "lib/fnptr.cyr"
-
+include "lib/bench.cyr"
 include "lib/sakshi.cyr"
-
-alloc_init();
+include "lib/assert.cyr"
 
 # ================================================================
 # Pattern 1: Packed error codes
 # ================================================================
-# Error format: [context:32][category:16][code:16] in a single i64
-# Zero allocation. One shift+OR to create, one shift+AND to extract.
+# Error format: [context:32][category:16][code:16] in a single i64.
+# Nothing is allocated: a shift and an OR make one, a shift and an AND read it.
 
-fn example_error_codes() {
-    # Create an error — pure arithmetic, ~6ns
+fn example_error_codes(): i64 {
     var err = sakshi_err_new(ERR_NOT_FOUND, ERR_CAT_IO);
-
-    # Extract fields
-    var code = sakshi_err_code(err);     # 3 (ERR_NOT_FOUND)
-    var cat = sakshi_err_category(err);  # 2 (ERR_CAT_IO)
-    assert_eq(code, 3, "code");
-    assert_eq(cat, 2, "category");
+    assert_eq(sakshi_err_code(err), 3, "code");
+    assert_eq(sakshi_err_category(err), 2, "category");
 
     # With caller-defined context (source hash, span ID, etc.)
     var err2 = sakshi_err_with_ctx(ERR_TIMEOUT, ERR_CAT_NET, 0xCAFE);
     assert_eq(sakshi_err_context(err2), 0xCAFE, "context");
 
-    # Predicates
-    assert(sakshi_is_ok(ERR_OK) == 1, "zero is ok");
-    assert(sakshi_is_err(err) == 1, "non-zero is err");
+    assert(sakshi_is_ok(ERR_OK), "zero is ok");
+    assert(sakshi_is_err(err), "non-zero is err");
     return 0;
 }
 
 # ================================================================
 # Pattern 2: Log levels with runtime filtering
 # ================================================================
-# Levels: SK_FATAL(0) < SK_ERROR(1) < SK_WARN(2) < SK_INFO(3) < SK_DEBUG(4) < SK_TRACE(5)
-# Messages above the current level are suppressed (~7ns, one comparison).
+# SK_FATAL(0) < SK_ERROR(1) < SK_WARN(2) < SK_INFO(3) < SK_DEBUG(4) < SK_TRACE(5)
+# A message above the current level costs one comparison. Here the events go to
+# an in-memory ring, which can count them.
 
-fn example_log_levels() {
-    # Default level is SK_INFO — error, warn, info are visible
+fn example_log_levels(): i64 {
+    sakshi_output_buffer();
+    sakshi_ring_clear();
+
+    # The default level is SK_INFO: error, warn and info are kept.
     sakshi_error("disk full", 9);
     sakshi_warn("low memory", 10);
     sakshi_info("service started", 15);
+    assert_eq(sakshi_ring_event_count(), 3, "error, warn and info are kept");
 
-    # debug/trace suppressed at SK_INFO level
-    sakshi_debug("this won't appear", 17);
+    sakshi_debug("this is dropped", 15);
+    assert_eq(sakshi_ring_event_count(), 3, "debug is dropped at SK_INFO");
 
-    # Raise level to see debug output
     sakshi_set_level(SK_DEBUG);
-    sakshi_debug("now visible", 11);
+    sakshi_debug("now kept", 8);
+    assert_eq(sakshi_ring_event_count(), 4, "debug is kept at SK_DEBUG");
 
-    # Restore
     sakshi_set_level(SK_INFO);
+    sakshi_set_output_fd(STDERR);
     return 0;
 }
 
 # ================================================================
-# Pattern 3: File output (the file REPLACES stderr)
+# Pattern 3: Spans, and fields beside the message
 # ================================================================
-# sakshi_output_file switches the output target to the file: events go to
-# the file only, not to stderr, until sakshi_output_file_close() switches back.
+# A span is a named stretch of work. Events inside it carry its depth, and its
+# end logs how long it took. The defer ends it on every way out of the fn.
 
-fn example_file_output() {
+fn load_page(id: cstring): bool {
+    sakshi_span_enter("load_page", 9);
+    defer { sakshi_span_exit(); }
+    # A field is data, not text: a tool can filter on page=7.
+    sakshi_log_kv(SK_INFO, "loading", 7, "page", 4, id, strlen(id));
+    assert_eq(sakshi_span_depth(), 2, "nested in the caller's span");
+    if (load8(id) == '-') { return false; }
+    return true;
+}
+
+fn example_spans(): i64 {
+    sakshi_span_enter("request", 7);
+    assert(load_page("7"), "page 7 loads");
+    assert(!load_page("-1"), "page -1 does not");
+    assert_eq(sakshi_span_depth(), 1, "an early return ends its span too");
+    sakshi_span_exit();
+    assert_eq(sakshi_span_depth(), 0, "all spans ended");
+    return 0;
+}
+
+# ================================================================
+# Pattern 4: File output (the file REPLACES stderr)
+# ================================================================
+# Events go to the file only, until sakshi_output_file_close() switches back.
+
+fn example_file_output(): i64 {
     var fd = sakshi_output_file("/tmp/sakshi_demo.log");
-    if (fd < 0) {
-        sakshi_error("cannot open log file", 20);
-        return 1;
-    }
+    assert(fd >= 0, "log file opens");
+    if (fd < 0) { return 1; }
 
     sakshi_info("logged to the file only", 23);
     sakshi_output_file_close();
-
     sakshi_info("back to stderr only", 19);
+    sys_unlink("/tmp/sakshi_demo.log");
     return 0;
 }
 
 # ================================================================
-# Pattern 4: Error propagation with categories
+# Pattern 5: Error propagation with categories
 # ================================================================
-# Use categories to classify errors by domain. Callers switch on category.
+# The category says which domain failed, and the caller decides by it.
 
-fn read_config(path) {
-    # Simulate file not found
-    var fd = syscall(2, path, 0, 0);
-    if (fd < 0) {
-        return sakshi_err_new(ERR_NOT_FOUND, ERR_CAT_CONFIG);
-    }
-    syscall(3, fd);
+fn read_config(path): i64 {
+    var fd = file_open(path, O_RDONLY, 0);
+    if (fd < 0) { return sakshi_err_new(ERR_NOT_FOUND, ERR_CAT_CONFIG); }
+    file_close(fd);
     return ERR_OK;
 }
 
-fn example_error_propagation() {
+fn example_error_propagation(): i64 {
     var err = read_config("/nonexistent/config.toml");
-    if (sakshi_is_err(err)) {
-        var cat = sakshi_err_category(err);
-        if (cat == ERR_CAT_CONFIG) {
+    assert(sakshi_is_err(err), "a missing file is an error");
+    var used_defaults = false;
+    match sakshi_err_category(err) {
+        ERR_CAT_CONFIG => {
             sakshi_warn("config missing, using defaults", 30);
-        } else {
-            sakshi_error("unexpected error", 16);
+            used_defaults = true;
         }
+        _ => { sakshi_error("unexpected error", 16); }
     }
+    assert(used_defaults == true, "a config error is survivable");
     return 0;
 }
 
 # ================================================================
-# Pattern 5: Benchmarking sakshi operations
+# Pattern 6: What logging costs
 # ================================================================
 
-fn _bench_err() {
-    var e = sakshi_err_new(ERR_BUSY, ERR_CAT_RUNTIME);
-    return 0;
-}
-
-fn _bench_filtered() {
-    sakshi_debug("filtered", 8);
-    return 0;
-}
-
-fn example_benchmarks() {
-    # Redirect output to /dev/null for clean benchmarking
-    var devnull = syscall(2, "/dev/null", 1, 0);
-    if (devnull >= 0) { sakshi_set_output_fd(devnull); }
-
+fn example_benchmarks(): i64 {
     var b1 = bench_new("err_new");
-    bench_run_batch(b1, &_bench_err, 10000, 100);
+    bench_run_batch(b1, || sakshi_err_new(ERR_BUSY, ERR_CAT_RUNTIME), 10000, 100);
     bench_report(b1);
 
+    # The level is SK_INFO, so this is the price of a trace line nobody reads.
     var b2 = bench_new("trace_filtered");
-    bench_run_batch(b2, &_bench_filtered, 10000, 100);
+    bench_run_batch(b2, || sakshi_trace("filtered", 8), 10000, 100);
     bench_report(b2);
-
-    if (devnull >= 0) { syscall(3, devnull); sakshi_set_output_fd(2); }
     return 0;
 }
 
-# ================================================================
-# Main
-# ================================================================
-fn main() {
+fn main(): i64 {
+    alloc_init();
     example_error_codes();
     example_log_levels();
+    example_spans();
     example_file_output();
     example_error_propagation();
     example_benchmarks();
@@ -155,4 +158,4 @@ fn main() {
 }
 
 var exit_code = main();
-syscall(60, exit_code);
+sys_exit_group(exit_code);

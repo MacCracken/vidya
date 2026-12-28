@@ -117,7 +117,9 @@ function main(): void {
   const srv = [TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384];
   const cli = [TLS_AES_128_GCM_SHA256, TLS_CHACHA20_POLY1305_SHA256];
   if (pickCipher(srv, cli) !== TLS_AES_128_GCM_SHA256) throw new Error("pick");
-  if (pickCipher([TLS_RSA_AES_128_CBC_SHA], cli) !== 0) throw new Error("legacy");
+  // Both sides have it, and it is refused all the same
+  const legacy = [TLS_RSA_AES_128_CBC_SHA];
+  if (pickCipher(legacy, legacy) !== 0) throw new Error("legacy");
 
   const leaf: Cert = { subject: 100, issuer: 200 };
   const inter: Cert = { subject: 200, issuer: 300 };

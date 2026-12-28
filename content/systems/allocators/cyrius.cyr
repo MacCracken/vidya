@@ -1,108 +1,85 @@
-# Allocators -- Cyrius reference (runnable)
-# Patterns from AGNOS: slab allocator, bitmap PMM, free-list, next-free hint
+# Vidya — Allocators — Cyrius reference (runnable)
+#
+# Two allocators from the AGNOS kernel, for two shapes of memory.
+#
+# A slab hands out blocks of one size. Free blocks form a linked list, and the link is
+# kept in the free block itself, so the list costs no memory: allocating pops the head,
+# freeing pushes it. The kernel keeps one slab per size class, from 32 to 4096 bytes.
+#
+# A bitmap hands out physical pages, one bit each. A hint remembers where to look next:
+# it moves up on every allocation and back down on a free, so a run of allocations does
+# not search the used pages again.
 
-include "lib/string.cyr"
-include "lib/fmt.cyr"
-include "lib/alloc.cyr"
 include "lib/assert.cyr"
 
-# === Slab Allocator Pattern ===
-# Used in AGNOS kernel heap. 8 size classes: 32, 64, 128, 256, 512, 1024, 2048, 4096.
-# Each class has a free list. Alloc = pop head. Free = push head. O(1).
-# When free list empty, allocate a page and divide into blocks (slab_grow).
+# === Slab allocator ===
 
-# Simulated slab with bump allocator backing
-var slab_head = 0;
-var slab_block_size = 64;
+const SLAB_PAGE = 512;                  # bytes taken from the backing allocator at a time
 
-fn slab_init(block_sz) {
-    slab_block_size = block_sz;
-    slab_head = 0;
-    return 0;
-}
+struct Slab { free_list; block_size; }  # free_list = address of the first free block, or 0
 
-fn slab_grow_sim() {
-    # Allocate a "page" (512 bytes) and divide into blocks
-    var page = alloc(512);
-    if (page == 0) { return 0; }    # alloc failed: leave the list empty, slab_alloc returns 0
-    var blocks = 512 / slab_block_size;
-    var head = slab_head;
-    for (var i = 0; i < blocks; i = i + 1) {
-        var block = page + i * slab_block_size;
-        store64(block, head);
-        head = block;
+impl Slab {
+    fn alloc(self: *Slab): i64 {
+        if (self.free_list == 0 && !self.grow()) { return 0; }
+        var block = self.free_list;
+        self.free_list = load64(block);
+        # Clear all of it, or the new owner could read what the last one left there.
+        memset(block, 0, self.block_size);
+        return block;
     }
-    slab_head = head;
-    return 0;
-}
 
-fn slab_alloc() {
-    if (slab_head == 0) { slab_grow_sim(); }
-    if (slab_head == 0) { return 0; }
-    var block = slab_head;
-    slab_head = load64(block);
-    # Zero the whole block (security: don't leak a previous owner's data).
-    # A variant that knows the caller's size could zero only that much.
-    for (var i = 0; i < slab_block_size; i = i + 8) {
-        store64(block + i, 0);
+    # A free block's first 8 bytes hold the address of the next free one.
+    fn free(self: *Slab, block): i64 {
+        store64(block, self.free_list);
+        self.free_list = block;
+        return 0;
     }
-    return block;
+
+    # Take a page and cut it into free blocks. False if there is no more memory.
+    fn grow(self: *Slab): bool {
+        var page = alloc(SLAB_PAGE);
+        if (page == 0) { return false; }
+        for i in 0..SLAB_PAGE / self.block_size {
+            self.free(page + i * self.block_size);
+        }
+        return true;
+    }
 }
 
-fn slab_free(ptr) {
-    store64(ptr, slab_head);
-    slab_head = ptr;
+# === Bitmap page allocator ===
+
+const PAGES = 64;
+
+var bmp: u8[PAGES / 8];                 # one bit per page: 1 = in use
+var bmp_next = 0;                       # where the next search starts
+
+fn bmp_test(page): bool { return ((bmp[page / 8] >> (page % 8)) & 1) == 1; }
+
+fn bmp_set(page): i64 {
+    bmp[page / 8] |= 1 << (page % 8);
     return 0;
 }
 
-# === Bitmap PMM Pattern ===
-# 1 bit per page. set/clear/test with byte offset + bit shift.
-# next_free hint: advance on alloc, retract on free.
-
-var bmp: u8[8];
-var bmp_next = 0;
-
-fn bmp_set(page) {
-    var byte = page / 8;
-    var bit = page % 8;
-    store8(&bmp + byte, load8(&bmp + byte) | (1 << bit));
+fn bmp_clear(page): i64 {
+    bmp[page / 8] &= ~(1 << (page % 8));
     return 0;
 }
 
-fn bmp_clear(page) {
-    var byte = page / 8;
-    var bit = page % 8;
-    store8(&bmp + byte, load8(&bmp + byte) & (~(1 << bit) & 0xFF));
-    return 0;
-}
-
-fn bmp_test(page) {
-    var byte = page / 8;
-    var bit = page % 8;
-    return (load8(&bmp + byte) >> bit) & 1;
-}
-
-fn bmp_alloc(total) {
-    # Search from hint first
-    for (var i = bmp_next; i < total; i = i + 1) {
-        if (bmp_test(i) == 0) {
-            bmp_set(i);
-            bmp_next = i + 1;
-            return i;
+# A free page's number, or -1 if every page is in use. Starts at the hint and wraps, so
+# all pages are looked at once.
+fn bmp_alloc(): i64 {
+    for i in 0..PAGES {
+        var page = (bmp_next + i) % PAGES;
+        if (!bmp_test(page)) {
+            bmp_set(page);
+            bmp_next = page + 1;
+            return page;
         }
     }
-    # Wrap around
-    for (var i = 0; i < bmp_next; i = i + 1) {
-        if (bmp_test(i) == 0) {
-            bmp_set(i);
-            bmp_next = i + 1;
-            return i;
-        }
-    }
-    return 0 - 1;
+    return -1;
 }
 
-fn bmp_free(page) {
+fn bmp_free(page): i64 {
     bmp_clear(page);
     if (page < bmp_next) { bmp_next = page; }
     return 0;
@@ -110,41 +87,35 @@ fn bmp_free(page) {
 
 # === Tests ===
 
-fn test_slab() {
-    alloc_reset();
-    slab_init(64);
-    var a = slab_alloc();
+fn test_slab(): i64 {
+    var slab = Slab { 0, 64 };
+    var a = slab.alloc();
     assert(a != 0, "slab alloc");
     store64(a, 0xDEAD);
     assert_eq(load64(a), 0xDEAD, "slab write");
-    var b = slab_alloc();
+    var b = slab.alloc();
     assert(b != a, "slab different blocks");
-    slab_free(a);
-    var c = slab_alloc();
-    assert_eq(c, a, "slab reuses freed block");
+    slab.free(a);
+    assert_eq(slab.alloc(), a, "slab reuses freed block");
     return 0;
 }
 
-fn test_bitmap() {
-    for (var i = 0; i < 8; i = i + 1) { store8(&bmp + i, 0); }
-    bmp_next = 0;
-    # Alloc pages 0, 1, 2
-    assert_eq(bmp_alloc(64), 0, "alloc page 0");
-    assert_eq(bmp_alloc(64), 1, "alloc page 1");
-    assert_eq(bmp_alloc(64), 2, "alloc page 2");
-    # Free page 1, next alloc should reuse it
+fn test_bitmap(): i64 {
+    assert_eq(bmp_alloc(), 0, "alloc page 0");
+    assert_eq(bmp_alloc(), 1, "alloc page 1");
+    assert_eq(bmp_alloc(), 2, "alloc page 2");
     bmp_free(1);
-    assert_eq(bmp_alloc(64), 1, "reuses freed page 1");
-    # Verify hint advancement
-    assert_eq(bmp_alloc(64), 3, "continues at page 3");
+    assert_eq(bmp_alloc(), 1, "reuses freed page 1");
+    # The hint is at 2 now, which is in use, so the search moves on to 3.
+    assert_eq(bmp_alloc(), 3, "continues at page 3");
     return 0;
 }
 
-fn main() {
-    alloc_init();
+fn main(): i64 {
     test_slab();
     test_bitmap();
     return assert_summary();
 }
+
 var exit_code = main();
-syscall(60, exit_code);
+sys_exit_group(exit_code);

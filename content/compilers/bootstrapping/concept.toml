@@ -517,7 +517,7 @@ good_example = "outer.inner.field emits: add rcx, (offset_of_inner + offset_of_f
 
 [[gotchas]]
 title = "For loop var declarations leak into function scope"
-explanation = "In compilers without block scoping, `for (var i = 0; ...)` declares `i` in the enclosing function scope. Multiple for loops in the same function with `var i` cause duplicate variable errors. Users must use different names (a, b, c or i, j, k) for nested/sequential for loops in the same function. This is a known limitation — proper block scoping is a future enhancement."
+explanation = "In compilers without block scoping, `for (var i = 0; ...)` declares `i` in the enclosing function scope. Multiple for loops in the same function with `var i` cause duplicate variable errors. Users must use different names (a, b, c or i, j, k) for nested/sequential for loops in the same function. Block scope ends it, as it has in Cyrius since: each loop's variable is its own."
 bad_example = "fn process() { for (var i = 0; i < 10; i = i + 1) { ... } for (var i = 0; i < 5; i = i + 1) { ... } } — duplicate variable 'i' error on second loop"
 good_example = "fn process() { for (var i = 0; i < 10; i = i + 1) { ... } for (var j = 0; j < 5; j = j + 1) { ... } } — different names, no collision"
 
@@ -643,43 +643,25 @@ good_example = "Open for-scope BEFORE init, close AFTER step replay (not after b
 
 [[gotchas]]
 title = "global_var_as_loop_bound_reevaluated"
-explanation = "In Cyrius, `for (var i = 0; i < GLOBAL; ...)` re-evaluates GLOBAL each iteration. If the loop body modifies the global (directly or via function call), the loop count changes mid-iteration. This is expected behavior, not a bug, but surprises kernel developers who expect C-like single-evaluation semantics. Discovered in AGNOS kernel when PROC_SIZE and SLAB_CLASSES globals were modified by functions called within the loop body."
-bad_example = "var LIMIT = 8; for (var i = 0; i < LIMIT; ...) { fn_that_modifies_LIMIT(); } // stops early or runs forever"
-good_example = "var limit = LIMIT; for (var i = 0; i < limit; ...) { ... } // or just use literal: i < 8"
+explanation = "In Cyrius, `for (var i = 0; i < GLOBAL; ...)` re-evaluates GLOBAL each iteration. If the loop body modifies the global (directly or via function call), the loop count changes mid-iteration. C's `for` does the same. A range loop, `for i in 0..GLOBAL`, reads the bound once. Discovered in AGNOS kernel when PROC_SIZE and SLAB_CLASSES globals were modified by functions called within the loop body."
+bad_example = "var LIMIT = 8;  for (var i = 0; i < LIMIT; i += 1) { fn_that_modifies_LIMIT(); }   # stops early or runs for ever"
+good_example = "for i in 0..LIMIT { fn_that_modifies_LIMIT(); }   # 8 passes: the bound is read once"
 
 [[gotchas]]
 title = "inline_asm_rbp_offsets_clobber_function_params"
 explanation = "In Cyrius, function parameters are stored starting at [rbp-0x08] (first param), [rbp-0x10] (second), etc. Locals declared with var start AFTER all params. If inline asm writes to [rbp-0x08], it overwrites the first parameter. Discovered in AGNOS ring 3 transition: run_in_ring3(entry, user_rsp) had asm writing to [rbp-0x08] which clobbered 'entry', causing iretq to jump to the wrong address."
-bad_example = "fn foo(a, b) { asm { mov [rbp-0x08], rax; } // clobbers param 'a'! }"
-good_example = "fn foo(a, b) { var dummy1 = 0; var dummy2 = 0; asm { mov [rbp-0x18], rax; } // writes to first local, not params }"
+bad_example = "fn foo(a, b): i64 { asm { 0x48; 0x89; 0x45; 0xF8; } return a; }   # mov [rbp-0x08], rax: overwrites a"
+good_example = "fn foo(a, b): i64 { var got = 0; asm { param_load(rax, 1); 0x48; 0x89; 0x45; 0xE8; } return got; }   # param_load finds b by its number; [rbp-0x18] is the first local after two parameters"
 
 [[gotchas]]
-title = "push_instructions_in_asm_blocks_conflict_with_compiler_stack"
-explanation = "The Cyrius compiler manages RSP for local variable storage. Inline asm push/pop instructions between var declarations will conflict with the compiler's stack layout, causing values to land at wrong offsets. Discovered in AGNOS when trying to build iretq frames with push instructions — the iretq popped wrong values every time because the compiler interleaved stack operations."
-bad_example = "var x = 0x1B; asm { push rax; } var y = rsp; asm { push rax; } // compiler moves RSP between pushes"
-good_example = "Write iretq frame to a fixed memory address (e.g., 0x7000) via store64, then: asm { mov rsp, 0x7000; iretq; }"
-
-[[gotchas]]
-title = "nested_for_loops_with_var_cause_parse_error"
-explanation = "Cyrius (as of v1.0) cannot handle nested for-loops where the inner loop declares variables. The parser produces 'unexpected token' errors. Workaround: factor the inner loop into a separate function. Discovered in AGNOS initrd name matching which needed a byte-compare loop inside a file-search loop."
-bad_example = "for (var i = 0; i < n; ...) { var match = 1; for (var j = 0; j < m; ...) { ... } } // parse error"
-good_example = "fn inner(a, b, m) { for (var j = 0; j < m; ...) { ... } return result; } for (var i = 0; i < n; ...) { inner(...); }"
-
-[[gotchas]]
-title = "codebuf_overflow_looks_like_parse_error"
-explanation = "The Cyrius compiler's code generation buffer (codebuf) is finite (~192KB in cc2). When it overflows, the compiler either segfaults or produces misleading parse errors at seemingly random lines. The error line number doesn't correspond to the actual problem — it's wherever the compiler happened to be when the buffer ran out. Use cyrb (the build tool) which may handle this better, or reduce source code size."
-bad_example = "2000+ line kernel source with many store8 calls → segfault or 'error:30: unexpected token'"
-good_example = "Factor large byte-array construction into helper functions, remove verbose boot tests, strip comments"
+title = "A full compiler table that does not say so looks like a syntax error"
+explanation = "A bootstrap compiler keeps its code, tokens and names in tables of a fixed size. Write past one without a check and the compiler crashes, or reports a parse error at whatever line it had reached, far from the cause. Cyrius's cc2 did this when its code buffer, about 192 KB, filled up on a kernel source with many store8 calls. Check every append, name the table and its limit in the message, and grow the table rather than trimming the program: today's cycc grows its code buffer to 64 MB and refuses by name past that."
+bad_example = "2000+ line source, code buffer full -> 'error:30: unexpected token' on a line that is fine"
+good_example = "if (len + 1 > cap) { fatal('code buffer full: 192 KB'); }   # at every append"
 
 [[gotchas]]
 title = "rdtsc inline asm rbp offset must match param count"
 explanation = "When writing rdtsc() with no parameters, the first local variable is at [rbp-0x08], not [rbp-0x10]. With one parameter, first local is at [rbp-0x10]. Getting this wrong means rdtsc returns 0 (reads from uninitialized stack slot). Every inline asm function must count: params occupy [rbp-0x08], [rbp-0x10], etc., then locals follow."
-
-[[gotchas]]
-title = "Global variable initializers don't persist in kernel mode"
-explanation = "In kernel mode (kernel; directive), global variables declared with 'var x = 1' may not retain their initial value by the time they're read. The BSS section may not be zeroed, or the initializer may not be emitted for kernel binaries. Always explicitly initialize globals in a boot-time init function."
-bad_example = "var cpu_count = 1; // may be garbage at runtime"
-good_example = "var cpu_count = 0; fn init() { cpu_count = 1; }"
 
 [[gotchas]]
 title = "APIC MMIO requires PDPT entry for addresses above 1GB"

@@ -4,7 +4,7 @@
 > The current version, pins, sizes and gate counts are in [state.md](state.md).
 > Process, toolchains and gates are in [CLAUDE.md](../../CLAUDE.md).
 >
-> **Last updated**: 2026-12-28, for 3.0.2 (cyrius 6.7.24, vyakarana 2.10.2).
+> **Last updated**: 2026-12-28, for 3.0.3 (cyrius 6.8.5, vyakarana 2.10.2).
 
 ## Sequence
 
@@ -70,7 +70,7 @@ about eight mistakes in `systems` and `data`. Log each attempt with `scripts/blo
 
 | Item | Trigger | Action |
 |---|---|---|
-| Redundant stdlib declarations | cyrius makes transitive follow-through contractual | Drop `chrono`, `dynlib`, `ct`, `keccak` and `sigil` from `[deps] stdlib`. At 6.7.24 a build without the five succeeds, at the same size, but nothing promises that. The compiler hints the other way: a stdlib file that `lib/` and the lock do not cover should be declared (see `cyrius.cyml`). |
+| Redundant stdlib declarations | cyrius makes transitive follow-through contractual | Drop `chrono`, `dynlib`, `ct`, `keccak` and `sigil` from `[deps] stdlib`. At 6.8.5 a build without the five succeeds, at the same size, but nothing promises that. The compiler hints the other way: a stdlib file that `lib/` and the lock do not cover should be declared (see `cyrius.cyml`). |
 | Zig tail calls in the gate | Zig's self-hosted x86_64 backend performs `@call(.always_tail, …)` (0.17.1 still refuses: "compiler backend 'stage2_x86_64' does not support tail calls") | Drop the `zig_backend == .stage2_llvm` guard in `languages/functional_patterns/zig.zig`, so the gate runs `sumToTail` instead of skipping it on x86_64. |
 | OpenQASM `const` | qiskit-qasm3-import accepts `const` declarations (0.6.0: "node of type ConstantDeclaration is not supported") | Size `languages/dependent_types/openqasm.qasm`'s registers with `const` instead of literal expressions. |
 | OpenQASM `for` over registers | qiskit-qasm3-import can index a register with a loop variable, and accepts `uint` (0.6.0 does neither) | Rewrite `fundamentals/iterators/openqasm.qasm`'s unrolled map and fold as `for` loops. |

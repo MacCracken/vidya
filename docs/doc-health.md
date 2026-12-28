@@ -6,7 +6,7 @@ type: state
 
 # Documentation Health — vidya
 
-> **Last refresh**: 2026-12-28 (v3.0.2). Before that, 2026-12-25 (v3.0.1), and 2026-10-28 (the v3.0.0 reorganization, then the v2.9.6, v2.9.5, v2.9.4, v2.9.3 and v2.9.2 ships; the 2026-10-27 roadmap cleanup and v2.9.1 ship below them). Before that, 2026-10-23 (v2.9.0, plus the 2.8.7 and 2.8.6 blocks from the same day). 2.8.5 shipped without a sweep, so its state was back-filled in the 2.8.6 block.
+> **Last refresh**: 2026-12-28 (v3.0.3, and v3.0.2 the same day). Before that, 2026-12-25 (v3.0.1), and 2026-10-28 (the v3.0.0 reorganization, then the v2.9.6, v2.9.5, v2.9.4, v2.9.3 and v2.9.2 ships; the 2026-10-27 roadmap cleanup and v2.9.1 ship below them). Before that, 2026-10-23 (v2.9.0, plus the 2.8.7 and 2.8.6 blocks from the same day). 2.8.5 shipped without a sweep, so its state was back-filled in the 2.8.6 block.
 >
 > **Previous refresh**: 2026-05-16 (v2.7.1 ship — first scaffold + first sweep + standards-conformance pass). **Sweep fixes**: `BENCHMARKS.md` (v2.1.0 / 35 topics → v2.7.1 / 74 topics), `docs/usage.md` (added `code` + `serve`, 36 → 74 topics), `docs/sources.md` (Cyrius row added), `docs/development/learning-paths.md` (5 → 12 paths, 65 verified topic IDs). **Standards-conformance additions**: `CODE_OF_CONDUCT.md` (required), `docs/adr/` tier (template + README + 2 ADRs covering Rust→Cyrius port and vyakarana streaming migration — the latter retires `content-expansion-2026-04-08.md` into ADR 0001), `docs/architecture/README.md` (index), `docs/guides/getting-started.md` (zero-to-CLI), `docs/examples/README.md` (placeholder for consumer-integration examples), `docs/development/state.md` (volatile-state ledger — cyrius pin moved out of CLAUDE.md per first-party-documentation §"CLAUDE.md"). | **Refresh cadence**: when docs are touched, update the affected row.
 >
@@ -17,6 +17,16 @@ type: state
 This is a **ledger**, not a one-time audit. Rewrite-in-place as docs change.
 
 ---
+
+## 2026-12-28 (v3.0.3) — the Cyrius examples, cyrius 6.8.5
+
+| Doc | Change |
+|---|---|
+| `CHANGELOG.md` | 3.0.3 entry. |
+| `BENCHMARKS.md` | 3.0.2 against 3.0.3, and why loading looks slower. |
+| `docs/development/content-format.md` | How to write and check a Cyrius example quickly. |
+| `docs/sources.md` | Versions; the Cyrius guide's address (it moved to `docs/guides/`). |
+| `docs/architecture/overview.md`, `docs/development/state.md`, `docs/development/roadmap.md` | Pin, sizes, folds, module count. |
 
 ## 2026-12-28 (v3.0.2) — Blood
 

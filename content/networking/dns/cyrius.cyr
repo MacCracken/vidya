@@ -1,219 +1,164 @@
 # Vidya — DNS — Cyrius reference (runnable)
 #
 # In-memory DNS resolver simulation. No network — we model:
-#   1. A small zone (name → record map for A, AAAA, CNAME, MX, TXT).
-#   2. Recursive resolution that follows CNAME chains (bounded depth).
-#   3. A TTL cache with a monotonic logical clock (advance_time(s)).
+#   1. A small zone (records of type A, AAAA, CNAME, MX, TXT).
+#   2. Resolution that follows CNAME chains, for every query type, up to
+#      a bounded depth.
+#   3. A TTL cache with a logical clock (advance_time). An answer found
+#      through a CNAME expires with the shortest TTL in its chain.
 #   4. Negative caching (NXDOMAIN with its own TTL).
 #
 # Names are encoded as small i64 IDs (1=example.com, 2=www, etc) to
 # keep the test surface byte-deterministic and language-portable.
-#
-# Tests:
-#   1. A-record lookup hits.
-#   2. CNAME chain follows to A record.
-#   3. CNAME loop bounded → returns 0 (resolution failure).
-#   4. CNAME chain depth limit enforced.
-#   5. Cache hit returns same answer as origin.
-#   6. Cache miss after TTL expiry → re-query.
-#   7. Negative cache: NXDOMAIN cached for negative TTL.
-#   8. Different record types coexist for the same name.
-#   9. A CNAME'd answer expires with the shortest TTL in its chain.
-#  10. CNAMEs are followed for every query type, not only A.
 
+include "lib/syscalls.cyr"
 include "lib/string.cyr"
 include "lib/fmt.cyr"
 include "lib/alloc.cyr"
 include "lib/assert.cyr"
 
-# Record type tags
-var RR_A = 1;
-var RR_AAAA = 2;
-var RR_CNAME = 3;
-var RR_MX = 4;
-var RR_TXT = 5;
+enum RrType { RR_A = 1; RR_AAAA; RR_CNAME; RR_MX; RR_TXT; }
 
-# CNAME chain depth limit (RFC-following per concept.toml BP)
-var CNAME_MAX_DEPTH = 16;
+# A chain longer than this is taken for a loop
+const CNAME_MAX_DEPTH = 16;
 
-# Negative-answer sentinel
-var NXDOMAIN = 0 - 1;
+# In place of a value: no such name, or no record of that type (which a
+# real server tells apart, as NODATA)
+const NXDOMAIN = -1;
+
+# How long a negative answer is cached. A real one is in the zone's SOA.
+const NEGATIVE_TTL = 300;
+
+# A value and how many seconds it may be cached
+struct Answer { value; ttl; }
 
 # === Zone storage ===
-# Parallel arrays: each "row" is one resource record.
-var ZONE_CAP = 64;
-var rr_name: i64[64];     # 64 × 8
-var rr_type: i64[64];
-var rr_ttl: i64[64];
-var rr_value: i64[64];    # for A/AAAA: i64 IP; for CNAME: target name id; for MX: priority<<32 | host_id; for TXT: bytes id
-var rr_count = 0;
 
-fn zone_init() {
-    memset(&rr_name, 0, ZONE_CAP * 8);
-    memset(&rr_type, 0, ZONE_CAP * 8);
-    memset(&rr_ttl, 0, ZONE_CAP * 8);
-    memset(&rr_value, 0, ZONE_CAP * 8);
-    rr_count = 0;
+# value is an address for A/AAAA, the target's name id for CNAME, the
+# priority for MX, a text id for TXT
+struct Record { name; rtype: RrType; ttl; value; }
+
+const ZONE_CAP = 64;
+var zone: Record[ZONE_CAP];
+var zone_count = 0;
+
+fn zone_add(name, rtype: RrType, ttl, value): bool {
+    if (zone_count == ZONE_CAP) { return false; }
+    var rr: *Record = &zone;
+    rr += zone_count;
+    rr.name = name;
+    rr.rtype = rtype;
+    rr.ttl = ttl;
+    rr.value = value;
+    zone_count += 1;
+    return true;
+}
+
+# The record of that name and type, or 0
+fn zone_find(name, rtype: RrType): *Record {
+    var rr: *Record = &zone;
+    for i in 0..zone_count {
+        if (rr.name == name && rr.rtype == rtype) { return rr; }
+        rr += 1;
+    }
     return 0;
 }
 
-fn zone_add(name, rtype, ttl, value) {
-    if (rr_count >= ZONE_CAP) { return 0; }
-    store64(&rr_name + rr_count * 8, name);
-    store64(&rr_type + rr_count * 8, rtype);
-    store64(&rr_ttl + rr_count * 8, ttl);
-    store64(&rr_value + rr_count * 8, value);
-    rr_count = rr_count + 1;
-    return 1;
-}
-
-# Origin lookup (no cache): linear scan. Returns value, or NXDOMAIN.
-# For any query type except CNAME itself, follows CNAMEs up to
-# CNAME_MAX_DEPTH (RFC 1034 §3.6.2). Sets zone_last_ttl to the SMALLEST
-# TTL along the chain: an answer reached through a CNAME must not be
-# cached longer than any record it was built from.
-var zone_last_ttl = 0;
-
-fn zone_lookup(name, rtype) {
-    var depth = 0;
+# Origin lookup (no cache). For any query type except CNAME itself, follows
+# CNAMEs (RFC 1034 §3.6.2). The answer's ttl is the SMALLEST along the
+# chain: it must not be cached longer than any record it was built from.
+fn zone_lookup(name, rtype: RrType): Answer {
+    var none = Answer { NXDOMAIN, NEGATIVE_TTL };
     var cur = name;
-    zone_last_ttl = 0x7FFFFFFFFFFFFFFF;
-    while (depth <= CNAME_MAX_DEPTH) {
-        # Search for direct (cur, rtype) match
-        var i = 0;
-        while (i < rr_count) {
-            if (load64(&rr_name + i * 8) == cur) {
-                if (load64(&rr_type + i * 8) == rtype) {
-                    var t = load64(&rr_ttl + i * 8);
-                    if (t < zone_last_ttl) { zone_last_ttl = t; }
-                    return load64(&rr_value + i * 8);
-                }
-            }
-            i = i + 1;
+    var ttl = 0x7FFFFFFFFFFFFFFF;
+    for depth in 0..CNAME_MAX_DEPTH + 1 {
+        var rr: *Record = zone_find(cur, rtype);
+        var is_answer = rr != 0;
+        if (!is_answer && rtype != RR_CNAME) { rr = zone_find(cur, RR_CNAME); }
+        if (rr == 0) { return none; }
+
+        if (rr.ttl < ttl) { ttl = rr.ttl; }
+        if (is_answer) {
+            var found = Answer { rr.value, ttl };
+            return found;
         }
-        # No direct match: unless the query is for the CNAME itself,
-        # follow the CNAME (RFC 1034 §3.6.2).
-        if (rtype != RR_CNAME) {
-            var j = 0;
-            var cname_target = 0;
-            while (j < rr_count) {
-                if (load64(&rr_name + j * 8) == cur) {
-                    if (load64(&rr_type + j * 8) == RR_CNAME) {
-                        cname_target = load64(&rr_value + j * 8);
-                        var ct = load64(&rr_ttl + j * 8);
-                        if (ct < zone_last_ttl) { zone_last_ttl = ct; }
-                        break;
-                    }
-                }
-                j = j + 1;
-            }
-            if (cname_target == 0) { return NXDOMAIN; }
-            cur = cname_target;
-            depth = depth + 1;
-        } else {
-            return NXDOMAIN;
-        }
+        cur = rr.value;
     }
-    return NXDOMAIN;
+    return none;
 }
 
 # === TTL cache ===
-# Cached answer = (name, rtype, value, expires_at). expires_at == 0
-# means slot empty. value == NXDOMAIN means a cached negative answer.
-var CACHE_CAP = 32;
-var cache_name: i64[32];
-var cache_type: i64[32];
-var cache_value: i64[32];
-var cache_expires: i64[32];
+
+struct CacheEntry { name; rtype: RrType; value; expires; }
+
+const CACHE_CAP = 32;
+var cache: CacheEntry[CACHE_CAP];
 var cache_count = 0;
 var current_time = 0;     # monotonic logical clock (in seconds)
 
-fn cache_init() {
-    memset(&cache_name, 0, CACHE_CAP * 8);
-    memset(&cache_type, 0, CACHE_CAP * 8);
-    memset(&cache_value, 0, CACHE_CAP * 8);
-    memset(&cache_expires, 0, CACHE_CAP * 8);
+fn cache_init(): i64 {
     cache_count = 0;
     current_time = 0;
     return 0;
 }
 
-fn advance_time(seconds) {
-    current_time = current_time + seconds;
+fn advance_time(seconds): i64 {
+    current_time += seconds;
     return current_time;
 }
 
-fn cache_insert(name, rtype, value, ttl) {
-    var i = 0;
-    while (i < cache_count) {
-        if (load64(&cache_name + i * 8) == name) {
-            if (load64(&cache_type + i * 8) == rtype) {
-                store64(&cache_value + i * 8, value);
-                store64(&cache_expires + i * 8, current_time + ttl);
-                return 1;
-            }
-        }
-        i = i + 1;
+# The entry for that question, expired or not, or 0
+fn cache_find(name, rtype: RrType): *CacheEntry {
+    var e: *CacheEntry = &cache;
+    for i in 0..cache_count {
+        if (e.name == name && e.rtype == rtype) { return e; }
+        e += 1;
     }
-    if (cache_count >= CACHE_CAP) { return 0; }
-    store64(&cache_name + cache_count * 8, name);
-    store64(&cache_type + cache_count * 8, rtype);
-    store64(&cache_value + cache_count * 8, value);
-    store64(&cache_expires + cache_count * 8, current_time + ttl);
-    cache_count = cache_count + 1;
-    return 1;
+    return 0;
 }
 
-# Returns cached value if non-expired, or NXDOMAIN sentinel for
-# unknown/expired. cache_lookup_status() can disambiguate hit vs
-# miss for tests if needed; here we just return the value.
-var cache_last_status = 0;     # 1 = hit, 0 = miss
-
-fn cache_lookup(name, rtype) {
-    var i = 0;
-    while (i < cache_count) {
-        if (load64(&cache_name + i * 8) == name) {
-            if (load64(&cache_type + i * 8) == rtype) {
-                if (load64(&cache_expires + i * 8) > current_time) {
-                    cache_last_status = 1;
-                    return load64(&cache_value + i * 8);
-                }
-            }
-        }
-        i = i + 1;
+# Overwrites the entry for the same question if there is one.
+fn cache_insert(name, rtype: RrType, value, ttl): bool {
+    var e: *CacheEntry = cache_find(name, rtype);
+    if (e == 0) {
+        if (cache_count == CACHE_CAP) { return false; }
+        e = &cache;
+        e += cache_count;
+        cache_count += 1;
     }
-    cache_last_status = 0;
-    return NXDOMAIN;
+    e.name = name;
+    e.rtype = rtype;
+    e.value = value;
+    e.expires = current_time + ttl;
+    return true;
 }
 
-# Resolver: cache lookup first; on miss go to origin and insert.
-# Returns the value (or NXDOMAIN). Uses a fixed default TTL for
-# the negative case; a positive answer is cached for the smallest TTL
-# along its CNAME chain (zone_last_ttl).
-var NEGATIVE_TTL = 300;
+# === Resolver ===
 
-fn resolve(name, rtype) {
-    var cached = cache_lookup(name, rtype);
-    if (cache_last_status == 1) { return cached; }
-    var v = zone_lookup(name, rtype);
-    if (v == NXDOMAIN) {
-        cache_insert(name, rtype, NXDOMAIN, NEGATIVE_TTL);
-        return NXDOMAIN;
+# hit tells a cached answer from one fetched from the origin. value cannot:
+# NXDOMAIN may come from either.
+struct Resolved { value; hit: bool; }
+
+fn resolve(name, rtype: RrType): Resolved {
+    var e: *CacheEntry = cache_find(name, rtype);
+    if (e != 0 && e.expires > current_time) {
+        var cached = Resolved { e.value, true };
+        return cached;
     }
-    cache_insert(name, rtype, v, zone_last_ttl);
-    return v;
+    var ans = zone_lookup(name, rtype);
+    cache_insert(name, rtype, ans.value, ans.ttl);
+    var fresh = Resolved { ans.value, false };
+    return fresh;
 }
 
-fn main() {
+fn main(): i64 {
     alloc_init();
-    zone_init();
-    cache_init();
 
     test_group("dns");
 
     # Build a small zone:
     #   1=example.com  A  300  → 0x7F000001 (127.0.0.1)
-    #   1=example.com  MX 3600 → priority 10, host id 5
+    #   1=example.com  MX 3600 → priority 10
     #   1=example.com  TXT 60  → bytes id 99
     #   2=www          CNAME 600 → 1
     #   3=cdn          CNAME 600 → 4
@@ -231,77 +176,72 @@ fn main() {
     zone_add(5, RR_A, 3600, 0x0A000001);
     zone_add(10, RR_CNAME, 600, 11);
     zone_add(11, RR_CNAME, 600, 10);
-    var k = 20;
-    while (k <= 36) {
-        zone_add(k, RR_CNAME, 600, k + 1);
-        k = k + 1;
-    }
+    for k in 20..37 { zone_add(k, RR_CNAME, 600, k + 1); }
     zone_add(37, RR_A, 60, 0x12345678);
 
     # --- 1. A-record lookup hits ---
     var a1 = zone_lookup(1, RR_A);
-    assert_eq(a1, 0x7F000001, "example.com A");
+    assert_eq(a1.value, 0x7F000001, "example.com A");
 
     # --- 2. CNAME chain: www → example.com → A ---
     var a2 = zone_lookup(2, RR_A);
-    assert_eq(a2, 0x7F000001, "www CNAME → A");
+    assert_eq(a2.value, 0x7F000001, "www CNAME → A");
 
     var a3 = zone_lookup(3, RR_A);
-    assert_eq(a3, 0x08080808, "cdn CNAME → edge A");
+    assert_eq(a3.value, 0x08080808, "cdn CNAME → edge A");
 
     # --- 3. CNAME loop returns NXDOMAIN (depth bounded) ---
     var loop_res = zone_lookup(10, RR_A);
-    assert_eq(loop_res, NXDOMAIN, "CNAME loop → NXDOMAIN");
+    assert_eq(loop_res.value, NXDOMAIN, "CNAME loop → NXDOMAIN");
 
     # --- 4. CNAME chain longer than CNAME_MAX_DEPTH → NXDOMAIN ---
     # Chain: 20→21→...→36→37(A). That's 17 CNAME hops + final A.
     # CNAME_MAX_DEPTH=16, so the 17th hop trips the limit.
     var deep = zone_lookup(20, RR_A);
-    assert_eq(deep, NXDOMAIN, "CNAME chain past depth limit → NXDOMAIN");
+    assert_eq(deep.value, NXDOMAIN, "CNAME chain past depth limit → NXDOMAIN");
 
     # --- 5. Cache hit returns same answer ---
     cache_init();
     var first = resolve(1, RR_A);
-    assert_eq(cache_last_status, 0, "first lookup is cache miss");
+    assert(!first.hit, "first lookup is cache miss");
     var second = resolve(1, RR_A);
-    assert_eq(cache_last_status, 1, "second lookup is cache hit");
-    assert_eq(second, first, "cache returns same value");
+    assert(second.hit, "second lookup is cache hit");
+    assert_eq(second.value, first.value, "cache returns same value");
 
     # --- 6. Cache miss after TTL expiry ---
     advance_time(301);     # past 300-second TTL
     var third = resolve(1, RR_A);
-    assert_eq(cache_last_status, 0, "post-expiry lookup misses cache");
-    assert_eq(third, 0x7F000001, "re-query returns same value");
+    assert(!third.hit, "post-expiry lookup misses cache");
+    assert_eq(third.value, 0x7F000001, "re-query returns same value");
 
     # --- 7. Negative cache: NXDOMAIN cached ---
     cache_init();
-    advance_time(0);       # ensure clock at 0
     var miss = resolve(99, RR_A);
-    assert_eq(miss, NXDOMAIN, "missing name → NXDOMAIN");
+    assert_eq(miss.value, NXDOMAIN, "missing name → NXDOMAIN");
     var miss2 = resolve(99, RR_A);
-    assert_eq(cache_last_status, 1, "NXDOMAIN cached");
+    assert(miss2.hit, "NXDOMAIN cached");
 
     # --- 8. Different record types coexist ---
     var mx = zone_lookup(1, RR_MX);
-    assert_eq(mx, 10, "MX value");
+    assert_eq(mx.value, 10, "MX value");
     var txt = zone_lookup(1, RR_TXT);
-    assert_eq(txt, 99, "TXT value");
+    assert_eq(txt.value, 99, "TXT value");
     # AAAA not present → NXDOMAIN
     var aaaa = zone_lookup(1, RR_AAAA);
-    assert_eq(aaaa, NXDOMAIN, "AAAA absent → NXDOMAIN");
+    assert_eq(aaaa.value, NXDOMAIN, "AAAA absent → NXDOMAIN");
 
     # --- 9. CNAME'd answer: cdn (CNAME 600) → edge (A 60) caches for 60 ---
     cache_init();
     resolve(3, RR_A);
     advance_time(61);      # edge's A record (ttl 60) has expired
-    resolve(3, RR_A);
-    assert_eq(cache_last_status, 0, "CNAME'd answer expires with the A record's TTL");
+    var again = resolve(3, RR_A);
+    assert(!again.hit, "CNAME'd answer expires with the A record's TTL");
 
     # --- 10. CNAME followed for MX: www → example.com MX ---
-    assert_eq(zone_lookup(2, RR_MX), 10, "www CNAME followed for an MX query");
+    assert_eq(zone_lookup(2, RR_MX).value, 10, "www CNAME followed for an MX query");
 
     return assert_summary();
 }
 
-var r = main();
-syscall(SYS_EXIT, r);
+var exit_code = main();
+sys_exit_group(exit_code);

@@ -1,254 +1,187 @@
 # Vidya — Networking Fundamentals — Cyrius reference (runnable)
 #
-# In-memory simulation of the TCP socket state machine + lifecycle:
-# bind / listen / connect / accept / send / recv / close. No real
-# syscalls — we model the kernel's per-socket state so the test
-# surface is byte-deterministic and language-portable.
-#
-# The 5-state subset named here (RFC 793 has 11; we collapse the
-# transient ones for clarity):
+# In-memory simulation of the TCP socket lifecycle: bind / listen /
+# connect / send / recv / close. No real syscalls — we model the kernel's
+# per-socket state so the test surface is byte-deterministic. RFC 793 has
+# 11 states; we collapse the transient ones:
 #
 #   CLOSED → bind+listen → LISTEN
 #   LISTEN → connect-from-peer → (SYN_RCVD) → ESTABLISHED
-#   ESTABLISHED → close → FIN_WAIT
-#   FIN_WAIT → peer-acks → CLOSED
+#   ESTABLISHED → close → FIN_WAIT → peer-acks → CLOSED
 #
-# SYN_RCVD is named for the real handshake but never entered: the
-# single-thread connect() completes both ends at once.
-#
-# Tests:
-#   1. New socket starts CLOSED.
-#   2. bind + listen transitions to LISTEN.
-#   3. Two-way connect: client + server both reach ESTABLISHED.
-#   4. send/recv echoes bytes through the connection.
-#   5. close transitions to FIN_WAIT then CLOSED.
-#   6. Port reuse on a non-CLOSED socket is rejected.
-#   7. recv on CLOSED returns -1.
+# connect() completes both ends at once, so SYN_RCVD is never entered.
 
+include "lib/syscalls.cyr"
 include "lib/string.cyr"
 include "lib/fmt.cyr"
 include "lib/alloc.cyr"
 include "lib/assert.cyr"
 
-# State enum
-var ST_CLOSED = 0;
-var ST_LISTEN = 1;
-var ST_SYN_RCVD = 2;
-var ST_ESTABLISHED = 3;
-var ST_FIN_WAIT = 4;
+enum State { ST_CLOSED = 0; ST_LISTEN; ST_SYN_RCVD; ST_ESTABLISHED; ST_FIN_WAIT; }
 
-var SOCK_CAP = 8;
-var BUF_CAP = 256;
+const SOCK_CAP = 8;
+const BUF_CAP = 256;
+const PORT_MAX = 65535;
 
-# Per-socket state (parallel arrays; index = sock_id)
-var sock_state: i64[8];     # 8 * 8 — current state
-var sock_port: i64[8];      # bound port (0 = unbound)
-var sock_peer: i64[8];      # peer sock_id (0 = none)
-var sock_rxbuf: u8[2048];   # 8 sockets × 256-byte rx buf
-var sock_rxlen: i64[8];     # bytes available in rx buf
+struct Sock {
+    state: State;
+    port;                   # bound port (0 = unbound)
+    peer: *Sock;            # the other end (0 = none)
+    rxlen;                  # bytes waiting in rxbuf
+    rxbuf: u8[BUF_CAP];
+}
+var socks: Sock[SOCK_CAP];
 
-# Port → sock_id reverse lookup for connect(): one entry for every port,
-# 0 to 65535.
-var port_to_sock: i64[65536];
+# Port → index in socks, one entry for every port, 0 to 65535. 0 means the
+# port is free, so socks[0] is never handed out. An index is below SOCK_CAP:
+# a byte holds it.
+var port_owner: u8[PORT_MAX + 1];
 
-fn net_init() {
-    memset(&sock_state, 0, SOCK_CAP * 8);
-    memset(&sock_port, 0, SOCK_CAP * 8);
-    memset(&sock_peer, 0, SOCK_CAP * 8);
-    memset(&sock_rxbuf, 0, SOCK_CAP * BUF_CAP);
-    memset(&sock_rxlen, 0, SOCK_CAP * 8);
-    memset(&port_to_sock, 0, 65536 * 8);
-    return 0;
+fn sock_at(i): *Sock {
+    var first: *Sock = &socks;
+    return first + i;
 }
 
-fn sock_create() {
-    # Linear scan for free slot. 0 reserved (null).
-    var i = 1;
-    while (i < SOCK_CAP) {
-        if (load64(&sock_state + i * 8) == ST_CLOSED) {
-            if (load64(&sock_port + i * 8) == 0) {
-                return i;
-            }
-        }
-        i = i + 1;
+# A socket that is not in use, or 0. Binding or connecting it takes the slot.
+fn sock_create(): *Sock {
+    for i in 1..SOCK_CAP {
+        var s: *Sock = sock_at(i);
+        if (s.state == ST_CLOSED && s.port == 0) { return s; }
     }
     return 0;
 }
 
-fn sock_state_get(s) {
-    if (s <= 0) { return 0 - 1; }                 # 0 = null; negative ids are out of range
-    if (s >= SOCK_CAP) { return 0 - 1; }
-    return load64(&sock_state + s * 8);
-}
+# A port indexes port_owner, so it is checked before it is used.
+fn port_ok(port): bool { return port > 0 && port <= PORT_MAX; }
 
-# bind(sock, port) → 1 on success, 0 on conflict.
-# NB: these are prefixed to avoid shadowing the stdlib. Defining `sock_bind`, `sock_listen`, `sock_connect`, `sock_close`
-# here would collide with lib/net.cyr ("last definition wins"), which
-# silently redirects any stdlib code path that calls them into this file's
-# demo versions. That class of shadow segfaulted gpu_memory_pooling once a
-# single stdlib allocation was added.
-fn demo_sock_bind(s, port) {
-    if (s <= 0) { return 0; }                     # 0 = null; a negative id would index before the table
-    if (s >= SOCK_CAP) { return 0; }
-    if (port <= 0) { return 0; }                  # port indexes port_to_sock:
-    if (port > 65535) { return 0; }               # range-check before using it
-    if (load64(&port_to_sock + port * 8) != 0) { return 0; }
-    if (load64(&sock_port + s * 8) != 0) { return 0; }
-    store64(&sock_port + s * 8, port);
-    store64(&port_to_sock + port * 8, s);
-    return 1;
-}
-
-# listen(sock) → 1 on transition CLOSED→LISTEN, 0 otherwise.
-fn demo_sock_listen(s) {
-    if (s <= 0) { return 0; }                     # 0 = null; a negative id would index before the table
-    if (s >= SOCK_CAP) { return 0; }
-    if (load64(&sock_state + s * 8) != ST_CLOSED) { return 0; }
-    if (load64(&sock_port + s * 8) == 0) { return 0; }
-    store64(&sock_state + s * 8, ST_LISTEN);
-    return 1;
-}
-
-# connect(client_sock, server_port) — handshake completes immediately
-# in single-thread sim. Returns 1 on success.
-fn demo_sock_connect(client, port) {
-    if (client <= 0) { return 0; }
-    if (client >= SOCK_CAP) { return 0; }
-    if (port <= 0) { return 0; }                  # the same range check as in bind
-    if (port > 65535) { return 0; }
-    var server = load64(&port_to_sock + port * 8);
-    if (server == 0) { return 0; }
-    if (load64(&sock_state + server * 8) != ST_LISTEN) { return 0; }
-    # Both ends transition to ESTABLISHED (skip transient SYN states).
-    store64(&sock_state + client * 8, ST_ESTABLISHED);
-    store64(&sock_state + server * 8, ST_ESTABLISHED);
-    store64(&sock_peer + client * 8, server);
-    store64(&sock_peer + server * 8, client);
-    return 1;
-}
-
-# send(sock, byte) — write one byte to the peer's rx buffer.
-# Returns 1 on success, 0 if not ESTABLISHED or rx buf full.
-fn sock_send_byte(s, b) {
-    if (s <= 0) { return 0; }                     # 0 = null; a negative id would index before the table
-    if (s >= SOCK_CAP) { return 0; }
-    if (load64(&sock_state + s * 8) != ST_ESTABLISHED) { return 0; }
-    var peer = load64(&sock_peer + s * 8);
-    if (peer == 0) { return 0; }
-    var rxlen = load64(&sock_rxlen + peer * 8);
-    if (rxlen >= BUF_CAP) { return 0; }
-    store8(&sock_rxbuf + peer * BUF_CAP + rxlen, b);
-    store64(&sock_rxlen + peer * 8, rxlen + 1);
-    return 1;
-}
-
-# recv(sock) — pop one byte from this socket's rx buf.
-# Returns the byte (0..255) or -1 if no data / not connected.
-fn sock_recv_byte(s) {
-    if (s <= 0) { return 0 - 1; }                 # 0 = null; negative ids are out of range
-    if (s >= SOCK_CAP) { return 0 - 1; }
-    var st = load64(&sock_state + s * 8);
-    if (st != ST_ESTABLISHED) {
-        if (st != ST_FIN_WAIT) { return 0 - 1; }
+impl Sock {
+    # Returns false if the port is taken or out of range, or the socket has one.
+    fn bind(self: *Sock, port): bool {
+        if (!port_ok(port) || port_owner[port] != 0) { return false; }
+        if (self.port != 0) { return false; }
+        self.port = port;
+        port_owner[port] = self - sock_at(0);
+        return true;
     }
-    var rxlen = load64(&sock_rxlen + s * 8);
-    if (rxlen == 0) { return 0 - 1; }
-    var b = load8(&sock_rxbuf + s * BUF_CAP);
-    # Shift the rx buf left by one (deterministic; not fast, but
-    # matches a real recv() draining one byte at a time).
-    var i = 0;
-    while (i < rxlen - 1) {
-        var nx = load8(&sock_rxbuf + s * BUF_CAP + i + 1);
-        store8(&sock_rxbuf + s * BUF_CAP + i, nx);
-        i = i + 1;
+
+    # CLOSED → LISTEN. The socket must be bound.
+    fn listen(self: *Sock): bool {
+        if (self.state != ST_CLOSED || self.port == 0) { return false; }
+        self.state = ST_LISTEN;
+        return true;
     }
-    store64(&sock_rxlen + s * 8, rxlen - 1);
-    return b;
+
+    # Joins this socket to the one listening on port.
+    fn connect(self: *Sock, port): bool {
+        if (!port_ok(port) || port_owner[port] == 0) { return false; }
+        var server: *Sock = sock_at(port_owner[port]);
+        if (server.state != ST_LISTEN) { return false; }
+        self.state = ST_ESTABLISHED;
+        server.state = ST_ESTABLISHED;
+        self.peer = server;
+        server.peer = self;
+        return true;
+    }
+
+    # Puts one byte in the peer's receive buffer. Returns false if there is
+    # no connection or the buffer is full.
+    fn send(self: *Sock, b): bool {
+        if (self.state != ST_ESTABLISHED || self.peer == 0) { return false; }
+        var peer: *Sock = self.peer;
+        if (peer.rxlen == BUF_CAP) { return false; }
+        peer.rxbuf[peer.rxlen] = b;
+        peer.rxlen += 1;
+        return true;
+    }
+
+    # Takes the oldest byte received (0..255), or -1 if there is none or the
+    # socket is not connected.
+    fn recv(self: *Sock): i64 {
+        if (self.state != ST_ESTABLISHED && self.state != ST_FIN_WAIT) { return -1; }
+        if (self.rxlen == 0) { return -1; }
+        var b = self.rxbuf[0];
+        self.rxlen -= 1;
+        # Move the rest down: simple, and slow for a big buffer (a real stack
+        # moves an index round a ring).
+        for i in 0..self.rxlen { self.rxbuf[i] = self.rxbuf[i + 1]; }
+        return b;
+    }
+
+    # ESTABLISHED → FIN_WAIT → CLOSED in one step: the peer's ACK is instant.
+    fn close(self: *Sock): bool {
+        if (self.state == ST_CLOSED) { return false; }
+        self.state = ST_FIN_WAIT;
+        if (self.port != 0) { port_owner[self.port] = 0; }
+        if (self.peer != 0) { self.peer.peer = 0; }
+        # Back to CLOSED and unbound, with no unread byte for the next user
+        memset(self, 0, sizeof(Sock));
+        return true;
+    }
 }
 
-# close(sock) — ESTABLISHED→FIN_WAIT→CLOSED in one step (single-thread
-# sim collapses the FIN/ACK round-trip).
-fn demo_sock_close(s) {
-    if (s <= 0) { return 0; }                     # 0 = null; a negative id would index before the table
-    if (s >= SOCK_CAP) { return 0; }
-    var st = load64(&sock_state + s * 8);
-    if (st == ST_CLOSED) { return 0; }
-    store64(&sock_state + s * 8, ST_FIN_WAIT);
-    var port = load64(&sock_port + s * 8);
-    if (port != 0) {
-        store64(&port_to_sock + port * 8, 0);
-    }
-    # Tear down to CLOSED
-    store64(&sock_state + s * 8, ST_CLOSED);
-    store64(&sock_port + s * 8, 0);
-    store64(&sock_peer + s * 8, 0);
-    return 1;
-}
-
-fn main() {
+fn main(): i64 {
     alloc_init();
-    net_init();
 
     test_group("networking_fundamentals");
 
     # --- 1. Fresh socket starts CLOSED ---
-    var srv = sock_create();
-    assert_eq(sock_state_get(srv), ST_CLOSED, "new socket = CLOSED");
+    var srv: *Sock = sock_create();
+    assert_eq(srv.state, ST_CLOSED, "new socket = CLOSED");
 
     # --- 2. bind + listen → LISTEN ---
-    assert_eq(demo_sock_bind(srv, 8080), 1, "bind 8080 succeeds");
-    assert_eq(demo_sock_listen(srv), 1, "listen → 1");
-    assert_eq(sock_state_get(srv), ST_LISTEN, "state = LISTEN");
+    assert(srv.bind(8080), "bind 8080 succeeds");
+    assert(srv.listen(), "listen → 1");
+    assert_eq(srv.state, ST_LISTEN, "state = LISTEN");
 
     # --- 3. Two-way connect: both reach ESTABLISHED ---
-    var cli = sock_create();
-    assert_eq(demo_sock_connect(cli, 8080), 1, "connect → 1");
-    assert_eq(sock_state_get(cli), ST_ESTABLISHED, "client ESTABLISHED");
-    assert_eq(sock_state_get(srv), ST_ESTABLISHED, "server ESTABLISHED");
+    var cli: *Sock = sock_create();
+    assert(cli.connect(8080), "connect → 1");
+    assert_eq(cli.state, ST_ESTABLISHED, "client ESTABLISHED");
+    assert_eq(srv.state, ST_ESTABLISHED, "server ESTABLISHED");
 
     # --- 4. send/recv: client → server, then echo back ---
-    assert_eq(sock_send_byte(cli, 65), 1, "send 'A' from client");
-    assert_eq(sock_send_byte(cli, 66), 1, "send 'B' from client");
-    assert_eq(sock_recv_byte(srv), 65, "server recv 'A'");
-    assert_eq(sock_recv_byte(srv), 66, "server recv 'B'");
-    assert_eq(sock_recv_byte(srv), 0 - 1, "server recv empty → -1");
+    assert(cli.send('A'), "send 'A' from client");
+    assert(cli.send('B'), "send 'B' from client");
+    assert_eq(srv.recv(), 'A', "server recv 'A'");
+    assert_eq(srv.recv(), 'B', "server recv 'B'");
+    assert_eq(srv.recv(), -1, "server recv empty → -1");
     # Server echoes back
-    assert_eq(sock_send_byte(srv, 67), 1, "server send 'C'");
-    assert_eq(sock_recv_byte(cli), 67, "client recv 'C'");
+    assert(srv.send('C'), "server send 'C'");
+    assert_eq(cli.recv(), 'C', "client recv 'C'");
 
     # --- 5. close: state transitions to CLOSED ---
-    assert_eq(demo_sock_close(cli), 1, "close client");
-    assert_eq(sock_state_get(cli), ST_CLOSED, "client CLOSED");
+    assert(cli.close(), "close client");
+    assert_eq(cli.state, ST_CLOSED, "client CLOSED");
 
     # --- 6. Port reuse rejected while previous bind active ---
-    var srv2 = sock_create();
-    var bind_dup = demo_sock_bind(srv2, 8080);  # 8080 still bound to srv
-    assert_eq(bind_dup, 0, "bind to in-use port rejected");
-    assert_eq(demo_sock_bind(srv2, 70000), 0, "bind to port > 65535 rejected");
-    assert_eq(demo_sock_bind(srv2, 0 - 1), 0, "bind to negative port rejected");
+    var srv2: *Sock = sock_create();
+    var bind_dup = srv2.bind(8080);  # 8080 still bound to srv
+    assert(!bind_dup, "bind to in-use port rejected");
+    assert(!srv2.bind(70000), "bind to port > 65535 rejected");
+    assert(!srv2.bind(-1), "bind to negative port rejected");
 
     # The table has an entry for the last port too, and connect() refuses a
     # port outside it. Unchecked, 1 << 40 reads an unmapped address.
-    assert_eq(demo_sock_connect(srv2, 65535), 0, "connect to an unbound port refused");
-    assert_eq(demo_sock_bind(srv2, 65535), 1, "bind the last port");
-    assert_eq(demo_sock_listen(srv2), 1, "listen on the last port");
-    var cli2 = sock_create();
-    assert_eq(demo_sock_connect(cli2, 65535), 1, "connect to the last port");
-    assert_eq(demo_sock_connect(cli2, 1 << 40), 0, "connect to port > 65535 refused");
-    assert_eq(demo_sock_connect(cli2, 0 - (1 << 40)), 0, "connect to negative port refused");
-    demo_sock_close(cli2);
-    demo_sock_close(srv2);
+    assert(!srv2.connect(65535), "connect to an unbound port refused");
+    assert(srv2.bind(65535), "bind the last port");
+    assert(srv2.listen(), "listen on the last port");
+    var cli2: *Sock = sock_create();
+    assert(cli2.connect(65535), "connect to the last port");
+    assert(!cli2.connect(1 << 40), "connect to port > 65535 refused");
+    assert(!cli2.connect(-(1 << 40)), "connect to negative port refused");
+    cli2.close();
+    srv2.close();
 
     # --- 7. recv on CLOSED returns -1 ---
-    var recv_closed = sock_recv_byte(cli);
-    assert_eq(recv_closed, 0 - 1, "recv on CLOSED → -1");
+    var recv_closed = cli.recv();
+    assert_eq(recv_closed, -1, "recv on CLOSED → -1");
 
     # --- After closing srv, port becomes available ---
-    demo_sock_close(srv);
-    assert_eq(demo_sock_bind(srv2, 8080), 1, "bind 8080 after server closed");
+    srv.close();
+    assert(srv2.bind(8080), "bind 8080 after server closed");
 
     return assert_summary();
 }
 
-var r = main();
-syscall(SYS_EXIT, r);
+var exit_code = main();
+sys_exit_group(exit_code);

@@ -175,6 +175,7 @@ check(oscSquare(65535) === -32767, "square at end");
 {
     const e = new Adsr(); e.setParams(4, 4, 16384, 4);
     const v = new Voice(Wave.Sine, 8192);
+    v.phase = 16384; // the sine's peak: at phase 0 the sample is 0 anyway
     check(v.step(e) === 0, "voice silent when idle");
 }
 {

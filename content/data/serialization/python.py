@@ -114,8 +114,8 @@ def main():
     trunc = bytes([100, 0x42, 0x43, 0x44, 0x45, 0x46])
     assert decode_frame(trunc) is None
 
-    # Oversize length rejected
-    over = encode_varint(9999)
+    # Oversize length rejected: a complete frame, so only its length is wrong
+    over = encode_frame(bytes(9999))
     assert decode_frame(over) is None
 
     print("serialization: 20/20 ok")

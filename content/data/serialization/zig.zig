@@ -110,9 +110,11 @@ pub fn main() !void {
     const trunc = [_]u8{ 100, 'B', 'C', 'D', 'E', 'F' };
     if (decodeFrame(&trunc, MAX_MSG_SIZE, &pl) != null) return error.Trunc;
 
-    var over: [16]u8 = undefined;
+    // Complete, and with room for it, so only its length can be the reason
+    var over: [16 + 9999]u8 = @splat(0);
+    var over_out: [9999]u8 = undefined;
     const oh = encodeVarint(9999, &over);
-    if (decodeFrame(over[0..oh], MAX_MSG_SIZE, &pl) != null) return error.Oversize;
+    if (decodeFrame(over[0 .. oh + 9999], MAX_MSG_SIZE, &over_out) != null) return error.Oversize;
 
     // Under the DoS limit but larger than the 64-byte destination
     var big: [101]u8 = @splat('X');

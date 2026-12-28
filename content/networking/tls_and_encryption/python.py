@@ -109,7 +109,9 @@ def main():
     srv = [TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384]
     cli = [TLS_AES_128_GCM_SHA256, TLS_CHACHA20_POLY1305_SHA256]
     assert pick_cipher(srv, cli) == TLS_AES_128_GCM_SHA256
-    assert pick_cipher([TLS_RSA_AES_128_CBC_SHA], cli) == 0
+    # Both sides have it, and it is refused all the same
+    legacy = [TLS_RSA_AES_128_CBC_SHA]
+    assert pick_cipher(legacy, legacy) == 0
 
     leaf = {"subject": 100, "issuer": 200}
     inter = {"subject": 200, "issuer": 300}

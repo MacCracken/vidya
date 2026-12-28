@@ -249,13 +249,13 @@ _start:
     ldr     x1, =0x1301
     bl      assert_eq
 
-    // 2. legacy-only → 0
+    // 2. a legacy suite that BOTH sides have → 0 all the same
     adrp    x0, srv_legacy
     add     x0, x0, :lo12:srv_legacy
     mov     x1, #1
-    adrp    x2, cli_ciphers
-    add     x2, x2, :lo12:cli_ciphers
-    mov     x3, #2
+    adrp    x2, srv_legacy
+    add     x2, x2, :lo12:srv_legacy
+    mov     x3, #1
     bl      pick_cipher
     mov     x1, #0
     bl      assert_eq

@@ -1,100 +1,115 @@
-# Interrupt Handling -- Cyrius reference
-# Patterns from AGNOS: ISR bytecode generation, PIC, timer, keyboard ring buffer
+# Vidya — Interrupt Handling — Cyrius reference (runnable)
+#
+# The two parts of interrupt handling that are plain arithmetic, from the AGNOS kernel:
+# which IDT vector an IRQ line arrives on once the 8259 PIC is remapped, and the ring
+# buffer that carries scancodes from the keyboard handler to whoever reads them.
+#
+# The rest needs the CPU's help and is described in the comments. AGNOS writes its
+# handlers (ISRs) as x86_64 machine code into a buffer at boot, because the code holds
+# the addresses of kernel functions and variables, which are only known then.
 
-include "lib/string.cyr"
-include "lib/fmt.cyr"
-include "lib/alloc.cyr"
 include "lib/assert.cyr"
 
-# AGNOS builds ISRs as x86_64 bytecode at runtime in data buffers.
-# This allows ISR code to reference exact kernel addresses (globals, functions)
-# that are only known at runtime.
+# === What an ISR does ===
+# It can run between any two instructions, so it saves every register it may change. These
+# are the 9 caller-saved ones; the kernel function it calls preserves the others.
+#   push rax rcx rdx rsi rdi r8 r9 r10 r11     50 51 52 56 57, 41 50 .. 41 53
+#   ... the work ...
+#   pop them in reverse order, then iretq      48 CF
+#
+# Timer: the work is `mov rdi, rsp` and a call of timer_handler. It gets the address of the
+# saved registers, so it can replace them, and that is how a context switch is made.
+#
+# Keyboard: the work is `in al, 0x60` and a push onto the ring buffer below.
+#
+# Both send EOI (End Of Interrupt), `out 0x20, 0x20`, before they return. Without it the PIC
+# holds back that line and every one of lower priority, for good.
 
-# ISR register save order (9 caller-saved regs):
-# push rax(50) rcx(51) rdx(52) rsi(56) rdi(57) r8(41 50) r9(41 51) r10(41 52) r11(41 53)
-# Restore in reverse order, then iretq (48 CF).
+# === Keyboard ring buffer ===
+# The handler moves head and the reader moves tail, so neither writes what the other owns.
+# 256 entries, so that `& 0xFF` wraps an index with no branch.
 
-# Timer ISR flow:
-# 1. Push 9 registers
-# 2. mov rdi, rsp (pass stack pointer as arg)
-# 3. call timer_handler (mov rax, imm64; call rax)
-# 4. Pop 9 registers
-# 5. iretq
-# The timer_handler can modify the stack frame for context switching.
+const RING_SIZE = 256;
 
-# Keyboard ISR flow:
-# 1. Push 9 registers
-# 2. in al, 0x60 (read scancode from keyboard port)
-# 3. Store scancode in ring buffer: buf[head] = al; head = (head+1) & 0xFF
-# 4. EOI: out 0x20, 0x20
-# 5. Pop 9 registers, iretq
+struct KeyRing { head; tail; buf: u8[RING_SIZE]; }
 
-# PIC initialization (8259A):
-# ICW1 (0x11) to both master (0x20) and slave (0xA0)
-# ICW2: remap IRQ 0-7 to INT 32+, IRQ 8-15 to INT 40+
-# ICW3: master knows slave on IRQ2, slave ID=2
-# ICW4: 8086 mode
-# Mask: 0xFC on master (allow IRQ0 timer + IRQ1 keyboard), 0xFF on slave
+fn ring_advance(i): i64 { return (i + 1) & (RING_SIZE - 1); }
 
-# Ring buffer for keyboard:
-# 256-byte circular buffer, head (write) and tail (read) indices
-# Head advanced by ISR, tail advanced by reader
-# Wrap with & 0xFF
+impl KeyRing {
+    fn is_empty(self: *KeyRing): bool { return self.head == self.tail; }
 
-fn ring_advance(idx) { return (idx + 1) & 0xFF; }
+    # Called by the handler. A scancode that does not fit is dropped: an interrupt handler
+    # cannot wait for the reader.
+    fn push(self: *KeyRing, scancode): bool {
+        var next = ring_advance(self.head);
+        if (next == self.tail) { return false; }
+        self.buf[self.head] = scancode;
+        self.head = next;
+        return true;
+    }
 
-# ICW2 vector bases after the remap: master 0x20 (32), slave 0x28 (40).
-fn PIC_MASTER_BASE() { return 0x20; }
-fn PIC_SLAVE_BASE() { return 0x28; }
-
-# IRQ line → IDT vector. IRQ 0-7 come from the master, 8-15 from the slave.
-fn irq_to_vector(irq) {
-    if (irq < 8) { return PIC_MASTER_BASE() + irq; }
-    return PIC_SLAVE_BASE() + (irq - 8);
+    # The oldest scancode, or -1 if there is none.
+    fn pop(self: *KeyRing): i64 {
+        if (self.is_empty()) { return -1; }
+        var scancode = self.buf[self.tail];
+        self.tail = ring_advance(self.tail);
+        return scancode;
+    }
 }
 
-# EOI (End of Interrupt) to PIC master: out 0x20, 0x20
-# CRITICAL: forgetting EOI means the interrupt never fires again.
+# === PIC remap (8259A) ===
+# The BIOS setting puts IRQ 0-7 on vectors 8-15, which are CPU exceptions. To move them,
+# write four bytes to each chip, the first to its command port (master 0x20, slave 0xA0)
+# and the others to the data port above it:
+#   ICW1  0x11, start
+#   ICW2  the first vector: 32 for the master, 40 for the slave
+#   ICW3  how they are joined: the slave is on the master's IRQ 2
+#   ICW4  8086 mode
+# Then the masks: 0xFC on the master lets in IRQ 0 (timer) and IRQ 1 (keyboard), 0xFF on
+# the slave lets in nothing.
 
-fn test_ring_buffer() {
-    var head = 0;
-    var tail = 0;
-    # Empty check
-    assert_eq(head == tail, 1, "empty initially");
-    # Write 3 items
-    head = ring_advance(head);
-    head = ring_advance(head);
-    head = ring_advance(head);
-    assert_eq(head, 3, "head=3 after 3 writes");
-    # Read 2
-    tail = ring_advance(tail);
-    tail = ring_advance(tail);
-    assert_eq(tail, 2, "tail=2 after 2 reads");
-    assert_eq(head != tail, 1, "not empty");
-    # Wrap test
-    var w = 254;
-    w = ring_advance(w);
-    assert_eq(w, 255, "254->255");
-    w = ring_advance(w);
-    assert_eq(w, 0, "255->0 wrap");
+const PIC_MASTER_BASE = 32;
+const PIC_SLAVE_BASE = 40;
+
+# IRQ 0-7 come from the master, 8-15 from the slave.
+fn irq_to_vector(irq): i64 {
+    return if (irq < 8) { PIC_MASTER_BASE + irq } else { PIC_SLAVE_BASE + irq - 8 };
+}
+
+# === Tests ===
+
+fn test_ring_buffer(): i64 {
+    var ring: KeyRing;
+    memset(&ring, 0, sizeof(KeyRing));
+    assert(ring.is_empty(), "empty initially");
+    ring.push(0x1E);
+    ring.push(0x30);
+    ring.push(0x2E);
+    assert_eq(ring.head, 3, "head=3 after 3 writes");
+    assert_eq(ring.pop(), 0x1E, "first scancode in is the first out");
+    ring.pop();
+    assert_eq(ring.tail, 2, "tail=2 after 2 reads");
+    assert(!ring.is_empty(), "not empty");
+
+    assert_eq(ring_advance(254), 255, "254->255");
+    assert_eq(ring_advance(255), 0, "255->0 wrap");
     return 0;
 }
 
-fn test_pic_remap() {
+fn test_pic_remap(): i64 {
     assert_eq(irq_to_vector(0), 32, "irq0 (timer) = int 32");
     assert_eq(irq_to_vector(1), 33, "irq1 (keyboard) = int 33");
     assert_eq(irq_to_vector(8), 40, "irq8 (RTC, slave) = int 40");
     assert_eq(irq_to_vector(15), 47, "irq15 = int 47");
-    # Remapped vectors clear the 0-31 CPU exception range.
     assert(irq_to_vector(0) >= 32, "no clash with CPU exceptions");
     return 0;
 }
 
-fn main() {
-    alloc_init();
+fn main(): i64 {
     test_ring_buffer();
     test_pic_remap();
     return assert_summary();
 }
+
 var exit_code = main();
-syscall(60, exit_code);
+sys_exit_group(exit_code);

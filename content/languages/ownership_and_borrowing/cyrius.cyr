@@ -1,232 +1,228 @@
 # Ownership and Borrowing — Cyrius reference (runnable)
-#
-# Cyrius has NO ownership system. Memory is manually managed:
-# alloc() returns a pointer, the programmer tracks when to free.
-# There is no borrow checker, no lifetimes, no automatic drops.
-#
-# What the programmer must track manually:
-#   1. Every alloc() must have a matching free (or alloc_reset)
-#   2. No use-after-free: don't access memory after alloc_reset
-#   3. No double-free: don't reset twice without re-allocating
-#   4. Aliasing is unrestricted: two vars can point to same memory
-#   5. Stack vs heap lifetime: &local dies when function returns
-#
-# These are the bugs Rust's ownership system prevents at compile time.
-# In Cyrius, correctness is the programmer's responsibility.
+# Cyrius has no ownership system: no borrow checker, no lifetimes, no
+# destructors. The programmer keeps the rules that Rust's compiler checks:
+#   1. Every block is given back once: fl_free, or alloc_reset for them all
+#   2. No use after that
+#   3. An address of a local does not outlive its fn
+#   4. Two names for one block are allowed, so say in a comment who owns it
+# What helps: struct values are copied, `defer` gives back on every way out,
+# and `cyrius fuzz --poison` finds a use after free when a test runs into one.
 
 include "lib/string.cyr"
 include "lib/fmt.cyr"
 include "lib/alloc.cyr"
+include "lib/freelist.cyr"
 include "lib/assert.cyr"
 
-# ================================================================
-# Manual allocation: alloc/free pattern
-# ================================================================
-# alloc(n) returns a pointer to n bytes on the bump allocator.
-# The programmer must track which pointers are live.
+struct Pair { first; second; }
 
-fn test_basic_alloc() {
-    var buf = alloc(16);
-    store64(buf, 42);
-    store64(buf + 8, 99);
-    assert_eq(load64(buf), 42, "alloc slot0");
-    assert_eq(load64(buf + 8), 99, "alloc slot1");
-    # No free() call — bump allocator reclaims all at alloc_reset()
+# n i64s from the bump heap
+fn words(n): *i64 { return alloc(n * sizeof(i64)); }
+
+# ================================================================
+# Two allocators
+# ================================================================
+# alloc() moves one pointer forward; only alloc_reset() takes memory back,
+# all of it. fl_alloc() / fl_free() take and give back single blocks.
+
+fn test_basic_alloc(): i64 {
+    var buf: Pair = alloc(sizeof(Pair));
+    buf.first = 42;
+    buf.second = 99;
+    assert_eq(buf.first, 42, "alloc slot0");
+    assert_eq(buf.second, 99, "alloc slot1");
+    # Nothing to free here: alloc_reset() takes back every alloc() at once.
     return 0;
 }
 
 # ================================================================
-# Pointer aliasing: two names, one allocation
+# Copies and aliases
 # ================================================================
-# Cyrius does not prevent aliasing. Two variables can point to the
-# same memory. Mutation through one is visible through the other.
-# This is exactly what Rust's borrow checker forbids.
+# Assigning a struct copies it. Assigning an address makes a second name for
+# the same block, and a write through one is seen through the other. That is
+# what Rust's borrow checker refuses.
 
-fn test_aliasing() {
-    var a = alloc(8);
-    store64(a, 10);
+fn test_aliasing(): i64 {
+    var a: *i64 = words(1);
+    a[0] = 10;
+    var b: *i64 = a;     # alias: both name one block
+    b[0] = 20;           # write through the alias
+    assert_eq(a[0], 20, "alias mutation visible");
+    # Nothing moved. In Rust, `let b = a;` on a Box would make `a` unusable.
+    assert_eq(b[0], 20, "alias still valid");
 
-    var b = a;           # alias: b points to same memory as a
-    store64(b, 20);      # mutate through alias
-    assert_eq(load64(a), 20, "alias mutation visible");
-
-    # Both a and b are valid — no ownership transfer happened.
-    # In Rust, `let b = a;` would MOVE ownership, making a unusable.
-    assert_eq(load64(b), 20, "alias still valid");
+    var p = Pair { 1, 2 };
+    var q: Pair = p;     # a copy: two values
+    q.first = 50;
+    assert_eq(p.first, 1, "a copied struct is independent");
     return 0;
 }
 
 # ================================================================
-# Stack pointer lifetime: &local is only valid in its scope
+# Stack lifetime: &local is valid only while its fn runs
 # ================================================================
-# Taking the address of a local and letting it escape is the C bug: a
-# local lives in its function's stack frame, and the frame dies on
-# return. The pointer still "works" until the next call reuses that
-# stack and overwrites it — silently. Measured at 6.7.18: a helper
-# returning &local read back 4242, then 0 after one unrelated call.
-# Cyrius has no lifetime analysis — keeping the pointer from escaping is
-# the programmer's job.
+# A local lives in its fn's frame, and the frame is gone on return. An escaped
+# `&x` still reads something, until the next call writes over it: no fault, just
+# a wrong value. Nothing in the language stops it. Return the value instead; a
+# struct comes back whole too.
 
-fn get_stack_value() {
+fn get_stack_value(): i64 {
     var x = 42;
-    # Returning &x would hand back a dangling stack address that the next
-    # call overwrites. Instead, return the VALUE, not a pointer.
     return x;
 }
 
-fn test_stack_lifetime() {
-    var val = get_stack_value();
-    assert_eq(val, 42, "return value not pointer");
+fn make_local_pair(a, b): Pair {
+    var p = Pair { a, b };
+    return p;            # copied out to the caller
+}
 
-    # Safe: take address of local within the same scope
+fn test_stack_lifetime(): i64 {
+    assert_eq(get_stack_value(), 42, "return value not pointer");
+    var p = make_local_pair(3, 4);
+    var q = make_local_pair(5, 6);
+    assert_eq(p.first, 3, "each caller has its own struct");
+    assert_eq(q.second, 6, "and the second call left the first alone");
+
+    # Safe: the address stays inside the local's own fn.
     var y = 99;
-    var p = &y;
-    assert_eq(*p, 99, "local ptr in scope");
+    var ptr = &y;
+    assert_eq(*ptr, 99, "local ptr in scope");
     return 0;
 }
 
 # ================================================================
-# Ownership transfer pattern: convention, not enforcement
+# Ownership transfer: a convention
 # ================================================================
-# When a function allocates and returns a pointer, the CALLER owns
-# the memory. There's no language enforcement — just convention.
-# Document ownership in comments.
+# Nothing says who gives a block back but the comment on the fn.
 
-# Ownership: caller owns the returned pointer
-fn make_pair(a, b) {
-    var pair = alloc(16);
-    store64(pair, a);
-    store64(pair + 8, b);
+# Ownership: the CALLER owns the pair, and gives it back with fl_free.
+fn make_pair(a, b): *Pair {
+    var pair: Pair = fl_alloc(sizeof(Pair));
+    if (pair == 0) { return 0; }
+    pair.first = a;
+    pair.second = b;
     return pair;
 }
 
-fn pair_first(p) { return load64(p); }
-fn pair_second(p) { return load64(p + 8); }
+# Borrows p: reads it, keeps nothing, frees nothing.
+fn pair_sum(p: *Pair): i64 { return p.first + p.second; }
 
-fn test_ownership_transfer() {
-    var p = make_pair(10, 20);    # we own this allocation
-    assert_eq(pair_first(p), 10, "pair.0");
-    assert_eq(pair_second(p), 20, "pair.1");
-    # We don't free individual allocs — bump allocator handles it.
-    # In a real allocator, the caller would call free(p) here.
+fn test_ownership_transfer(): i64 {
+    var p: *Pair = make_pair(10, 20);     # ours now
+    assert_eq(p.first, 10, "pair.0");
+    assert_eq(p.second, 20, "pair.1");
+    assert_eq(pair_sum(p), 30, "lent to a reader");
+    fl_free(p);
+    p = 0;               # a later use faults at once instead of reading old bytes
     return 0;
 }
 
 # ================================================================
-# Struct pattern: fields are raw memory offsets
+# A resource with a state
 # ================================================================
-# An untyped struct field is one 8-byte slot (a typed field — i8..i32,
-# f32 — is stored at its own width; cyrius-guide "Field types").
-# The programmer must track field offsets manually when using
-# raw pointers, or use struct syntax for named access.
+# A flag makes a second release harmless, and a use after it an error that the
+# program can see.
 
-struct Resource {
-    id;
-    size;
-    active;
-}
+struct Resource { id; size; active: bool; }
 
-fn Resource_new(id, size) {
-    var r = alloc(24);
-    store64(r, id);           # offset 0: id
-    store64(r + 8, size);     # offset 8: size
-    store64(r + 16, 1);       # offset 16: active
+fn Resource_new(id, size): *Resource {
+    var r: Resource = alloc(sizeof(Resource));
+    r.id = id;
+    r.size = size;
+    r.active = true;
     return r;
 }
 
-fn Resource_deactivate(r) {
-    store64(r + 16, 0);
-    return 0;
+impl Resource {
+    # true for the call that released it
+    fn release(self: *Resource): bool {
+        if (!self.active) { return false; }
+        self.active = false;
+        return true;
+    }
 }
 
-fn test_struct_resource() {
-    var r = Resource_new(1, 64);
-    assert_eq(load64(r), 1, "resource id");
-    assert_eq(load64(r + 8), 64, "resource size");
-    assert_eq(load64(r + 16), 1, "resource active");
+fn test_struct_resource(): i64 {
+    var r: *Resource = Resource_new(1, 64);
+    assert_eq(r.id, 1, "resource id");
+    assert_eq(r.size, 64, "resource size");
+    assert(r.active == true, "resource active");
 
-    Resource_deactivate(r);
-    assert_eq(load64(r + 16), 0, "resource deactivated");
-    # r is still allocated — no automatic cleanup
+    assert(r.release(), "first release");
+    assert(r.active == false, "resource deactivated");
+    assert(!r.release(), "a second release does nothing");
     return 0;
 }
 
 # ================================================================
-# Scope-based cleanup: manual RAII pattern
+# Scope-based cleanup
 # ================================================================
-# Without destructors, cleanup must be explicit. The pattern:
-#   1. Allocate at the start of a logical scope
-#   2. Do work
-#   3. Clean up before returning (especially on error paths)
-#
-# `defer { ... }` (v3.8.0) does step 3 for you: the block runs on EVERY
-# return path of the function, LIFO, once the defer has been reached —
-# so one line next to the allocation covers the early error returns
-# too (test_defer_cleanup below).
-#
-# alloc_reset() is the nuclear option: free everything at once.
+# There are no destructors. `defer { .. }` runs its block on every way out of
+# the fn once it has been reached, last one first, so one line beside the
+# allocation covers the early returns too. It belongs to the fn, not to the
+# block it is written in.
 
-fn test_scope_cleanup() {
-    # Track allocation usage before our "scope"
+var _live = 0;
+var _order = 0;
+
+fn acquire(n): *i64 {
+    _live += 1;
+    return fl_alloc(n);
+}
+
+fn release(p, tag): i64 {
+    _live -= 1;
+    _order = _order * 10 + tag;
+    return fl_free(p);
+}
+
+fn with_cleanup(fail: bool): i64 {
+    var a: *i64 = acquire(16);
+    defer { release(a, 1); }
+    var b: *i64 = acquire(16);
+    defer { release(b, 2); }
+    if (fail) { return -1; }        # both defers still run
+    a[0] = 3;
+    b[0] = 4;
+    return a[0] + b[0];             # read first, then freed
+}
+
+fn test_defer_cleanup(): i64 {
+    assert_eq(with_cleanup(false), 7, "normal path result");
+    assert_eq(with_cleanup(true), -1, "error path result");
+    assert_eq(_live, 0, "defer ran on both return paths");
+    assert_eq(_order, 2121, "the last defer runs first");
+    return 0;
+}
+
+fn test_scope_cleanup(): i64 {
     var before = alloc_used();
-
-    # Allocate resources
-    var buf1 = alloc(32);
-    var buf2 = alloc(64);
-    store64(buf1, 1);
-    store64(buf2, 2);
-    assert_eq(load64(buf1), 1, "scope buf1");
-    assert_eq(load64(buf2), 2, "scope buf2");
-
-    # After use, alloc_used should reflect allocations
-    var after = alloc_used();
-    assert(after > before, "alloc grew");
-
-    # In a real program, you'd free individual allocations.
-    # alloc_reset() frees everything — use only at top level.
+    var buf1: *i64 = words(4);
+    var buf2: *i64 = words(8);
+    buf1[0] = 1;
+    buf2[0] = 2;
+    assert_eq(buf1[0], 1, "scope buf1");
+    assert_eq(buf2[0], 2, "scope buf2");
+    assert(alloc_used() > before, "alloc grew");
+    # Give back everything alloc() ever handed out. Only when no address of
+    # it is still in use anywhere: this is the end of the program's one scope.
+    alloc_reset();
+    assert_eq(alloc_used(), 0, "alloc_reset takes it all back");
     return 0;
 }
 
-# ================================================================
-# What Cyrius does NOT have (vs Rust)
-# ================================================================
-#   - No move semantics: assignment copies the pointer, not ownership
-#   - No borrow checker: aliased mutable pointers are unrestricted
-#   - No lifetime annotations: an escaped &local dangles, as in C
-#   - No Drop trait: `defer` runs cleanup at FUNCTION exit, not per scope
-#   - No RefCell/Rc: no runtime borrow checking or reference counting
-#
-# The tradeoff: simpler compiler, faster compilation, but the
-# programmer bears full responsibility for memory safety.
-
-var _cleanups = 0;
-
-fn with_cleanup(fail) {
-    var buf = alloc(16);
-    defer { _cleanups = _cleanups + 1; }   # stands in for free(buf) / close(fd)
-    if (fail == 1) { return 0 - 1; }      # early error return: the defer still runs
-    store64(buf, 7);
-    return load64(buf);
-}
-
-fn test_defer_cleanup() {
-    _cleanups = 0;
-    assert_eq(with_cleanup(0), 7, "normal path result");
-    assert_eq(with_cleanup(1), 0 - 1, "error path result");
-    assert_eq(_cleanups, 2, "defer ran on both return paths");
-    return 0;
-}
-
-fn main() {
+fn main(): i64 {
     alloc_init();
+    fl_init();
     test_basic_alloc();
     test_aliasing();
     test_stack_lifetime();
     test_ownership_transfer();
     test_struct_resource();
-    test_scope_cleanup();
     test_defer_cleanup();
+    test_scope_cleanup();
     return assert_summary();
 }
+
 var exit_code = main();
-syscall(60, exit_code);
+sys_exit_group(exit_code);

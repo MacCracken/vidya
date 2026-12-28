@@ -170,9 +170,10 @@ main() {
     decode TOK3 $tok3_len 512
     eq_bytes OUT S3 $n3 && PASS=$(( PASS + 1 )) || { echo FAIL d3; exit 1; }
 
-    # 4. Bomb guard
-    BOMB=(1 200)
-    decode BOMB 2 10
+    # 4. Bomb guard. A literal (65) comes first, so that the match's offset
+    # is valid and only its length is wrong.
+    BOMB=(0 65 1 200)
+    decode BOMB 4 10
     [[ $OUT_LEN -eq -1 ]] && PASS=$(( PASS + 1 )) || { echo FAIL bomb; exit 1; }
 
     # 5. Empty input

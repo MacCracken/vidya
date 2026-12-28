@@ -1,204 +1,138 @@
 # Vidya — Render Graph Architecture — Cyrius reference (runnable)
 #
-# Tiny DAG framework where each pass declares the resources it reads
-# and writes; the graph derives execution order, transition barriers,
-# and dead-pass culling from those declarations. Mirrors the small,
-# load-bearing core that Frostbite/UE5/Granite all converged on (the
-# concept.toml "abstraction is small and load-bearing — most of the
-# production complexity is C++ accretion, not essential" claim).
+# Each pass declares the resources it reads and the ones it writes, as bits in a 64-bit
+# mask. The graph works out the rest from that: the order to run the passes in, the
+# barriers between them, and which passes nobody needs.
 #
-# Each pass: { id, reads_mask, writes_mask } — resources are bit
-# positions in a 64-bit mask. Up to 16 passes, up to 64 resources.
-#
-# Tests:
-#   1. Add 3 passes A→B→C with proper write/read declarations.
-#   2. Topological sort produces an order where every read comes
-#      after its writer.
-#   3. Barrier count = number of write→read edges in the DAG.
-#   4. Dead-pass culling: a pass whose writes nothing reads is removed
-#      from the schedule — transitively (a producer whose only reader
-#      was culled is dead too).
-#   5. Cycle detection: A reads R1 + writes R2; B reads R2 + writes R1
-#      → topo sort reports cycle (returns 0).
+# There is an edge from A to B when A writes something B reads. Execution order is a
+# topological sort of those edges. A pass whose output nobody reads is dead and is not
+# run, and neither is a pass that only fed a dead one. A cycle has no order: the sort
+# stops early and returns fewer passes than there are.
 
-include "lib/string.cyr"
-include "lib/fmt.cyr"
-include "lib/alloc.cyr"
 include "lib/assert.cyr"
 
-var PASS_CAP = 16;
+const PASS_CAP = 16;
 
-# Parallel arrays — each index is a pass slot.
-var pass_id: i64[16];                 # 16 * 8 — opaque pass tag
-var pass_reads: i64[16];              # u64 mask: bit i = reads resource i
-var pass_writes: i64[16];             # u64 mask: bit i = writes resource i
+struct Pass {
+    id;
+    reads;                  # bit r set = reads resource r
+    writes;                 # bit r set = writes resource r
+    culled: bool;
+}
+
+var passes: Pass[PASS_CAP];
 var pass_count = 0;
-var pass_culled: i64[16];         # 1 = culled by cull_dead, never scheduled
 
-# Topological order — `topo_order[i]` is the i-th pass index in
-# execution order. `topo_len` is the number of passes scheduled
-# (less than pass_count if a cycle aborted the sort).
-var topo_order: i64[16];
+var topo_order: i64[PASS_CAP];      # pass indices, in the order to run them
 var topo_len = 0;
 
-fn graph_init() {
-    memset(&pass_id, 0, PASS_CAP * 8);
-    memset(&pass_reads, 0, PASS_CAP * 8);
-    memset(&pass_writes, 0, PASS_CAP * 8);
+fn pass_at(i): *Pass {
+    var first: *Pass = &passes;
+    return first + i;
+}
+
+fn graph_init(): i64 {
+    memset(&passes, 0, PASS_CAP * sizeof(Pass));
     memset(&topo_order, 0, PASS_CAP * 8);
-    memset(&pass_culled, 0, PASS_CAP * 8);
     pass_count = 0;
     topo_len = 0;
     return 0;
 }
 
-# add_pass(id, reads_mask, writes_mask) — returns pass index, or -1
-# if PASS_CAP exhausted.
-fn add_pass(id, reads, writes) {
-    if (pass_count >= PASS_CAP) { return 0 - 1; }
-    var idx = pass_count;
-    store64(&pass_id + idx * 8, id);
-    store64(&pass_reads + idx * 8, reads);
-    store64(&pass_writes + idx * 8, writes);
-    pass_count = pass_count + 1;
-    return idx;
+# The new pass's index, or -1 if the graph is full.
+fn add_pass(id, reads, writes): i64 {
+    if (pass_count >= PASS_CAP) { return -1; }
+    var i = pass_count;
+    pass_count += 1;
+    var p: *Pass = pass_at(i);
+    p.id = id;
+    p.reads = reads;
+    p.writes = writes;
+    return i;
 }
 
-# Returns 1 if `producer` writes any resource that `consumer` reads.
-fn has_edge(producer, consumer) {
-    var p_writes = load64(&pass_writes + producer * 8);
-    var c_reads = load64(&pass_reads + consumer * 8);
-    if ((p_writes & c_reads) != 0) { return 1; }
-    return 0;
+# Does `consumer` read anything that `producer` writes?
+fn has_edge(producer, consumer): bool {
+    return producer != consumer && (pass_at(producer).writes & pass_at(consumer).reads) != 0;
 }
 
-# Kahn-style topological sort. On cycle, topo_len < pass_count.
-fn topo_sort() {
-    # in_degree[i] = count of passes that write something pass i reads.
-    var in_degree[128];
-    memset(&in_degree, 0, PASS_CAP * 8);
-    var i = 0;
-    while (i < pass_count) {
-        var j = 0;
-        while (j < pass_count) {
-            if (i != j) {
-                if (has_edge(j, i) == 1) {
-                    var d = load64(&in_degree + i * 8);
-                    store64(&in_degree + i * 8, d + 1);
-                }
-            }
-            j = j + 1;
+const SCHEDULED = -1;       # in `waiting`: already run, or culled
+
+# Kahn's algorithm: run any pass whose producers have all run, and repeat. Returns the
+# number of passes scheduled.
+fn topo_sort(): i64 {
+    var waiting: i64[PASS_CAP];     # by pass: producers that have not run yet
+    for i in 0..pass_count {
+        waiting[i] = 0;
+        if (pass_at(i).culled) {
+            waiting[i] = SCHEDULED;
+            continue;
         }
-        i = i + 1;
+        for j in 0..pass_count {
+            if (has_edge(j, i)) { waiting[i] += 1; }
+        }
     }
+
     topo_len = 0;
-    # Culled passes are not scheduled: mark them emitted up front.
-    var live = 0;
-    var q = 0;
-    while (q < pass_count) {
-        if (pass_culled[q] == 1) { store64(&in_degree + q * 8, 0 - 1); }
-        else { live = live + 1; }
-        q = q + 1;
-    }
-    # Repeatedly pick a pass with in_degree 0; emit it; decrement
-    # in-degrees of its consumers.
-    var emitted = 0;
-    while (emitted < live) {
-        var picked = 0 - 1;
-        var k = 0;
-        while (k < pass_count) {
-            if (load64(&in_degree + k * 8) == 0) {
-                picked = k;
+    loop {
+        var next = -1;
+        for i in 0..pass_count {
+            if (waiting[i] == 0) {
+                next = i;
                 break;
             }
-            k = k + 1;
         }
-        if (picked < 0) { return topo_len; }   # cycle
-        store64(&topo_order + topo_len * 8, picked);
-        topo_len = topo_len + 1;
-        store64(&in_degree + picked * 8, 0 - 1);   # mark as emitted
-        var c = 0;
-        while (c < pass_count) {
-            if (c != picked) {
-                if (has_edge(picked, c) == 1) {
-                    var d2 = load64(&in_degree + c * 8);
-                    if (d2 > 0) {
-                        store64(&in_degree + c * 8, d2 - 1);
-                    }
-                }
-            }
-            c = c + 1;
+        if (next < 0) { return topo_len; }      # all scheduled, or only a cycle is left
+        topo_order[topo_len] = next;
+        topo_len += 1;
+        waiting[next] = SCHEDULED;
+        for i in 0..pass_count {
+            if (has_edge(next, i)) { waiting[i] -= 1; }
         }
-        emitted = emitted + 1;
     }
-    return topo_len;
 }
 
-# barrier_count — in the topo-sorted execution, count write→read edges
-# (one barrier per producer→consumer pair, regardless of how many
-# resources cross). Mirrors the "batch barriers at pass boundaries"
-# best practice from concept.toml.
-fn barrier_count() {
+# One barrier for each producer and consumer that both run, however many resources pass
+# between them: barriers are batched at pass boundaries.
+fn barrier_count(): i64 {
     var count = 0;
-    var i = 0;
-    while (i < topo_len) {
-        var producer = load64(&topo_order + i * 8);
-        var j = i + 1;
-        while (j < topo_len) {
-            var consumer = load64(&topo_order + j * 8);
-            if (has_edge(producer, consumer) == 1) {
-                count = count + 1;
-            }
-            j = j + 1;
+    for i in 0..topo_len {
+        for j in i + 1..topo_len {
+            if (has_edge(topo_order[i], topo_order[j])) { count += 1; }
         }
-        i = i + 1;
     }
     return count;
 }
 
-# cull_dead — culls every pass whose writes no live pass reads (a pass
-# that writes nothing is a sink — the final consumer — and is kept).
-# A culled pass's masks are zeroed and it is flagged so topo_sort never
-# schedules it. Zeroing its reads can orphan its producers, so the scan
-# repeats until a round culls nothing (transitive culling). Returns the
-# total number culled.
-fn cull_dead() {
-    var culled = 0;
-    var round = 1;
-    while (round > 0) {
-        round = 0;
-        var i = 0;
-        while (i < pass_count) {
-            var w = load64(&pass_writes + i * 8);
-            if (pass_culled[i] == 0 && w != 0) {
-                # Are any of these writes read by anyone else?
-                var any_reader = 0;
-                var j = 0;
-                while (j < pass_count) {
-                    if (i != j) {
-                        var r = load64(&pass_reads + j * 8);
-                        if ((w & r) != 0) { any_reader = 1; }
-                    }
-                    j = j + 1;
-                }
-                if (any_reader == 0) {
-                    # Nobody reads what it writes: dead. Zeroing its
-                    # reads may orphan its producers (next round).
-                    store64(&pass_writes + i * 8, 0);
-                    store64(&pass_reads + i * 8, 0);
-                    pass_culled[i] = 1;
-                    culled = culled + 1;
-                    round = round + 1;
-                }
-            }
-            i = i + 1;
-        }
+fn has_reader(producer): bool {
+    for i in 0..pass_count {
+        if (has_edge(producer, i)) { return true; }
     }
+    return false;
+}
+
+# Cull every pass whose writes nobody reads. A pass that writes nothing is a sink, the
+# final consumer, and stays. A culled pass no longer reads anything, which can leave its
+# producers without a reader, so repeat until a round culls nothing. Returns the number
+# culled.
+fn cull_dead(): i64 {
+    var culled = 0;
+    var before = 0;
+    do {
+        before = culled;
+        for i in 0..pass_count {
+            var p: *Pass = pass_at(i);
+            if (p.culled || p.writes == 0 || has_reader(i)) { continue; }
+            p.reads = 0;
+            p.writes = 0;
+            p.culled = true;
+            culled += 1;
+        }
+    } while (culled > before);
     return culled;
 }
 
-fn main() {
-    alloc_init();
+fn main(): i64 {
     graph_init();
 
     test_group("render_graph_architecture");
@@ -213,27 +147,23 @@ fn main() {
     assert_eq(c, 2, "add_pass C → 2");
 
     # --- Test 2: topo sort produces A, B, C ---
-    var n = topo_sort();
-    assert_eq(n, 3, "topo_sort emits 3 passes");
-    assert_eq(load64(&topo_order + 0), 0, "topo[0] = A");
-    assert_eq(load64(&topo_order + 8), 1, "topo[1] = B");
-    assert_eq(load64(&topo_order + 16), 2, "topo[2] = C");
+    assert_eq(topo_sort(), 3, "topo_sort emits 3 passes");
+    assert_eq(topo_order[0], 0, "topo[0] = A");
+    assert_eq(topo_order[1], 1, "topo[1] = B");
+    assert_eq(topo_order[2], 2, "topo[2] = C");
 
     # --- Test 3: barrier count = 2 (A→B, B→C) ---
     assert_eq(barrier_count(), 2, "linear chain: 2 barriers");
 
     # --- Test 4: dead-pass culling ---
-    # Add D writes R3 (bit 2 = 4) — nothing reads R3. cull_dead should
-    # zero D's masks.
+    # D writes R3 (bit 2 = 4), and nothing reads R3.
     var d = add_pass(103, 0, 4);
     assert_eq(d, 3, "add_pass D → 3");
-    var culled = cull_dead();
-    assert_eq(culled, 1, "cull_dead removes D");
-    assert_eq(load64(&pass_writes + 24), 0, "D's writes zeroed after cull");
+    assert_eq(cull_dead(), 1, "cull_dead removes D");
+    assert_eq(pass_at(3).writes, 0, "D's writes zeroed after cull");
 
     # Re-topo: D is culled, so only the 3 live passes are scheduled.
-    n = topo_sort();
-    assert_eq(n, 3, "topo_sort schedules 3 passes (culled D is not run)");
+    assert_eq(topo_sort(), 3, "topo_sort schedules 3 passes (culled D is not run)");
     assert_eq(barrier_count(), 2, "barrier count unchanged after cull");
 
     # --- Test 4b: culling is transitive ---
@@ -249,15 +179,12 @@ fn main() {
 
     # --- Test 5: cycle detection ---
     graph_init();
-    # P1: reads R1, writes R2
-    add_pass(200, 1, 2);
-    # P2: reads R2, writes R1 — circular dependency
-    add_pass(201, 2, 1);
-    var cycle_n = topo_sort();
-    assert_eq(cycle_n, 0, "cycle: topo_sort emits 0 passes");
+    add_pass(200, 1, 2);                  # reads R1, writes R2
+    add_pass(201, 2, 1);                  # reads R2, writes R1
+    assert_eq(topo_sort(), 0, "cycle: topo_sort emits 0 passes");
 
     return assert_summary();
 }
 
-var r = main();
-syscall(SYS_EXIT, r);
+var exit_code = main();
+sys_exit_group(exit_code);

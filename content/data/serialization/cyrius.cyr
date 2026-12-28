@@ -4,127 +4,89 @@
 #   1. Varint (LEB128) encode/decode for unsigned 64-bit integers.
 #   2. Length-prefix framing: varint(length) || payload bytes.
 #
-# Plus a stream parser that walks back-to-back frames, the
-# decompression-bomb-style guard against oversized claimed lengths,
-# and a max-bytes cap on varint decoding (the DoS gotcha).
-#
-# Tests:
-#   1. varint encode 0 = 1 byte 0x00
-#   2. varint encode 127 = 1 byte 0x7F
-#   3. varint encode 128 = 2 bytes 0x80 0x01
-#   4. varint encode 16383 = 2 bytes 0xFF 0x7F
-#   5. varint encode 16384 = 3 bytes
-#   6. varint round-trip: encode + decode = same value
-#   7. varint decoder caps at 10 bytes (returns -1 sentinel on overflow)
-#   8. length-prefix frame round-trip
-#   9. stream parse — 3 frames decoded back-to-back
-#  10. truncated frame (length says 100, only 5 bytes available) → -1
-#  11. oversize frame (length > MAX_MSG) rejected before alloc
+# A stream of frames needs no separators: each one says where the next
+# begins. The decoder trusts nothing it reads. A varint stops at 10 bytes
+# (or a sender could feed it continuation bits for ever), and a claimed
+# length is checked against a maximum and against the bytes that are there
+# before it is used.
 
+include "lib/syscalls.cyr"
 include "lib/string.cyr"
 include "lib/fmt.cyr"
 include "lib/alloc.cyr"
 include "lib/assert.cyr"
 
-var MAX_VARINT_BYTES = 10;
-var MAX_MSG_SIZE = 1024;
+const MAX_VARINT_BYTES = 10;    # 64 bits at 7 a byte
+const MAX_MSG_SIZE = 1024;
 
 # === Varint ===
 
-# encode_varint(value, out_buf) → bytes written (1..10).
-# `value` is an UNSIGNED 64-bit pattern: a test like `value >= 128` or a
-# `/ 128` is signed, so every u64 >= 2^63 (negative as an i64) would skip
-# the loop and emit one byte. Cyrius `>>` is the logical (unsigned) shift.
-fn encode_varint(value, out_buf) {
+# Seven bits a byte, low bits first; the top bit says another byte follows.
+# Returns the bytes written (1..10). `value` is an UNSIGNED 64-bit pattern:
+# a test like `value >= 128` or a `/ 128` is signed, so every u64 >= 2^63
+# (negative as an i64) would skip the loop and emit one byte. Cyrius `>>` is
+# the logical (unsigned) shift.
+fn encode_varint(value, out: *u8): i64 {
     var n = 0;
     while ((value >> 7) != 0) {
-        store8(out_buf + n, (value & 0x7F) | 0x80);
-        value = value >> 7;
-        n = n + 1;
+        out[n] = (value & 0x7F) | 0x80;
+        value >>= 7;
+        n += 1;
     }
-    store8(out_buf + n, value & 0x7F);
+    out[n] = value & 0x7F;
     return n + 1;
 }
 
-# decode_varint(in_buf, in_len) → value, with the bytes consumed in
-# DECODE_BYTES. On overflow / truncation it returns -1 AND sets
-# DECODE_BYTES = 0 — test DECODE_BYTES, not the value: -1 is also the
-# valid decoding of u64-max.
-var DECODE_VAL = 0;
-var DECODE_BYTES = 0;
+# A decoded value and the bytes it took. nbytes is 0 when the input was
+# truncated or too long. Test nbytes, not value: a failure's -1 is also what
+# u64-max decodes to.
+struct Varint { value; nbytes; }
 
-fn decode_varint(in_buf, in_len) {
-    DECODE_VAL = 0;
-    DECODE_BYTES = 0;
-    var shift = 0;
-    var i = 0;
-    while (i < MAX_VARINT_BYTES) {
-        if (i >= in_len) { return 0 - 1; }
-        var b = load8(in_buf + i);
-        var low7 = b & 0x7F;
+fn decode_varint(buf: *u8, len): Varint {
+    var bad = Varint { -1, 0 };
+    var value = 0;
+    for i in 0..MAX_VARINT_BYTES {
+        if (i >= len) { return bad; }
+        var b = buf[i];
         # The 10th byte (shift 63) has room for ONE bit of a u64; anything
         # more, or a continuation bit, would wrap — reject it.
-        if (i == 9) {
-            if (b > 1) { DECODE_VAL = 0; return 0 - 1; }
-        }
-        DECODE_VAL = DECODE_VAL | (low7 << shift);
+        if (i == MAX_VARINT_BYTES - 1 && b > 1) { return bad; }
+        value |= (b & 0x7F) << (7 * i);
         if ((b & 0x80) == 0) {
-            DECODE_BYTES = i + 1;
-            return DECODE_VAL;
+            var good = Varint { value, i + 1 };
+            return good;
         }
-        shift = shift + 7;
-        i = i + 1;
     }
-    # Hit MAX_VARINT_BYTES without seeing a terminator → overflow
-    return 0 - 1;
+    return bad;
 }
 
 # === Length-prefix framing ===
 
-# encode_frame(payload, payload_len, out_buf) → total bytes written.
-fn encode_frame(payload, payload_len, out_buf) {
-    var n = encode_varint(payload_len, out_buf);
-    var i = 0;
-    while (i < payload_len) {
-        store8(out_buf + n + i, load8(payload + i));
-        i = i + 1;
-    }
+# Returns the total bytes written.
+fn encode_frame(payload: *u8, payload_len, out: *u8): i64 {
+    var n = encode_varint(payload_len, out);
+    memcpy(out + n, payload, payload_len);
     return n + payload_len;
 }
 
-# decode_frame(in_buf, in_len, payload_out, max_msg) → bytes consumed,
-# or -1 on truncation / oversize / decode error.
-fn decode_frame(in_buf, in_len, payload_out, max_msg) {
-    var len = decode_varint(in_buf, in_len);
-    if (DECODE_BYTES == 0) { return 0 - 1; }
-    if (len < 0) { return 0 - 1; }       # a u64 >= 2^63 is oversize too
-    if (len > max_msg) { return 0 - 1; }
-    var hdr = DECODE_BYTES;
-    if (hdr + len > in_len) { return 0 - 1; }
-    var i = 0;
-    while (i < len) {
-        store8(payload_out + i, load8(in_buf + hdr + i));
-        i = i + 1;
-    }
-    return hdr + len;
+# Copies the payload to payload_out, which holds max_msg bytes. Returns the
+# bytes consumed, or -1 on truncation / oversize / decode error.
+fn decode_frame(buf: *u8, len, payload_out: *u8, max_msg): i64 {
+    var hdr = decode_varint(buf, len);
+    if (hdr.nbytes == 0) { return -1; }
+    # `< 0`: a u64 >= 2^63 is oversize too
+    if (hdr.value < 0 || hdr.value > max_msg) { return -1; }
+    if (hdr.nbytes + hdr.value > len) { return -1; }
+    memcpy(payload_out, buf + hdr.nbytes, hdr.value);
+    return hdr.nbytes + hdr.value;
 }
 
 # === Test scratch ===
 var enc_buf: u8[64];
-var dec_buf: u8[64];
 var stream_buf: u8[256];
-var pl_buf: u8[64];
+var pl_buf: u8[MAX_MSG_SIZE];
 
-fn buf_eq(a, b, n) {
-    var i = 0;
-    while (i < n) {
-        if (load8(a + i) != load8(b + i)) { return 0; }
-        i = i + 1;
-    }
-    return 1;
-}
-
-fn main() {
+fn main(): i64 {
     alloc_init();
 
     test_group("serialization");
@@ -132,16 +94,16 @@ fn main() {
     # === Varint encoding ===
     var n0 = encode_varint(0, &enc_buf);
     assert_eq(n0, 1, "encode(0) = 1 byte");
-    assert_eq(load8(&enc_buf), 0, "encode(0) byte = 0x00");
+    assert_eq(enc_buf[0], 0, "encode(0) byte = 0x00");
 
     var n127 = encode_varint(127, &enc_buf);
     assert_eq(n127, 1, "encode(127) = 1 byte");
-    assert_eq(load8(&enc_buf), 0x7F, "encode(127) byte = 0x7F");
+    assert_eq(enc_buf[0], 0x7F, "encode(127) byte = 0x7F");
 
     var n128 = encode_varint(128, &enc_buf);
     assert_eq(n128, 2, "encode(128) = 2 bytes");
-    assert_eq(load8(&enc_buf), 0x80, "encode(128) byte0 = 0x80");
-    assert_eq(load8(&enc_buf + 1), 0x01, "encode(128) byte1 = 0x01");
+    assert_eq(enc_buf[0], 0x80, "encode(128) byte0 = 0x80");
+    assert_eq(enc_buf[1], 0x01, "encode(128) byte1 = 0x01");
 
     var n16383 = encode_varint(16383, &enc_buf);
     assert_eq(n16383, 2, "encode(16383) = 2 bytes");
@@ -153,90 +115,78 @@ fn main() {
     var sample = 1234567890;
     var rn = encode_varint(sample, &enc_buf);
     var dec = decode_varint(&enc_buf, rn);
-    assert_eq(dec, sample, "round-trip 1234567890");
-    assert_eq(DECODE_BYTES, rn, "round-trip bytes consumed match");
+    assert_eq(dec.value, sample, "round-trip 1234567890");
+    assert_eq(dec.nbytes, rn, "round-trip bytes consumed match");
 
     # u64-max (all 64 bits set; -1 as an i64) is 10 bytes, not 1.
-    var nmax = encode_varint(0 - 1, &enc_buf);
+    var nmax = encode_varint(-1, &enc_buf);
     assert_eq(nmax, 10, "encode(u64 max) = 10 bytes");
-    assert_eq(load8(&enc_buf + 9), 0x01, "encode(u64 max) byte9 = 0x01");
+    assert_eq(enc_buf[9], 0x01, "encode(u64 max) byte9 = 0x01");
     var dmax = decode_varint(&enc_buf, nmax);
-    assert_eq(DECODE_BYTES, 10, "decode(u64 max) consumed 10 bytes");
-    assert_eq(dmax, 0 - 1, "decode(u64 max) round-trips");
+    assert_eq(dmax.nbytes, 10, "decode(u64 max) consumed 10 bytes");
+    assert_eq(dmax.value, -1, "decode(u64 max) round-trips");
     # 2^63 is 10 bytes too (signed `>= 128` would have emitted one 0x00).
     assert_eq(encode_varint(1 << 63, &enc_buf), 10, "encode(2^63) = 10 bytes");
 
     # === Varint overflow guard ===
-    # 11 bytes all with continuation set → must return -1 (overflow,
-    # past MAX_VARINT_BYTES = 10).
-    var bomb_buf[16];
-    var i = 0;
-    while (i < 11) {
-        store8(&bomb_buf + i, 0xFF);
-        i = i + 1;
-    }
+    # 11 bytes all with the continuation bit set.
+    var bomb_buf: u8[16];
+    memset(&bomb_buf, 0xFF, 11);
     var bomb = decode_varint(&bomb_buf, 11);
-    assert_eq(bomb, 0 - 1, "varint overflow guard");
-    assert_eq(DECODE_BYTES, 0, "overflow reports 0 bytes consumed");
+    assert_eq(bomb.value, -1, "varint overflow guard");
+    assert_eq(bomb.nbytes, 0, "overflow reports 0 bytes consumed");
 
     # 9 continuation bytes then a 10th byte carrying more than 1 bit: the
     # value would wrap past 64 bits → rejected, not silently truncated.
-    i = 0;
-    while (i < 9) { store8(&bomb_buf + i, 0x80); i = i + 1; }
-    store8(&bomb_buf + 9, 0x7F);
-    decode_varint(&bomb_buf, 10);
-    assert_eq(DECODE_BYTES, 0, "10th byte > 1 rejected (would overflow u64)");
+    memset(&bomb_buf, 0x80, 9);
+    bomb_buf[9] = 0x7F;
+    var wrap = decode_varint(&bomb_buf, 10);
+    assert_eq(wrap.nbytes, 0, "10th byte > 1 rejected (would overflow u64)");
 
     # === Length-prefix frame round-trip ===
     var payload = "hello, world";
-    var pl_len = 12;
+    var pl_len = strlen(payload);
     var frame_n = encode_frame(payload, pl_len, &enc_buf);
     assert_eq(frame_n, 13, "frame(hello world) = 1 + 12 bytes");
-    assert_eq(load8(&enc_buf), 12, "frame header = varint 12");
+    assert_eq(enc_buf[0], 12, "frame header = varint 12");
 
     var consumed = decode_frame(&enc_buf, frame_n, &pl_buf, MAX_MSG_SIZE);
     assert_eq(consumed, 13, "decode_frame consumed all bytes");
-    assert(buf_eq(&pl_buf, payload, pl_len), "decoded payload matches");
+    assert(memeq(&pl_buf, payload, pl_len), "decoded payload matches");
 
     # === Stream parse: 3 frames concatenated ===
     var s_off = encode_frame("AAA", 3, &stream_buf);
-    s_off = s_off + encode_frame("BBBB", 4, &stream_buf + s_off);
-    s_off = s_off + encode_frame("CCCCC", 5, &stream_buf + s_off);
+    s_off += encode_frame("BBBB", 4, &stream_buf + s_off);
+    s_off += encode_frame("CCCCC", 5, &stream_buf + s_off);
     # Parse them back
     var pos = 0;
     var msg_count = 0;
     while (pos < s_off) {
         var c = decode_frame(&stream_buf + pos, s_off - pos, &pl_buf, MAX_MSG_SIZE);
-        if (c < 0) {
-            break;
-        } else {
-            msg_count = msg_count + 1;
-            pos = pos + c;
-        }
+        if (c < 0) { break; }
+        msg_count += 1;
+        pos += c;
     }
     assert_eq(msg_count, 3, "stream parse: 3 frames");
 
     # === Truncated frame ===
-    # Header says 100 bytes, only 5 bytes available → -1
-    var trunc_buf[8];
-    store8(&trunc_buf, 100);
-    var k = 1;
-    while (k < 6) {
-        store8(&trunc_buf + k, 65 + k);
-        k = k + 1;
-    }
+    # The header says 100 bytes, and only 5 follow.
+    var trunc_buf: u8[8];
+    trunc_buf[0] = 100;
+    memset(&trunc_buf + 1, 'B', 5);
     var trunc_consumed = decode_frame(&trunc_buf, 6, &pl_buf, MAX_MSG_SIZE);
-    assert_eq(trunc_consumed, 0 - 1, "truncated frame → -1");
+    assert_eq(trunc_consumed, -1, "truncated frame → -1");
 
-    # === Oversize frame rejected before alloc ===
-    # Encode a length of 9999 (which is > MAX_MSG_SIZE=1024).
-    var oversize_buf[16];
+    # === Oversize frame ===
+    # The header and all 9999 bytes it claims are said to be there, so only
+    # the maximum can reject it. It does so before a payload byte is read.
+    var oversize_buf: u8[16];
     var oh = encode_varint(9999, &oversize_buf);
-    var oversize = decode_frame(&oversize_buf, oh, &pl_buf, MAX_MSG_SIZE);
-    assert_eq(oversize, 0 - 1, "oversize length rejected");
+    var oversize = decode_frame(&oversize_buf, oh + 9999, &pl_buf, MAX_MSG_SIZE);
+    assert_eq(oversize, -1, "oversize length rejected");
 
     return assert_summary();
 }
 
-var r = main();
-syscall(SYS_EXIT, r);
+var exit_code = main();
+sys_exit_group(exit_code);

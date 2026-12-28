@@ -1,356 +1,361 @@
-# Kernel Topics -- Cyrius reference (compile-only)
-# Patterns from AGNOS: PTE, GDT, IDT, TSS, SYSCALL, context switch, VFS
-# Kernel code needs bare-metal mode; this tests the logic in userspace.
+# Vidya — Kernel Topics — Cyrius reference (runnable)
+#
+# The data a kernel shares with the hardware, and the small decisions around it, from the
+# AGNOS kernel: page-table entries, GDT, IDT, TSS, the SYSCALL registers, the process and
+# file tables, signal masks, pipes, the boot formats.
+#
+# Two ways of writing a hardware layout are used here. Fields that are whole bytes are a
+# struct, which is packed, so its offsets are the hardware's; `offsetof` and `sizeof` check
+# them. Fields that are single bits are read with shifts and masks.
+#
+# It all runs as an ordinary program: the logic needs no kernel, only the instructions that
+# load these tables do.
 
-include "lib/string.cyr"
-include "lib/fmt.cyr"
-include "lib/alloc.cyr"
 include "lib/assert.cyr"
 
-# === Page Table Entry helpers ===
-fn pte_build(phys, flags) { return (phys & 0x000FFFFFFFFFF000) | flags; }
-fn pte_present(pte) { return pte & 1; }
-fn pte_writable(pte) { return (pte >> 1) & 1; }
-fn pte_user(pte) { return (pte >> 2) & 1; }
-fn pte_addr(pte) { return pte & 0x000FFFFFFFFFF000; }
+# === Page-table entries ===
 
-# 2MB huge page entry: phys | 0x83 (P+W+PS) or 0x87 (P+W+U+PS)
-fn pde_2mb(phys, user) {
-    var flags = 0x83;
-    if (user == 1) { flags = 0x87; }
-    return (phys & 0xFFFFFFFFFFE00000) | flags;
+const PTE_ADDR_MASK = 0x000FFFFFFFFFF000;       # bits 12-51: the physical address
+
+fn pte_build(phys, flags): i64 { return (phys & PTE_ADDR_MASK) | flags; }
+fn pte_addr(pte): i64 { return pte & PTE_ADDR_MASK; }
+fn pte_present(pte): bool { return (pte & 1) != 0; }
+fn pte_writable(pte): bool { return (pte & 2) != 0; }
+fn pte_user(pte): bool { return (pte & 4) != 0; }
+
+# A 2MB page, mapped by a page-directory entry: present, writable, page size, and for a
+# user page also the User bit.
+fn pde_2mb(phys, user: bool): i64 {
+    var flags = if (user) { 0x87 } else { 0x83 };
+    return (phys & ~0x1FFFFF) | flags;
 }
 
-# === GDT helpers ===
-fn gdt_present(e) { return (e >> 47) & 1; }
-fn gdt_dpl(e) { return (e >> 45) & 3; }
-fn gdt_long(e) { return (e >> 53) & 1; }
-
-# GDT segment values from AGNOS
+# === GDT entries ===
 # 0x08: kernel CS  0x00AF9A000000FFFF
 # 0x10: kernel DS  0x00CF92000000FFFF
 # 0x18: user DS    0x00CFF2000000FFFF (DPL 3)
 # 0x20: user CS    0x00AFFA000000FFFF (DPL 3, 64-bit)
 
-# === IDT gate builder ===
-fn idt_low(handler, sel, tattr) {
-    var lo = handler & 0xFFFF;
-    var s = sel << 16;
-    var t = tattr << 40;
-    var hi16 = ((handler >> 16) & 0xFFFF) << 48;
-    return lo | s | t | hi16;
+fn gdt_present(e): bool { return ((e >> 47) & 1) != 0; }
+fn gdt_dpl(e): i64 { return (e >> 45) & 3; }
+fn gdt_long(e): bool { return ((e >> 53) & 1) != 0; }
+
+# === IDT gate ===
+
+struct IdtGate {
+    offset_lo: u16;                     # handler bits 0-15
+    selector: u16;
+    ist: u8;
+    type_attr: u8;
+    offset_mid: u16;                    # handler bits 16-31
+    offset_hi: u32;                     # handler bits 32-63
+    reserved: u32;
 }
 
-# === TSS helpers ===
-# TSS descriptor is 16 bytes in 64-bit mode (spans 2 GDT slots)
-# RSP0 at offset 4: kernel stack loaded on ring 3 -> ring 0 transition
-fn tss_rsp0_offset() { return 4; }
-# I/O map base address field at 0x66 (Intel SDM Vol. 3A, 64-bit TSS format;
-# 0x64-0x65 are reserved)
-fn tss_iopb_offset() { return 102; }
-
-# === SYSCALL/SYSRET MSR values ===
-# STAR MSR (0xC0000081):
-#   [47:32] = kernel CS (0x08) -- for SYSCALL entry
-#   [63:48] = user base (0x10) -- SYSRET: CS=base+16|3=0x23, SS=base+8|3=0x1B
-fn star_value() { return 0x0010000800000000; }
-# SFMASK (0xC0000084): clear IF (0x200) on syscall entry
-fn sfmask_value() { return 0x200; }
-
-# === Process context layout ===
-# 168 bytes per process (21 fields x 8 bytes):
-# pid(0) state(8) rsp(16) rip(24)
-# rax(32) rbx(40) rcx(48) rdx(56) rsi(64) rdi(72) rbp(80)
-# r8(88) r9(96) r10(104) r11(112) r12(120) r13(128) r14(136) r15(144)
-# rflags(152) cr3(160)
-fn proc_size() { return 168; }
-fn proc_state_off() { return 8; }
-fn proc_rsp_off() { return 16; }
-fn proc_rip_off() { return 24; }
-fn proc_cr3_off() { return 160; }
-
-# === VFS file entry layout ===
-# 32 bytes: type(0) pos(8) size(16) data(24)
-# Types: 0=unused, 1=device, 2=memfile
-fn vfs_entry_size() { return 32; }
-
-# === Initrd format ===
-# Header: magic(4) count(4)
-# Entry: name(16) offset(8) size(8) = 32 bytes
-fn initrd_magic() { return 0x52444E49; }
-fn initrd_entry_size() { return 32; }
-
-# === VFS file type constants (v1.1.0) ===
-# Types: 0=unused, 1=device, 2=memfile, 3=signalfd, 4=epoll, 5=timerfd
-fn vfs_type_device() { return 1; }
-fn vfs_type_memfile() { return 2; }
-fn vfs_type_signalfd() { return 3; }
-fn vfs_type_epoll() { return 4; }
-fn vfs_type_timerfd() { return 5; }
-
-# === Syscall dispatch pattern ===
-# Large if-chain dispatcher — each syscall number maps to a handler
-fn syscall_dispatch(num, a1, a2, a3) {
-    if (num == 0) { return 0; }          # exit
-    if (num == 1) { return a2; }         # write (return count)
-    if (num == 2) { return 42; }         # getpid
-    if (num == 3) { return 0; }          # spawn
-    if (num == 4) { return 0; }          # waitpid
-    if (num == 5) { return a2; }         # read (return count)
-    if (num == 6) { return 0; }          # close
-    if (num == 7) { return 3; }          # open (return fd)
-    return 0 - 1;                        # unknown syscall
-}
-
-# === Signal mask operations ===
-fn sig_set(mask, signum) { return mask | (1 << signum); }
-fn sig_clear(mask, signum) {
-    # Use two's complement instead of ~ for kernel safety
-    var bit = 1 << signum;
-    var inv = 0 - 1 - bit;
-    return mask & inv;
-}
-fn sig_test(mask, signum) { return (mask >> signum) & 1; }
-
-# === Arch abstraction pattern ===
-# Shared code calls these; each arch implements differently
-# x86_64: arch_wait = hlt, arch_halt = cli; hlt
-# aarch64: arch_wait = wfi, arch_halt = wfi (with interrupts masked)
-fn arch_wait_sim() { return 0; }   # simulated — real version uses asm
-fn arch_halt_sim() { return 0; }   # simulated — real version uses asm
-
-# === 3-tier benchmark pattern with rdtsc ===
-# Tier 1: Micro (single operation, <1000 cycles)
-#   e.g., syscall_getpid 261cy, syscall_getuid 1160cy
-# Tier 2: Meso (alloc/free pair, 1000-10000 cycles)
-#   e.g., pmm_alloc_free 1467cy, heap_32B 1338cy, heap_256B 3358cy
-# Tier 3: Macro (multi-operation, >5000 cycles)
-#   e.g., serial_putc 5046cy, vfs_open_read_close 6543cy, heap_4096B 28097cy
-fn bench_tier(cycles) {
-    if (cycles < 1000) { return 1; }
-    if (cycles < 5000) { return 2; }
-    return 3;
-}
-
-# === Kernel stdlib vendoring pattern (v1.21.0) ===
-# Bare-metal kernels can't use stdlib directly (syscall dependencies).
-# Vendor kernel-safe subsets: strip syscall-using functions, keep pure logic.
-# kstring.cyr: strlen, streq, memeq, memcpy, memset, memchr, strchr, atoi, strstr
-# kfmt.cyr: fmt_int_buf, fmt_hex_buf + kernel wrappers (kfmt_int, kfmt_hex, kfmt_byte)
-# Gate test code behind #ifdef TEST to exclude from production binary.
-fn kernel_stdlib_modules() { return 2; }  # kstring + kfmt
-fn kernel_test_assertions() { return 106; }
-
-# === TCP connection state constants (v1.11.0) ===
-fn tcp_state_closed() { return 0; }
-fn tcp_state_syn_sent() { return 1; }
-fn tcp_state_established() { return 2; }
-fn tcp_state_fin_wait() { return 3; }
-
-# === Pipe buffer pattern (VFS type 6) ===
-# Circular buffer with head/tail stored in VFS entry
-# Entry: { type=6, head(8), tail(8), data(8) }
-# head advances on write, tail advances on read
-# Buffer full when (head + 1) % size == tail
-fn vfs_type_pipe() { return 6; }
-fn pipe_buf_size() { return 4096; }
-
-fn pipe_writable(head, tail, size) {
-    var next = head + 1;
-    if (next >= size) { next = 0; }
-    if (next == tail) { return 0; }
-    return 1;
-}
-
-fn pipe_readable(head, tail) {
-    if (head == tail) { return 0; }
-    return 1;
-}
-
-# === FAT16 boot sector field offsets ===
-# Offsets from start of boot sector (512 bytes)
-fn fat16_bytes_per_sector_off() { return 11; }  # 2 bytes
-fn fat16_sectors_per_cluster_off() { return 13; }  # 1 byte
-fn fat16_reserved_sectors_off() { return 14; }  # 2 bytes
-fn fat16_num_fats_off() { return 16; }  # 1 byte
-fn fat16_root_entry_count_off() { return 17; }  # 2 bytes
-fn fat16_total_sectors_16_off() { return 19; }  # 2 bytes
-fn fat16_fat_size_16_off() { return 22; }  # 2 bytes
-fn fat16_dir_entry_size() { return 32; }
-
-# === GRUB multiboot1 compatibility check ===
-# Multiboot1 magic: 0x1BADB002 (in kernel image)
-# Bootloader magic: 0x2BADB002 (in EAX at entry)
-# Flags: bit 0 = page-align modules, bit 1 = provide memory map
-fn multiboot1_magic() { return 0x1BADB002; }
-fn multiboot1_bootloader_magic() { return 0x2BADB002; }
-fn multiboot1_flags() { return 3; }  # page-align + meminfo
-
-fn multiboot1_check(eax_value) {
-    if (eax_value == 0x2BADB002) { return 1; }
+fn idt_set(g: *IdtGate, handler, selector, type_attr): i64 {
+    memset(g, 0, sizeof(IdtGate));
+    g.offset_lo = handler & 0xFFFF;
+    g.offset_mid = (handler >> 16) & 0xFFFF;
+    g.offset_hi = (handler >> 32) & 0xFFFFFFFF;
+    g.selector = selector;
+    g.type_attr = type_attr;
     return 0;
 }
+
+# === TSS (64-bit) ===
+# The CPU takes the kernel stack for a ring 3 -> ring 0 switch from rsp[0]. Its descriptor
+# is 16 bytes, two GDT slots. Layout: Intel SDM Vol. 3A.
+
+struct Tss {
+    reserved0: u32;
+    rsp: i64[3];                        # one stack for each of rings 0-2
+    reserved1: i64;
+    ist: i64[7];
+    reserved2: i64;
+    reserved3: u16;
+    iopb: u16;                          # offset of the I/O permission bitmap
+}
+#assert sizeof(Tss) == 104
+
+# === SYSCALL / SYSRET registers ===
+# STAR (0xC0000081): bits 32-47 are the kernel CS for SYSCALL; bits 48-63 are the base from
+# which SYSRET gets CS = base + 16 | 3 = 0x23 and SS = base + 8 | 3 = 0x1B.
+const STAR_VALUE = 0x0010000800000000;
+# SFMASK (0xC0000084): the flags SYSCALL clears. Clearing IF keeps interrupts out until the
+# kernel is on its own stack.
+const SFMASK_VALUE = 0x200;
+
+# === Kernel tables ===
+
+struct Proc {
+    pid; state;
+    rsp; rip;
+    rax; rbx; rcx; rdx; rsi; rdi; rbp;
+    r8; r9; r10; r11; r12; r13; r14; r15;
+    rflags; cr3;
+}
+
+struct VfsEntry { kind: VfsType; pos; size; data; }
+
+enum VfsType {
+    VFS_UNUSED = 0;
+    VFS_DEVICE = 1;
+    VFS_MEMFILE = 2;
+    VFS_SIGNALFD = 3;
+    VFS_EPOLL = 4;
+    VFS_TIMERFD = 5;
+    VFS_PIPE = 6;
+}
+
+enum TcpState { TCP_CLOSED = 0; TCP_SYN_SENT = 1; TCP_ESTABLISHED = 2; TCP_FIN_WAIT = 3; }
+
+# === Initrd ===
+# A header (magic and count, 4 bytes each), then one entry for each file, then the files.
+
+const INITRD_MAGIC = 0x52444E49;
+
+struct InitrdEntry { name: u8[16]; offset; size; }
+
+# === Syscall dispatch ===
+# The numbers are dense, so this `switch` compiles to a jump table: the last call costs no
+# more to reach than the first. The results stand in for the real handlers.
+
+enum Syscall {
+    CALL_EXIT = 0;
+    CALL_WRITE = 1;
+    CALL_GETPID = 2;
+    CALL_SPAWN = 3;
+    CALL_WAITPID = 4;
+    CALL_READ = 5;
+    CALL_CLOSE = 6;
+    CALL_OPEN = 7;
+}
+
+fn syscall_dispatch(num, a1, a2, a3): i64 {
+    switch (num) {
+        case CALL_EXIT: return 0;
+        case CALL_WRITE: return a3;     # (fd, buf, len): the count written
+        case CALL_GETPID: return 42;
+        case CALL_SPAWN: return 0;
+        case CALL_WAITPID: return 0;
+        case CALL_READ: return a3;      # (fd, buf, len): the count read
+        case CALL_CLOSE: return 0;
+        case CALL_OPEN: return 3;       # a file descriptor
+        default: return -1;
+    }
+}
+
+# === Signal masks ===
+
+fn sig_set(mask, signum): i64 { return mask | (1 << signum); }
+fn sig_clear(mask, signum): i64 { return mask & ~(1 << signum); }
+fn sig_test(mask, signum): bool { return ((mask >> signum) & 1) != 0; }
+
+# === Arch abstraction ===
+# Shared code calls arch_wait() and arch_halt() and never holds machine code itself:
+#   x86_64:   wait = hlt    halt = cli; hlt
+#   aarch64:  wait = wfi    halt = wfi with interrupts masked
+
+# === Benchmark tiers ===
+# Cycle counts from rdtsc, sorted by what they measure, so that a slow path is compared with
+# its like:
+#   1  one operation          under 1000   getpid 261
+#   2  an alloc and free      under 5000   heap_32B 1338, pmm_page 1467, heap_256B 3358
+#   3  several operations     the rest     serial_putc 5046, open-read-close 6543
+
+fn bench_tier(cycles): i64 {
+    return if (cycles < 1000) { 1 } elif (cycles < 5000) { 2 } else { 3 };
+}
+
+# === Standard library in a kernel ===
+# Library functions that make system calls cannot run in a kernel: there is nothing below
+# it to call. AGNOS keeps its own copies of the pure parts of two modules: string (strlen,
+# memcpy, ..) and fmt (number formatting, printing through its serial port). Test code sits
+# behind `#ifdef TEST`, so that the shipped kernel does not hold it.
+const KERNEL_STDLIB_MODULES = 2;
+const KERNEL_TEST_ASSERTIONS = 106;
+
+# === Pipes ===
+# A pipe is a ring buffer. head == tail means empty, so one byte always stays unused, or a
+# full pipe would look the same.
+
+const PIPE_BUF_SIZE = 4096;
+
+fn pipe_readable(head, tail): bool { return head != tail; }
+fn pipe_writable(head, tail, size): bool { return (head + 1) % size != tail; }
+
+# === FAT16 boot sector ===
+
+struct BootSector {
+    jump: u8[3];
+    oem_name: u8[8];
+    bytes_per_sector: u16;
+    sectors_per_cluster: u8;
+    reserved_sectors: u16;
+    num_fats: u8;
+    root_entries: u16;
+    total_sectors_16: u16;
+    media: u8;
+    fat_size_16: u16;
+}
+
+const FAT16_DIR_ENTRY_SIZE = 32;
+
+# === Multiboot1 ===
+# GRUB looks for the first number in the kernel image and leaves the second in EAX.
+
+const MULTIBOOT1_MAGIC = 0x1BADB002;
+const MULTIBOOT1_BOOTLOADER_MAGIC = 0x2BADB002;
+
+fn multiboot1_check(eax): bool { return eax == MULTIBOOT1_BOOTLOADER_MAGIC; }
 
 # === Tests ===
 
-fn test_pte() {
+fn test_pte(): i64 {
     var pte = pte_build(0x1000, 3);
-    assert(pte_present(pte) == 1, "pte present");
-    assert(pte_writable(pte) == 1, "pte writable");
+    assert(pte_present(pte), "pte present");
+    assert(pte_writable(pte), "pte writable");
     assert_eq(pte_addr(pte), 0x1000, "pte addr");
-    # 2MB huge page
-    var pde = pde_2mb(0x200000, 0);
-    assert(pte_present(pde) == 1, "pde present");
-    assert(pte_user(pde) == 0, "pde kernel");
-    var pde_u = pde_2mb(0x200000, 1);
-    assert(pte_user(pde_u) == 1, "pde user");
+    var pde = pde_2mb(0x200000, false);
+    assert(pte_present(pde), "pde present");
+    assert(!pte_user(pde), "pde kernel");
+    assert(pte_user(pde_2mb(0x200000, true)), "pde user");
     return 0;
 }
 
-fn test_gdt() {
+fn test_gdt(): i64 {
     var code64 = 0x00AF9A000000FFFF;
-    assert(gdt_present(code64) == 1, "gdt present");
+    assert(gdt_present(code64), "gdt present");
     assert_eq(gdt_dpl(code64), 0, "gdt dpl=0 kernel");
-    assert(gdt_long(code64) == 1, "gdt long mode");
-    # User code segment (DPL 3)
+    assert(gdt_long(code64), "gdt long mode");
     var ucode = 0x00AFFA000000FFFF;
     assert_eq(gdt_dpl(ucode), 3, "gdt dpl=3 user");
-    assert(gdt_long(ucode) == 1, "user long mode");
+    assert(gdt_long(ucode), "user long mode");
     return 0;
 }
 
-fn test_idt() {
-    var handler = 0xFFFF80000010;
-    var low = idt_low(handler, 8, 0x8E);
-    assert_eq(low & 0xFFFF, 0x0010, "idt offset lo");
-    assert_eq((low >> 16) & 0xFFFF, 8, "idt selector");
+fn test_idt(): i64 {
+    var g: IdtGate;
+    idt_set(&g, 0xFFFF80000010, 0x08, 0x8E);
+    assert_eq(g.offset_lo, 0x0010, "idt offset lo");
+    assert_eq(g.selector, 8, "idt selector");
     return 0;
 }
 
-fn test_syscall_msrs() {
-    var star = star_value();
-    assert_eq((star >> 32) & 0xFFFF, 0x08, "star kernel cs");
-    assert_eq((star >> 48) & 0xFFFF, 0x10, "star user base");
-    assert_eq(sfmask_value(), 0x200, "sfmask clears IF");
+fn test_syscall_msrs(): i64 {
+    assert_eq((STAR_VALUE >> 32) & 0xFFFF, 0x08, "star kernel cs");
+    assert_eq((STAR_VALUE >> 48) & 0xFFFF, 0x10, "star user base");
+    assert_eq(SFMASK_VALUE, 0x200, "sfmask clears IF");
     return 0;
 }
 
-fn test_tss_layout() {
-    # 64-bit TSS: reserved(4) RSP0-2(3x8) reserved(8) IST1-7(7x8) reserved(8)
-    # reserved(2), then the 2-byte I/O map base.
-    assert_eq(tss_rsp0_offset(), 4, "RSP0 at 4");
-    assert_eq(tss_iopb_offset(), 4 + 3 * 8 + 8 + 7 * 8 + 8 + 2, "iopb field at 0x66");
+fn test_tss_layout(): i64 {
+    assert_eq(offsetof(Tss, rsp), 4, "RSP0 at 4");
+    assert_eq(offsetof(Tss, iopb), 0x66, "iopb field at 0x66");
     return 0;
 }
 
-fn test_proc_layout() {
-    assert_eq(proc_size(), 168, "proc size");
-    assert_eq(proc_cr3_off(), 160, "cr3 at 160");
+fn test_proc_layout(): i64 {
+    assert_eq(sizeof(Proc), 168, "proc size");
+    assert_eq(offsetof(Proc, cr3), 160, "cr3 at 160");
     return 0;
 }
 
-fn test_initrd() {
-    assert_eq(initrd_magic(), 0x52444E49, "initrd magic");
-    assert_eq(initrd_entry_size(), 32, "initrd entry size");
+fn test_initrd(): i64 {
+    assert_eq(INITRD_MAGIC, 0x52444E49, "initrd magic");
+    assert_eq(sizeof(InitrdEntry), 32, "initrd entry size");
     return 0;
 }
 
-fn test_vfs_types() {
-    assert_eq(vfs_type_device(), 1, "vfs device");
-    assert_eq(vfs_type_memfile(), 2, "vfs memfile");
-    assert_eq(vfs_type_signalfd(), 3, "vfs signalfd");
-    assert_eq(vfs_type_epoll(), 4, "vfs epoll");
-    assert_eq(vfs_type_timerfd(), 5, "vfs timerfd");
+fn test_vfs_types(): i64 {
+    assert_eq(VFS_DEVICE, 1, "vfs device");
+    assert_eq(VFS_MEMFILE, 2, "vfs memfile");
+    assert_eq(VFS_SIGNALFD, 3, "vfs signalfd");
+    assert_eq(VFS_EPOLL, 4, "vfs epoll");
+    assert_eq(VFS_TIMERFD, 5, "vfs timerfd");
     return 0;
 }
 
-fn test_syscall_dispatch() {
-    assert_eq(syscall_dispatch(2, 0, 0, 0), 42, "getpid");
-    assert_eq(syscall_dispatch(7, 0, 0, 0), 3, "open returns fd");
-    assert_eq(syscall_dispatch(99, 0, 0, 0), 0 - 1, "unknown syscall");
+fn test_syscall_dispatch(): i64 {
+    assert_eq(syscall_dispatch(CALL_GETPID, 0, 0, 0), 42, "getpid");
+    assert_eq(syscall_dispatch(CALL_OPEN, 0, 0, 0), 3, "open returns fd");
+    assert_eq(syscall_dispatch(99, 0, 0, 0), -1, "unknown syscall");
     return 0;
 }
 
-fn test_signal_mask() {
-    var mask = 0;
-    mask = sig_set(mask, 2);
-    assert_eq(sig_test(mask, 2), 1, "sig 2 set");
-    assert_eq(sig_test(mask, 3), 0, "sig 3 not set");
+fn test_signal_mask(): i64 {
+    var mask = sig_set(0, 2);
+    assert(sig_test(mask, 2), "sig 2 set");
+    assert(!sig_test(mask, 3), "sig 3 not set");
     mask = sig_set(mask, 5);
-    assert_eq(sig_test(mask, 5), 1, "sig 5 set");
+    assert(sig_test(mask, 5), "sig 5 set");
     mask = sig_clear(mask, 2);
-    assert_eq(sig_test(mask, 2), 0, "sig 2 cleared");
-    assert_eq(sig_test(mask, 5), 1, "sig 5 still set");
+    assert(!sig_test(mask, 2), "sig 2 cleared");
+    assert(sig_test(mask, 5), "sig 5 still set");
     return 0;
 }
 
-fn test_bench_tier() {
+fn test_bench_tier(): i64 {
     assert_eq(bench_tier(188), 1, "micro tier");
     assert_eq(bench_tier(1304), 2, "meso tier");
     assert_eq(bench_tier(7510), 3, "macro tier");
     return 0;
 }
 
-fn test_tcp_states() {
-    assert_eq(tcp_state_closed(), 0, "tcp closed");
-    assert_eq(tcp_state_syn_sent(), 1, "tcp syn_sent");
-    assert_eq(tcp_state_established(), 2, "tcp established");
-    assert_eq(tcp_state_fin_wait(), 3, "tcp fin_wait");
+fn test_tcp_states(): i64 {
+    assert_eq(TCP_CLOSED, 0, "tcp closed");
+    assert_eq(TCP_SYN_SENT, 1, "tcp syn_sent");
+    assert_eq(TCP_ESTABLISHED, 2, "tcp established");
+    assert_eq(TCP_FIN_WAIT, 3, "tcp fin_wait");
     return 0;
 }
 
-fn test_pipe_buffer() {
-    assert_eq(vfs_type_pipe(), 6, "pipe type");
-    assert_eq(pipe_buf_size(), 4096, "pipe buf size");
-    # Empty buffer: head == tail
-    assert_eq(pipe_readable(0, 0), 0, "empty not readable");
-    assert_eq(pipe_writable(0, 0, 4096), 1, "empty is writable");
-    # Buffer with data: head > tail
-    assert_eq(pipe_readable(5, 0), 1, "has data");
-    # Buffer full: (head + 1) % size == tail
-    assert_eq(pipe_writable(4095, 0, 4096), 0, "full not writable");
+fn test_pipe_buffer(): i64 {
+    assert_eq(VFS_PIPE, 6, "pipe type");
+    assert_eq(PIPE_BUF_SIZE, 4096, "pipe buf size");
+    assert(!pipe_readable(0, 0), "empty not readable");
+    assert(pipe_writable(0, 0, PIPE_BUF_SIZE), "empty is writable");
+    assert(pipe_readable(5, 0), "has data");
+    assert(!pipe_writable(4095, 0, PIPE_BUF_SIZE), "full not writable");
     return 0;
 }
 
-fn test_fat16_offsets() {
-    assert_eq(fat16_bytes_per_sector_off(), 11, "bps offset");
-    assert_eq(fat16_root_entry_count_off(), 17, "root entries offset");
-    assert_eq(fat16_dir_entry_size(), 32, "dir entry 32B");
+fn test_fat16_offsets(): i64 {
+    assert_eq(offsetof(BootSector, bytes_per_sector), 11, "bps offset");
+    assert_eq(offsetof(BootSector, root_entries), 17, "root entries offset");
+    assert_eq(FAT16_DIR_ENTRY_SIZE, 32, "dir entry 32B");
     return 0;
 }
 
-fn test_multiboot1_compat() {
-    assert_eq(multiboot1_magic(), 0x1BADB002, "mb1 magic");
-    assert_eq(multiboot1_bootloader_magic(), 0x2BADB002, "mb1 bl magic");
-    assert_eq(multiboot1_check(0x2BADB002), 1, "mb1 check pass");
-    assert_eq(multiboot1_check(0), 0, "mb1 check fail");
+fn test_multiboot1_compat(): i64 {
+    assert_eq(MULTIBOOT1_MAGIC, 0x1BADB002, "mb1 magic");
+    assert_eq(MULTIBOOT1_BOOTLOADER_MAGIC, 0x2BADB002, "mb1 bl magic");
+    assert(multiboot1_check(0x2BADB002), "mb1 check pass");
+    assert(!multiboot1_check(0), "mb1 check fail");
     return 0;
 }
 
-fn test_kernel_stdlib() {
-    assert_eq(kernel_stdlib_modules(), 2, "2 vendored stdlib modules");
-    assert_eq(kernel_test_assertions(), 106, "106 kernel test assertions");
+fn test_kernel_stdlib(): i64 {
+    assert_eq(KERNEL_STDLIB_MODULES, 2, "2 vendored stdlib modules");
+    assert_eq(KERNEL_TEST_ASSERTIONS, 106, "106 kernel test assertions");
     return 0;
 }
 
-fn test_buffer_sizing() {
-    # v1.21.0 lesson: size kernel tables in BYTES = entries x entry size.
-    # Spell the element type so the declaration means that everywhere:
-    # `var proc_table: u8[16 * 168];`. A BARE `var name[N]` is N bytes only
-    # inside a fn — at top level (where kernel tables live) it is N i64
-    # SLOTS, 8N bytes, so a bare `var proc_table[2688]` reserves 21,504.
-    # These are the byte sizes found during 3 audit passes:
-    assert_eq(168 * 16, 2688, "proc_table: 16 procs x 168B");
-    assert_eq(32 * 32, 1024, "vfs_table: 32 fds x 32B");
+fn test_buffer_sizing(): i64 {
+    # A table's size is entries x entry size. Name the element type and the compiler does
+    # the multiplication: `var proc_table: Proc[16];`. A bare `var proc_table[N]` says
+    # nothing about the entries: inside a function it is N bytes, at top level N 8-byte
+    # words. AGNOS once had tables sized by the number of entries and overran them.
+    assert_eq(16 * sizeof(Proc), 2688, "proc_table: 16 procs x 168B");
+    assert_eq(32 * sizeof(VfsEntry), 1024, "vfs_table: 32 fds x 32B");
     assert_eq(16 * 32, 512, "dev_table: 16 devs x 32B");
     assert_eq(32 * 32, 1024, "pci_devs: 32 slots x 32B");
-    assert_eq(256 * 16, 4096, "idt: 256 vectors x 16B");
+    assert_eq(256 * sizeof(IdtGate), 4096, "idt: 256 vectors x 16B");
     assert_eq(8 * 80, 640, "tcp_conns: 8 conns x 80B");
     return 0;
 }
 
-fn main() {
-    alloc_init();
+fn main(): i64 {
     test_pte();
     test_gdt();
     test_idt();
@@ -370,5 +375,6 @@ fn main() {
     test_buffer_sizing();
     return assert_summary();
 }
+
 var exit_code = main();
-syscall(60, exit_code);
+sys_exit_group(exit_code);

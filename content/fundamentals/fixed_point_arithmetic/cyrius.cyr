@@ -9,67 +9,56 @@ include "lib/assert.cyr"
 
 # --- Constants ---
 
-var FX_SHIFT = 16;
-var FX_ONE = 65536;          # 1.0 in 16.16
-var FX_HALF = 32768;         # 0.5 in 16.16
+const FX_SHIFT = 16;
+const FX_ONE = 1 << FX_SHIFT;  # 1.0 in 16.16
+const FX_HALF = FX_ONE / 2;    # 0.5 in 16.16
 
 # --- Core operations ---
 
-fn fx_from_int(n) {
+fn fx_from_int(n): i64 {
     return n << FX_SHIFT;
 }
 
-fn fx_to_int(v) {
-    # Truncate toward zero
-    if (v < 0) {
-        return 0 - ((0 - v) >> FX_SHIFT);
-    }
-    return v >> FX_SHIFT;
+fn fx_to_int(v): i64 {
+    # `/` truncates toward zero. (`v >>> FX_SHIFT` would round down: -0.5 to -1.)
+    return v / FX_ONE;
 }
 
-fn fx_to_int_round(v) {
-    # Round to nearest integer
-    if (v < 0) {
-        return 0 - ((0 - v + FX_HALF) >> FX_SHIFT);
-    }
-    return (v + FX_HALF) >> FX_SHIFT;
+fn fx_to_int_round(v): i64 {
+    # Round to nearest, a half away from zero
+    return (v + if (v < 0) { -FX_HALF } else { FX_HALF }) / FX_ONE;
 }
 
-fn fx_mul(a, b) {
+fn fx_mul(a, b): i64 {
     # Standard multiply: (a * b) >>> 16
-    # WARNING: overflows if |a| * |b| > 2^63
+    # WARNING: overflows when |a| * |b| reaches 2^63
     #
     # >>> not >>. In Cyrius `>>` is LOGICAL (zero-fills) and `>>>` is
     # ARITHMETIC (sign-extends) — the opposite of C/Java, and the reason
     # this multiply spells the shift `>>>`. The product of two Q16.16 values is
     # signed, so a zero-filling shift turns every negative result into a
-    # huge positive one: fx_mul(-3.0, 2.5) returned 281474976219136
-    # instead of -491520. This is the exact defect the field note in
-    # content/cyrius/ records as the DOOM black-screen bug.
+    # huge positive one: -3.0 * 2.5 gives 281474976219136, not -491520.
     return (a * b) >>> FX_SHIFT;
 }
 
-fn fx_mul_safe(a, b) {
+fn fx_mul_safe(a, b): i64 {
     # Overflow-safe multiply: pre-shift both inputs
     # Trades 8 bits of precision for overflow resistance
     return asr(a, 8) * asr(b, 8);
 }
 
-fn fx_div(a, b) {
+fn fx_div(a, b): i64 {
     # Fixed-point divide: (a << 16) / b
     # Caller must ensure b != 0
     if (b == 0) { return 0; }
     return (a << FX_SHIFT) / b;
 }
 
-fn asr(v, n) {
+fn asr(v, n): i64 {
     # Signed shift that rounds toward ZERO (-1 -> 0), keeping fixed-point
     # rounding symmetric. `>>>` is the true arithmetic shift, which floors
     # (-1 >>> 1 == -1); plain `>>` is logical and would zero-fill.
-    if (v < 0) {
-        return 0 - ((0 - v) >> n);
-    }
-    return v >> n;
+    return v / (1 << n);
 }
 
 # --- Sine table (quarter-wave, 257 entries: 0 .. π/2 INCLUSIVE) ---
@@ -79,58 +68,57 @@ fn asr(v, n) {
 # out of phase.
 
 var _sin_table: i64[257];
-var _sin_init_done = 0;
+var _sin_ready: bool = false;
 
-fn sin_table_init() {
-    # Bhaskara I approximation: sin(x) ≈ 16x(π-x) / (5π²-4x(π-x)),
+fn sin_table_init(): i64 {
+    # Bhaskara I's approximation: sin(x) ≈ 16x(π-x) / (5π²-4x(π-x)),
     # max error ≈ 0.0016. Here π = 32768 units, so x = i * 64 walks
     # [0, π/2] inclusive as i goes 0..256; the result is scaled by FX_ONE.
     var pi = 32768;
-    var i = 0;
-    while (i <= 256) {
+    for i in 0..257 {
         var x = i * 64;
         var t = x * (pi - x);
         _sin_table[i] = (16 * t * FX_ONE) / (5 * pi * pi - 4 * t);
-        i = i + 1;
     }
-    _sin_init_done = 1;
+    _sin_ready = true;
+    return 0;
 }
 
-fn sin_lookup(angle) {
-    if (_sin_init_done == 0) { sin_table_init(); }
+fn sin_lookup(angle): i64 {
+    if (!_sin_ready) { sin_table_init(); }
     # angle: 0-1023 where 1024 = full circle
-    angle = angle & 1023;
+    angle &= 1023;
 
     if (angle < 256) {
         # First quadrant: direct lookup
-        return load64(&_sin_table + angle * 8);
+        return _sin_table[angle];
     }
     if (angle < 512) {
         # Second quadrant: mirror, sin(π - x) = sin(x)
-        return load64(&_sin_table + (512 - angle) * 8);
+        return _sin_table[512 - angle];
     }
     if (angle < 768) {
         # Third quadrant: negate first quadrant
-        return 0 - load64(&_sin_table + (angle - 512) * 8);
+        return -_sin_table[angle - 512];
     }
     # Fourth quadrant: negate mirror, sin(2π - x) = -sin(x)
-    return 0 - load64(&_sin_table + (1024 - angle) * 8);
+    return -_sin_table[1024 - angle];
 }
 
-fn cos_lookup(angle) {
+fn cos_lookup(angle): i64 {
     return sin_lookup(angle + 256);
 }
 
 # --- Tests ---
 
-fn test_fx_from_int() {
+fn test_fx_from_int(): i64 {
     assert_eq(fx_from_int(1), 65536, "1.0 == 65536");
     assert_eq(fx_from_int(10), 655360, "10.0 == 655360");
     assert_eq(fx_from_int(0), 0, "0.0 == 0");
     return 0;
 }
 
-fn test_fx_mul() {
+fn test_fx_mul(): i64 {
     # 3.0 * 2.5 = 7.5
     var a = fx_from_int(3);             # 196608
     var b = 163840;                      # 2.5 in 16.16
@@ -141,20 +129,19 @@ fn test_fx_mul() {
     assert_eq(fx_mul(FX_ONE, FX_ONE), FX_ONE, "1.0 * 1.0 == 1.0");
 
     # 0.5 * 0.5 = 0.25
-    var quarter = fx_mul(FX_HALF, FX_HALF);
-    assert_eq(quarter, 16384, "0.5 * 0.5 == 0.25 (16384)");
+    assert_eq(fx_mul(FX_HALF, FX_HALF), 16384, "0.5 * 0.5 == 0.25 (16384)");
 
     # NEGATIVE operands. Every case above is positive, and a zero-filling
     # shift is indistinguishable from an arithmetic one when the product is
     # positive — so a suite that never multiplies a negative cannot detect
     # the wrong shift operator at all. These three are the detection gap.
-    assert_eq(fx_mul(0 - a, b), 0 - 491520, "-3.0 * 2.5 == -7.5");
-    assert_eq(fx_mul(a, 0 - b), 0 - 491520, "3.0 * -2.5 == -7.5");
-    assert_eq(fx_mul(0 - a, 0 - b), 491520, "-3.0 * -2.5 == +7.5");
+    assert_eq(fx_mul(-a, b), -491520, "-3.0 * 2.5 == -7.5");
+    assert_eq(fx_mul(a, -b), -491520, "3.0 * -2.5 == -7.5");
+    assert_eq(fx_mul(-a, -b), 491520, "-3.0 * -2.5 == +7.5");
     return 0;
 }
 
-fn test_fx_mul_safe() {
+fn test_fx_mul_safe(): i64 {
     # 1000.0 * 1000.0 — the raw product needs 52 bits, which would overflow
     # a 32-bit (or Q16.16-in-i32) multiply. Check the VALUE, not just the sign.
     var a = fx_from_int(1000);
@@ -164,7 +151,7 @@ fn test_fx_mul_safe() {
     return 0;
 }
 
-fn test_fx_div() {
+fn test_fx_div(): i64 {
     # 10.0 / 4.0 = 2.5
     var a = fx_from_int(10);
     var b = fx_from_int(4);
@@ -176,7 +163,7 @@ fn test_fx_div() {
     return 0;
 }
 
-fn test_asr() {
+fn test_asr(): i64 {
     # asr keeps the sign and rounds toward zero
     assert_eq(asr(-256, 1), -128, "asr(-256, 1) == -128");
     assert_eq(asr(256, 1), 128, "asr(256, 1) == 128");
@@ -186,7 +173,7 @@ fn test_asr() {
     return 0;
 }
 
-fn test_sin_lookup() {
+fn test_sin_lookup(): i64 {
     sin_table_init();
     # sin(0) = 0
     assert_eq(sin_lookup(0), 0, "sin(0) == 0");
@@ -211,23 +198,38 @@ fn test_sin_lookup() {
     assert(s45 < 46700, "sin(128) ~ 0.7071 (upper)");
     # Mirror identities hold exactly, one step from the quadrant edges.
     assert_eq(sin_lookup(511), sin_lookup(1), "sin(pi - x) == sin(x)");
-    assert_eq(sin_lookup(1023), 0 - sin_lookup(1), "sin(2pi - x) == -sin(x)");
+    assert_eq(sin_lookup(1023), -sin_lookup(1), "sin(2pi - x) == -sin(x)");
     return 0;
 }
 
-fn test_roundtrip() {
-    # Convert int → fixed → int should be identity
-    var i = 0;
-    while (i < 100) {
-        var fx = fx_from_int(i);
-        var back = fx_to_int(fx);
-        assert_eq(back, i, "roundtrip");
-        i = i + 1;
-    }
+fn test_roundtrip(): i64 {
+    # Convert int → fixed → int should be identity, below zero too
+    for i in -100..100 { assert_eq(fx_to_int(fx_from_int(i)), i, "roundtrip"); }
     return 0;
 }
 
-fn main() {
+fn test_rounding(): i64 {
+    var x = 5 * FX_HALF;                 # 2.5
+    assert_eq(fx_to_int(x), 2, "2.5 truncates to 2");
+    assert_eq(fx_to_int(-x), -2, "-2.5 truncates to -2");
+    assert_eq(-x >>> FX_SHIFT, -3, "-2.5 >>> 16 rounds down to -3");
+    assert_eq(fx_to_int_round(x), 3, "2.5 rounds to 3");
+    assert_eq(fx_to_int_round(-x), -3, "-2.5 rounds to -3");
+    assert_eq(fx_to_int_round(-x + 1), -2, "just above -2.5 rounds to -2");
+    return 0;
+}
+
+# Where the machine has an FPU, f64 says the same with less care: the operators
+# are float ones, and `* 65536.0` converts to 16.16. Fixed-point still wins where
+# the result must be the same bit for bit on every machine.
+fn test_against_f64(): i64 {
+    var a: f64 = -3.0;
+    var b: f64 = 2.5;
+    assert_eq(f64_to(a * b * 65536.0), fx_mul(-3 * FX_ONE, 5 * FX_HALF), "f64 agrees");
+    return 0;
+}
+
+fn main(): i64 {
     alloc_init();
     test_fx_from_int();
     test_fx_mul();
@@ -236,8 +238,10 @@ fn main() {
     test_asr();
     test_sin_lookup();
     test_roundtrip();
+    test_rounding();
+    test_against_f64();
     return assert_summary();
 }
 
 var exit_code = main();
-syscall(60, exit_code);
+sys_exit_group(exit_code);

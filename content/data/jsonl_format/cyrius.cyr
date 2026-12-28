@@ -1,6 +1,5 @@
 # Vidya — JSON Lines (JSONL) — Cyrius reference (runnable)
 #
-# JSONL primitives demonstrated:
 #   1. Build a multi-record buffer (records separated by \n).
 #   2. Count records — handles the "no trailing newline" edge case.
 #   3. Build a per-line index (offset + length) for random access.
@@ -9,204 +8,211 @@
 #      when the output buffer can't fit the worst-case 2× expansion).
 #   6. Round-trip: escape → unescape recovers the original bytes.
 #
-# All in-memory; no real fs I/O needed for the algorithm itself.
-# (For real concurrent appends, see concurrent_file_access.)
+# All in memory: the algorithm needs no file. For appends from several
+# programs at once, see concurrent_file_access.
 
+include "lib/syscalls.cyr"
 include "lib/string.cyr"
 include "lib/fmt.cyr"
 include "lib/alloc.cyr"
 include "lib/assert.cyr"
 
-var jsonl_buf: u8[1024];
+const BUF_CAP = 1024;
+const MAX_LINES = 8;
+const ESC_CAP = 256;
+
+# Where one record sits in jsonl_buf, its newline not counted
+struct Line { off; len; }
+
+var jsonl_buf: u8[BUF_CAP];
 var jsonl_len = 0;
-var line_offsets: i64[8];
-var line_lengths: i64[8];
+var lines: Line[MAX_LINES];
 var line_count = 0;
-var esc_buf: u8[256];
-var unesc_buf: u8[256];
+var esc_buf: u8[ESC_CAP];
+var unesc_buf: u8[ESC_CAP];
 
 # --- Build helpers ---
 
-fn jsonl_reset() {
+fn jsonl_reset(): i64 {
     jsonl_len = 0;
     line_count = 0;
     return 0;
 }
 
-fn jsonl_append_record(rec, rec_len) {
-    var i = 0;
-    while (i < rec_len) {
-        store8(&jsonl_buf + jsonl_len + i, load8(rec + i));
-        i = i + 1;
-    }
-    jsonl_len = jsonl_len + rec_len;
-    store8(&jsonl_buf + jsonl_len, 10);   # '\n'
-    jsonl_len = jsonl_len + 1;
+# Returns the new length, or -1 if the record and its newline do not fit
+fn jsonl_append_record(rec: cstring): i64 {
+    var n = strlen(rec);
+    if (jsonl_len + n + 1 > BUF_CAP) { return -1; }
+    memcpy(&jsonl_buf + jsonl_len, rec, n);
+    jsonl_len += n;
+    jsonl_buf[jsonl_len] = '\n';
+    jsonl_len += 1;
     return jsonl_len;
 }
 
 # Drop the trailing newline (if any) — to test the edge case.
-fn jsonl_drop_trailing_newline() {
-    if (jsonl_len > 0) {
-        if (load8(&jsonl_buf + jsonl_len - 1) == 10) {
-            jsonl_len = jsonl_len - 1;
-        }
-    }
+fn jsonl_drop_trailing_newline(): i64 {
+    if (jsonl_len > 0 && jsonl_buf[jsonl_len - 1] == '\n') { jsonl_len -= 1; }
     return jsonl_len;
 }
 
 # --- Index ---
-# Build line_offsets / line_lengths by scanning for newlines. Handles
-# the "last line may not have trailing newline" edge case correctly.
-fn jsonl_build_index() {
-    line_count = 0;
-    var line_start = 0;
-    var i = 0;
-    while (i < jsonl_len) {
-        if (load8(&jsonl_buf + i) == 10) {
-            store64(&line_offsets + line_count * 8, line_start);
-            store64(&line_lengths + line_count * 8, i - line_start);
-            line_count = line_count + 1;
-            line_start = i + 1;
-        }
-        i = i + 1;
-    }
-    # Edge case: trailing partial line (no newline before EOF)
-    if (line_start < jsonl_len) {
-        store64(&line_offsets + line_count * 8, line_start);
-        store64(&line_lengths + line_count * 8, jsonl_len - line_start);
-        line_count = line_count + 1;
-    }
-    return line_count;
+
+fn line_at(idx): *Line {
+    var first: *Line = &lines;
+    return first + idx;
 }
 
-fn jsonl_line_offset(idx) { return load64(&line_offsets + idx * 8); }
-fn jsonl_line_length(idx) { return load64(&line_lengths + idx * 8); }
+# Records the line from start up to end. Returns false when the index is full.
+fn index_push(start, end): bool {
+    if (line_count == MAX_LINES) { return false; }
+    var ln: *Line = line_at(line_count);
+    ln.off = start;
+    ln.len = end - start;
+    line_count += 1;
+    return true;
+}
 
-fn buf_eq(a, b, n) {
-    var i = 0;
-    while (i < n) {
-        if (load8(a + i) != load8(b + i)) { return 0; }
-        i = i + 1;
+# Fill `lines` by scanning for newlines. Returns the number of lines, or -1
+# if there are more than MAX_LINES.
+fn jsonl_build_index(): i64 {
+    line_count = 0;
+    var line_start = 0;
+    for i in 0..jsonl_len {
+        if (jsonl_buf[i] == '\n') {
+            if (!index_push(line_start, i)) { return -1; }
+            line_start = i + 1;
+        }
     }
-    return 1;
+    # Edge case: a last line with no newline before the end
+    if (line_start < jsonl_len) {
+        if (!index_push(line_start, jsonl_len)) { return -1; }
+    }
+    return line_count;
 }
 
 # --- JSON string escape ---
 # Escapes " \ \n \t \r. RFC 8259 §7 requires EVERY control byte
 # U+0000-U+001F to be escaped; this sketch has no \u00XX form, so it
 # REFUSES (-1) any other control byte rather than emit invalid JSON.
-# Worst-case output is 2x input (every byte is a 2-byte escape).
-# Returns the escaped length, or -1 if the destination buffer can't
-# fit the worst-case expansion (bounds-check gotcha from concept.toml).
 
-fn json_escape(dst, dst_cap, src, src_len) {
-    if (src_len * 2 > dst_cap) { return 0 - 1; }
+# The letter that stands for c after a backslash, or 0 if c has none
+fn escape_letter(c): i64 {
+    switch (c) {
+        case '"': return '"';
+        case '\\': return '\\';
+        case '\n': return 'n';
+        case '\t': return 't';
+        case '\r': return 'r';
+    }
+    return 0;
+}
+
+# The byte an escape letter stands for, or 0 if it is not one of ours
+fn unescape_letter(c): i64 {
+    switch (c) {
+        case '"': return '"';
+        case '\\': return '\\';
+        case 'n': return '\n';
+        case 't': return '\t';
+        case 'r': return '\r';
+    }
+    return 0;
+}
+
+# Returns the escaped length, or -1 if dst can't fit the worst case: 2x the
+# input, every byte escaped (the bounds-check gotcha in concept.toml).
+fn json_escape(dst: *u8, dst_cap, src: *u8, src_len): i64 {
+    if (src_len * 2 > dst_cap) { return -1; }
     var w = 0;
-    var i = 0;
-    while (i < src_len) {
-        var c = load8(src + i);
-        if (c == 34) {                # "
-            store8(dst + w, 92); store8(dst + w + 1, 34); w = w + 2;
-        } elif (c == 92) {         # \
-            store8(dst + w, 92); store8(dst + w + 1, 92); w = w + 2;
-        } elif (c == 10) {         # \n
-            store8(dst + w, 92); store8(dst + w + 1, 110); w = w + 2;
-        } elif (c == 9) {          # \t
-            store8(dst + w, 92); store8(dst + w + 1, 116); w = w + 2;
-        } elif (c == 13) {         # \r
-            store8(dst + w, 92); store8(dst + w + 1, 114); w = w + 2;
-        } elif (c < 32) {          # other control byte: would need \u00XX
-            return 0 - 1;
+    for i in 0..src_len {
+        var c = src[i];
+        var letter = escape_letter(c);
+        if (letter != 0) {
+            dst[w] = '\\';
+            dst[w + 1] = letter;
+            w += 2;
+        } elif (c < 0x20) {
+            return -1;      # would need \u00XX
         } else {
-            store8(dst + w, c); w = w + 1;
+            dst[w] = c;
+            w += 1;
         }
-        i = i + 1;
     }
     return w;
 }
 
 # Unescaped output is never longer than its input, so src_len <= dst_cap
-# is the whole bounds check.
-fn json_unescape(dst, dst_cap, src, src_len) {
-    if (src_len > dst_cap) { return 0 - 1; }
+# is the whole bounds check. A backslash before any other letter is kept.
+fn json_unescape(dst: *u8, dst_cap, src: *u8, src_len): i64 {
+    if (src_len > dst_cap) { return -1; }
     var w = 0;
     var i = 0;
     while (i < src_len) {
-        var c = load8(src + i);
-        if (c == 92 && i + 1 < src_len) {
-            var n = load8(src + i + 1);
-            if (n == 34) { store8(dst + w, 34); w = w + 1; i = i + 2; }
-            elif (n == 92) { store8(dst + w, 92); w = w + 1; i = i + 2; }
-            elif (n == 110) { store8(dst + w, 10); w = w + 1; i = i + 2; }
-            elif (n == 116) { store8(dst + w, 9); w = w + 1; i = i + 2; }
-            elif (n == 114) { store8(dst + w, 13); w = w + 1; i = i + 2; }
-            else { store8(dst + w, c); w = w + 1; i = i + 1; }
-        } else {
-            store8(dst + w, c); w = w + 1; i = i + 1;
+        var c = src[i];
+        i += 1;
+        if (c == '\\' && i < src_len) {
+            var plain = unescape_letter(src[i]);
+            if (plain != 0) {
+                c = plain;
+                i += 1;
+            }
         }
+        dst[w] = c;
+        w += 1;
     }
     return w;
 }
 
-fn main() {
+fn main(): i64 {
     alloc_init();
 
     test_group("jsonl_format");
 
     # --- Test 1: build 3 records, count, extract by index ---
     jsonl_reset();
-    jsonl_append_record("{\"id\":1}", 8);
-    jsonl_append_record("{\"id\":2}", 8);
-    jsonl_append_record("{\"id\":3}", 8);
+    jsonl_append_record("{\"id\":1}");
+    jsonl_append_record("{\"id\":2}");
+    jsonl_append_record("{\"id\":3}");
     var n = jsonl_build_index();
     assert_eq(n, 3, "3 records indexed");
 
-    var off2 = jsonl_line_offset(2);
-    var len2 = jsonl_line_length(2);
-    assert_eq(len2, 8, "third record length 8");
-    assert(buf_eq(&jsonl_buf + off2, "{\"id\":3}", 8), "third record bytes");
+    var third: *Line = line_at(2);
+    assert_eq(third.len, 8, "third record length 8");
+    assert(memeq(&jsonl_buf + third.off, "{\"id\":3}", 8), "third record bytes");
 
     # --- Test 2: no-trailing-newline edge case ---
-    jsonl_drop_trailing_newline();
+    var with_newline = jsonl_len;
+    assert_eq(jsonl_drop_trailing_newline(), with_newline - 1, "one byte dropped");
+    assert_eq(jsonl_drop_trailing_newline(), with_newline - 1, "and only a newline is");
     var n2 = jsonl_build_index();
     assert_eq(n2, 3, "3 records indexed even without trailing newline");
 
     # --- Test 3: escape covers all 5 special chars ---
-    # input = `say "hi"` + tab + `\n`-literal-byte + `\r`-literal-byte + `\\`
-    # = bytes [s,a,y,SP,",h,i,",TAB,LF,CR,BACKSLASH] = 12 bytes
-    var s3[12];
-    store8(&s3 + 0, 115); store8(&s3 + 1, 97); store8(&s3 + 2, 121); store8(&s3 + 3, 32);
-    store8(&s3 + 4, 34); store8(&s3 + 5, 104); store8(&s3 + 6, 105); store8(&s3 + 7, 34);
-    store8(&s3 + 8, 9); store8(&s3 + 9, 10); store8(&s3 + 10, 13); store8(&s3 + 11, 92);
-    var en = json_escape(&esc_buf, 256, &s3, 12);
-    # 4 plain (s,a,y,SP) + 1 escaped " + 2 plain (h,i) + 1 escaped " + 1 escaped TAB
-    # + 1 escaped LF + 1 escaped CR + 1 escaped \ = 4+2+2+2+2+2+2+2 = 18
+    # 6 plain bytes, and 6 that each become a pair: 6 + 6 * 2 = 18
+    var s3 = "say \"hi\"\t\n\r\\";
+    var en = json_escape(&esc_buf, ESC_CAP, s3, strlen(s3));
     assert_eq(en, 18, "escape produces 18 bytes from 12");
 
     # --- Test 4: bounds-check refuses oversized escape ---
     # 4 chars all needing escape would need 8 bytes; cap is 4 → must fail.
-    var s4[4];
-    store8(&s4 + 0, 34); store8(&s4 + 1, 34); store8(&s4 + 2, 34); store8(&s4 + 3, 34);
-    var en4 = json_escape(&esc_buf, 4, &s4, 4);
-    assert_eq(en4, 0 - 1, "escape refuses when dst can't fit 2x expansion");
+    var tmp_buf: u8[16];
+    var en4 = json_escape(&tmp_buf, 4, "\"\"\"\"", 4);
+    assert_eq(en4, -1, "escape refuses when dst can't fit 2x expansion");
 
     # --- Test 5: round-trip escape → unescape recovers original ---
-    var un = json_unescape(&unesc_buf, 256, &esc_buf, en);
+    var un = json_unescape(&unesc_buf, ESC_CAP, &esc_buf, en);
     assert_eq(un, 12, "unescape recovers 12 bytes");
-    assert(buf_eq(&unesc_buf, &s3, 12), "round-trip bytes match");
+    assert(memeq(&unesc_buf, s3, 12), "round-trip bytes match");
 
     # --- Test 6: a control byte with no 2-byte escape is refused ---
-    var s6: u8[8];
-    store8(&s6 + 0, 65); store8(&s6 + 1, 1);    # 'A', U+0001
-    var tmp_buf: u8[16];
-    assert_eq(json_escape(&tmp_buf, 16, &s6, 2), 0 - 1, "U+0001 refused (needs \\u0001)");
+    assert_eq(json_escape(&tmp_buf, 16, "A\x01", 2), -1, "U+0001 refused (needs \\u0001)");
 
     # --- Test 7: unescape honours dst_cap ---
-    assert_eq(json_unescape(&tmp_buf, 4, &esc_buf, en), 0 - 1, "unescape refuses a too-small dst");
+    assert_eq(json_unescape(&tmp_buf, 4, &esc_buf, en), -1, "unescape refuses a too-small dst");
 
     return assert_summary();
 }
 
-var r = main();
-syscall(SYS_EXIT, r);
+var exit_code = main();
+sys_exit_group(exit_code);

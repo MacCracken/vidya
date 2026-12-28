@@ -1,11 +1,7 @@
 # Vidya — Linking and Loading in Cyrius
 #
-# PATTERN-FOCUSED: documents linker concepts, and how the cycc compiler
-# relates to them (last section).
-# Covers symbol tables, relocation types, GOT/PLT lazy binding,
-# static vs dynamic linking, and section merging.
-#
-# Key concepts:
+# Linker concepts in small, checked pieces, and how the cycc compiler
+# relates to them (last section):
 #   - Symbol resolution: every reference must match exactly one definition
 #   - Relocations: patch placeholder bytes with computed addresses
 #   - Section merging: all .text first, then all .data
@@ -15,6 +11,7 @@
 include "lib/string.cyr"
 include "lib/fmt.cyr"
 include "lib/alloc.cyr"
+include "lib/result.cyr"
 include "lib/assert.cyr"
 
 # ================================================================
@@ -26,24 +23,22 @@ include "lib/assert.cyr"
 #   - offset: byte offset within that section
 #   - binding: local (file-scope) or global (visible to linker)
 #
-# STB_LOCAL = 0, STB_GLOBAL = 1, STB_WEAK = 2
+# Local symbols are invisible to the linker, global ones take part in
+# resolution, and a weak one gives way to a strong (global) one.
 
-fn test_symbol_binding() {
-    var STB_LOCAL = 0;
-    var STB_GLOBAL = 1;
-    var STB_WEAK = 2;
+enum SymBind { STB_LOCAL = 0; STB_GLOBAL = 1; STB_WEAK = 2; }
+enum SymType { STT_NOTYPE = 0; STT_OBJECT = 1; STT_FUNC = 2; STT_SECTION = 3; }
 
-    # Local symbols are invisible to the linker
-    # Global symbols participate in resolution
-    # Weak symbols can be overridden by strong (global) ones
+struct Symbol {
+    name: cstring;
+    bind: SymBind;
+    addr;             # 0 in an object that only refers to the symbol
+}
+
+fn test_symbol_binding(): i64 {
     assert_eq(STB_LOCAL, 0, "STB_LOCAL = 0");
     assert_eq(STB_GLOBAL, 1, "STB_GLOBAL = 1");
     assert_eq(STB_WEAK, 2, "STB_WEAK = 2");
-
-    # Symbol type: STT_NOTYPE=0, STT_OBJECT=1, STT_FUNC=2, STT_SECTION=3
-    var STT_NOTYPE = 0;
-    var STT_FUNC = 2;
-    var STT_OBJECT = 1;
     assert_eq(STT_FUNC, 2, "STT_FUNC = 2");
     assert_eq(STT_OBJECT, 1, "STT_OBJECT = 1");
     return 0;
@@ -60,14 +55,10 @@ fn test_symbol_binding() {
 # A = addend (from relocation entry)
 # P = place being patched (address of the relocation site)
 
-# 1 if v fits a sign-extended 32-bit relocation field, else 0.
-fn rel32s_fits(v) {
-    if (v < 0 - 0x80000000) { return 0; }
-    if (v > 0x7FFFFFFF) { return 0; }
-    return 1;
-}
+# Does v fit a sign-extended 32-bit relocation field?
+fn rel32s_fits(v): bool { return v >= -0x80000000 && v <= 0x7FFFFFFF; }
 
-fn test_relocation_formulas() {
+fn test_relocation_formulas(): i64 {
     var sym_addr = 0x401000;
     var addend = 0;
 
@@ -80,7 +71,7 @@ fn test_relocation_formulas() {
     # the rel32 field — so the ASSEMBLER emits A = -4 (`call foo` produces
     # R_X86_64_PLT32 foo-4). A linker that also subtracted 4 would be off by 4.
     var patch_addr = 0x400100;
-    var pc_addend = 0 - 4;
+    var pc_addend = -4;
     var pc32 = sym_addr + pc_addend - patch_addr;
     assert_eq(pc32, 0xEFC, "PC32 = S + A - P with A = -4");
 
@@ -89,8 +80,8 @@ fn test_relocation_formulas() {
     # linker does NOT truncate: a value outside that range is an error
     # ("relocation truncated to fit"). Used for disp32 / imm32 fields.
     var abs32 = sym_addr + addend;
-    assert_eq(rel32s_fits(abs32), 1, "32S: 0x401000 fits a sign-extended 32-bit field");
-    assert_eq(rel32s_fits(0x80000000), 0, "32S: 0x80000000 does not fit (ld errors)");
+    assert(rel32s_fits(abs32), "32S: 0x401000 fits a sign-extended 32-bit field");
+    assert(!rel32s_fits(0x80000000), "32S: 0x80000000 does not fit (ld errors)");
     return 0;
 }
 
@@ -103,22 +94,14 @@ fn test_relocation_formulas() {
 #
 # The assembler emits 0x00000000 as placeholder, linker patches it.
 
-fn test_call_relocation() {
-    # call at 0x400014, target function at 0x40001B
-    var call_addr = 0x400014;
-    var target = 0x40001B;
-    var rel32 = target - (call_addr + 5);
-    assert_eq(rel32, 2, "CALL rel32 forward");
+const CALL_SIZE = 5;    # E8 xx xx xx xx
 
-    # call at 0x400100, target at 0x400000 (backward call)
-    var call_back = 0x400100;
-    var target_back = 0x400000;
-    var rel32_back = target_back - (call_back + 5);
-    assert_eq(rel32_back, 0 - 261, "CALL rel32 backward");
+fn call_rel32(call_addr, target): i64 { return target - (call_addr + CALL_SIZE); }
 
-    # CALL instruction is 5 bytes: E8 xx xx xx xx
-    var call_size = 5;
-    assert_eq(call_size, 1 + 4, "CALL = opcode(1) + rel32(4)");
+fn test_call_relocation(): i64 {
+    assert_eq(call_rel32(0x400014, 0x40001B), 2, "CALL rel32 forward");
+    assert_eq(call_rel32(0x400100, 0x400000), -261, "CALL rel32 backward");
+    assert_eq(CALL_SIZE, 1 + 4, "CALL = opcode(1) + rel32(4)");
     return 0;
 }
 
@@ -134,7 +117,7 @@ fn test_call_relocation() {
 # This creates a single code segment and a single data segment
 # that map to PT_LOAD entries in the ELF program headers.
 
-fn test_section_layout() {
+fn test_section_layout(): i64 {
     # Example: 3 object files
     #   a.o: .text(100), .data(20)
     #   b.o: .text(60),  .data(40)
@@ -179,7 +162,7 @@ fn test_section_layout() {
 #   2. Resolver finds real address, patches got[n]
 #   3. Subsequent calls: plt[n] -> got[n] -> real function (direct)
 
-fn test_got_plt_sizes() {
+fn test_got_plt_sizes(): i64 {
     # PLT entry size: 16 bytes on x86_64
     var plt_entry_size = 16;
     assert_eq(plt_entry_size, 16, "PLT entry = 16 bytes");
@@ -199,25 +182,27 @@ fn test_got_plt_sizes() {
     return 0;
 }
 
-fn test_lazy_binding_sequence() {
-    # Simulate lazy binding with a counter
-    var resolved = 0;
-    var got_entry = 0;  # 0 = unresolved (points to resolver)
-    var real_addr = 0x7FFFF7A00000;
+# One imported function: its GOT slot, and how often the resolver ran for it.
+struct Import { got; lookups; }
 
-    # First call: resolver patches GOT
-    if (got_entry == 0) {
-        got_entry = real_addr;
-        resolved = resolved + 1;
-    }
-    assert_eq(got_entry, real_addr, "GOT patched after first call");
-    assert_eq(resolved, 1, "resolver called once");
+const REAL_ADDR = 0x7FFFF7A00000;    # what the resolver finds in the shared library
 
-    # Second call: GOT already has real address (fast path)
-    if (got_entry == 0) {
-        resolved = resolved + 1;
+# A call through the PLT stub: the resolver runs only while the slot is unpatched.
+fn plt_call(f: *Import): i64 {
+    if (f.got == 0) {
+        f.lookups += 1;
+        f.got = REAL_ADDR;
     }
-    assert_eq(resolved, 1, "resolver NOT called again");
+    return f.got;
+}
+
+fn test_lazy_binding_sequence(): i64 {
+    var printf_import = Import { 0, 0 };
+    plt_call(&printf_import);
+    assert_eq(printf_import.got, REAL_ADDR, "GOT patched after first call");
+    assert_eq(printf_import.lookups, 1, "resolver called once");
+    plt_call(&printf_import);
+    assert_eq(printf_import.lookups, 1, "resolver NOT called again");
     return 0;
 }
 
@@ -238,7 +223,7 @@ fn test_lazy_binding_sequence() {
 #   - LD_PRELOAD for symbol interposition
 #   - .so can be updated without recompiling
 
-fn test_static_vs_dynamic() {
+fn test_static_vs_dynamic(): i64 {
     # Static linking: CALL uses direct rel32
     # call target = call_addr + 5 + rel32
     var direct_call_overhead = 0;  # no indirection
@@ -270,32 +255,73 @@ fn test_static_vs_dynamic() {
 #   4. Undefined in one object, defined in another → resolved
 #   5. Undefined everywhere → linker error (undefined reference)
 
-fn test_resolution_rules() {
-    # Rule 1: strong + strong = error
-    # Two .o files both define "main" → ld: multiple definition of 'main'
+# Every symbol of the objects, in the order the linker reads them.
+struct SymTab { syms: Symbol[5]; }
 
-    # Rule 2: strong + weak = strong wins
-    # (glibc's malloc is NOT weak — it is a strong alias of __libc_malloc.
+enum LinkError { ERR_UNDEFINED = 1; ERR_DUPLICATE; }
+
+# The address that name resolves to among n symbols of all the objects.
+fn resolve(syms: *Symbol, n, name: cstring): Result {
+    var strong = 0;
+    var weak = 0;
+    for i in 0..n {
+        var sym: *Symbol = syms + i;
+        if (sym.addr == 0 || !streq(sym.name, name)) { continue; }
+        if (sym.bind == STB_WEAK) {
+            if (weak == 0) { weak = sym.addr; }
+        } else {
+            if (strong != 0) { return Err(ERR_DUPLICATE); }
+            strong = sym.addr;
+        }
+    }
+    if (strong != 0) { return Ok(strong); }
+    if (weak != 0) { return Ok(weak); }
+    return Err(ERR_UNDEFINED);
+}
+
+# Do the first n symbols read hold a reference to name with no definition yet?
+fn is_wanted(syms: *Symbol, n, name: cstring): bool {
+    var tag, addr = resolve(syms, n, name);
+    if (tag == Ok) { return false; }
+    for i in 0..n {
+        var sym: *Symbol = syms + i;
+        if (streq(sym.name, name)) { return true; }
+    }
+    return false;
+}
+
+fn test_resolution_rules(): i64 {
+    var table = SymTab {
+        "hook", STB_WEAK, 0x401000,             # a library's default
+        "hook", STB_GLOBAL, 0x402000,           # the program's own
+        "add_numbers", STB_GLOBAL, 0,           # main.o only refers to it
+        "add_numbers", STB_GLOBAL, 0x403000,    # math.o defines it
+        "hook", STB_GLOBAL, 0x404000            # a second strong one, for rule 1
+    };
+    var syms: *Symbol = &table;
+
+    # Rule 1.
+    var dup_tag, dup = resolve(syms, 5, "hook");
+    assert(dup_tag == Err && dup == ERR_DUPLICATE, "two strong definitions are an error");
+
+    # Rule 2. (glibc's malloc is NOT weak — it is a strong alias of __libc_malloc.
     # A user malloc still wins: statically, the archive member holding libc's
     # malloc is never pulled in; dynamically, the executable is searched
-    # before libc.so. A weak/strong pair is e.g. a library's weak default
-    # hook overridden by the program's strong definition.)
-    var strong_wins = 1;
-    assert_eq(strong_wins, 1, "strong overrides weak");
+    # before libc.so.)
+    var hook_tag, hook = resolve(syms, 4, "hook");
+    assert(hook_tag == Ok && hook == 0x402000, "strong overrides weak");
 
-    # Rule 4: cross-reference resolution
-    # main.o: calls add_numbers (undefined)
-    # math.o: defines add_numbers
-    # Linker matches the reference to the definition
-    var ref_resolved = 1;
-    assert_eq(ref_resolved, 1, "cross-object resolution");
+    # Rule 4.
+    var add_tag, add = resolve(syms, 4, "add_numbers");
+    assert(add_tag == Ok && add == 0x403000, "cross-object resolution");
 
-    # Archives (.a files) are different:
-    # Only pull in .o members that resolve an existing undefined symbol
-    # Order matters: ld math.a main.o may fail if math.a is scanned first
-    # This is why -l flags go AFTER the .o files on the command line
-    var archive_order_matters = 1;
-    assert_eq(archive_order_matters, 1, "archive scan order matters");
+    # Archives (.a files) are different: a member is linked only if something
+    # already read needs it. So `ld math.a main.o` may fail, for math.a is
+    # scanned before main.o asks for add_numbers. This is why -l flags go
+    # AFTER the .o files on the command line.
+    var before_main = is_wanted(syms, 2, "add_numbers");
+    var after_main = is_wanted(syms, 3, "add_numbers");
+    assert(after_main && !before_main, "archive scan order matters");
     return 0;
 }
 
@@ -306,32 +332,35 @@ fn test_resolution_rules() {
 # static ELF directly:
 #   - Single compilation unit: every `include`d file is part of it (so a
 #     multi-file program needs no linking step)
-#   - Two-pass assembly: pass 1 computes offsets, pass 2 emits bytes
+#   - Two passes over the source: pass 1 registers every declaration, so a
+#     fn may call one defined below it; pass 2 emits the code
 #   - Forward references resolved by backpatching jump offsets
-# It can also emit relocatable objects for `ld` (`shared;` object mode)
-# and position-independent ET_DYN executables (`--pie`), which go through
-# exactly the relocations described above.
+# A source that begins with `object;` becomes a relocatable .o for `ld`
+# instead, whose calls to outside functions are the R_X86_64_PC32
+# relocations above; `shared;` makes a .so. `cyrius build --pie` makes an
+# ET_DYN executable that needs no relocations at all.
 
-fn test_cycc_model() {
-    # cycc uses backpatching for forward jumps:
-    # Pass 1: emit placeholder, record patch location
-    # Pass 2: compute target offset, overwrite placeholder
-    var uses_backpatch = 1;
-    assert_eq(uses_backpatch, 1, "cycc uses backpatching");
+fn test_cycc_model(): i64 {
+    # A forward jump: emit a placeholder and note where it is, then write the
+    # offset over it once the target is known.
+    var code: u8[16];
+    code[0] = 0xE9;                         # jmp rel32
+    store32(&code + 1, 0);
+    var target = 12;                        # the body in between is 7 bytes
+    store32(&code + 1, target - 5);
+    assert(load32(&code + 1) == 7, "cycc uses backpatching");
 
     # No separate .o files (default mode) means no symbol resolution phase
-    # Every function is visible to every other function
     var needs_linker = 0;
     assert_eq(needs_linker, 0, "default cycc build has no linking step");
 
-    # Two-pass assembly: first pass for sizes, second for bytes
-    # This is exactly what a linker does, just within one file
+    # A linker does the same: collect every symbol first, then patch.
     var num_passes = 2;
     assert_eq(num_passes, 2, "two-pass assembly");
     return 0;
 }
 
-fn main() {
+fn main(): i64 {
     alloc_init();
     test_symbol_binding();
     test_relocation_formulas();
@@ -344,5 +373,6 @@ fn main() {
     test_cycc_model();
     return assert_summary();
 }
+
 var exit_code = main();
-syscall(60, exit_code);
+sys_exit_group(exit_code);

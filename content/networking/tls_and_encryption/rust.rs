@@ -118,8 +118,9 @@ fn main() {
     let srv = [TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384];
     let cli = [TLS_AES_128_GCM_SHA256, TLS_CHACHA20_POLY1305_SHA256];
     assert_eq!(pick_cipher(&srv, &cli), TLS_AES_128_GCM_SHA256);
-    let srv_legacy = [TLS_RSA_AES_128_CBC_SHA];
-    assert_eq!(pick_cipher(&srv_legacy, &cli), 0);
+    // Both sides have it, and it is refused all the same
+    let legacy = [TLS_RSA_AES_128_CBC_SHA];
+    assert_eq!(pick_cipher(&legacy, &legacy), 0);
 
     // Cert chain
     let leaf = Cert { subject: 100, issuer: 200 };

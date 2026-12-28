@@ -81,7 +81,10 @@
 # an include brings (args, fs on Windows, syscalls, io); READ WHAT A LIBRARY CALL ANSWERS (`mat_print`, `key_version_new`).
 # At 6.8.5: a dependency's file name in lib/; what a test meets under `CYRIUS_POISON` (D1); the asm rule (a `#naked` fn
 # holds no `var`: D1, a4); A GENERIC NOTHING CALLS IS CHECKED (what is wrong only at an i64: D1).
-# 3 entries.
+# At 6.8.5, 2026-12-28, by running each shape: the test-exit rule was wrong (`return assert_summary();` from `fn main` is
+# right, and the return value counts failures, never passes), `assert` wants exactly 1, `test_group` resets nothing.
+# +1 entry current_idioms, from the rewrite of vidya's 80 Cyrius examples.
+# 4 entries.
 
 [[entries]]
 name = "cyrius_for_agents"
@@ -134,29 +137,28 @@ THE THREE CORRECT SHAPES:
 Detail + measurements: field_notes/language/semantics_runtime.cyml
 `fn_main_is_not_the_entry_point`.
 
-== `.tcyr` TESTS NEED EXPLICIT EXIT ==
+== A TEST'S FAILURE COUNT MUST REACH THE EXIT STATUS ==
 
-`assert_summary()` returns the FAILURE count, not 0/non-0
-status. Tests must explicitly use it as the exit code:
+`assert_summary()` prints the line and RETURNS the number of
+failures. It ends nothing, so the program still has to exit
+with it. Measured at 6.8.5, each with one failing row:
 
-    # WRONG — exit code is the failure count, but the CI
-    # runner does `if [ "$ec" -ne 0 ]; then FAIL; fi`,
-    # so a passing test (assert_summary returns the pass
-    # count) is reported as FAIL by CI:
-    assert_summary();
+    assert_summary();                    # top level, no main: exit 0, a FALSE PASS
+    fn main(): i64 { .. return assert_summary(); }     # exit 1: right (shape (b) above)
+    var r = main();                      # after that main, and no exit: main runs
+                                         # TWICE, "2 failed", exit 2
 
-    # ALSO WRONG — same problem from a different angle:
-    return assert_summary();
+    var r = main();                      # RIGHT: the shape `cyrius init` writes
+    if (r > 0) { r = 1; }
+    sys_exit_group(r);
 
-    # RIGHT — exit 0 on full pass, non-zero on failure:
-    var r = assert_summary();
-    syscall(60, r);
-
-Two refinements the scaffold template picked up at v6.5.6:
-CLAMP the count (`if (r > 0) { r = 1; }`) because a wait
-status is 8 bits, so exactly 256 failures exits 0 and scores
-PASS; and exit through `sys_exit_group(r)` if the program
-ever spawns a thread (see the next rule).
+CLAMP the count: an exit status is 8 bits, so exactly 256
+failures exits 0 and scores PASS (measured: "0 passed, 256
+failed", exit 0). `assert(cond, ..)` passes only when cond
+is exactly 1: assert a comparison or a bool, not a count or
+a pointer (`assert(2, ..)` fails). (Corrected 2026-12-28:
+this rule said that assert_summary returns the pass count,
+and called the second shape wrong.)
 
 == `sys_exit` ENDS ONE THREAD, NOT THE PROCESS ==
 
@@ -770,6 +772,78 @@ When a slot is harder than expected, surface findings and
 ask — don't unilaterally shrink scope.
 
 [[entries]]
+name = "current_idioms"
+description = "Write Cyrius as it is now (6.8.5): the current form beside the old one, and the traps of each. Older code, and advice written for it, uses the left column."
+category = "cyrius"
+---
+Much Cyrius in circulation was written when the language had
+little but i64 words and raw memory. It still compiles, so
+nothing tells you to stop copying it. Vidya's 80 examples
+(`content/<group>/<topic>/cyrius.cyr`) were rewritten to these
+forms on 2026-12-28; every line below was built and run at
+6.8.5.
+
+== OLD FORM -> CURRENT FORM ==
+
+    var LIMIT = 64;                      const LIMIT = 64;            # no storage; sizes arrays, labels cases
+    0 - 1        x = x + 1               -1        x += 1             # every OP=, on fields and elements too
+    var a[32]; store64(&a + i*8, v)      var a: i64[4];  a[i] = v;
+    load64(n + 8)  (offset enums)        struct Node { leaf: bool; n; keys: i64[7]; next: *Node; }   n.keys[i]
+    three parallel arrays                var recs: Record[N];  and a fn that gives a *Record:
+                                         fn rec(i): *Record { var r: *Record = &recs; return r + i; }
+    f64_add(f64_mul(a, b), c)            a * b + c      with  a: f64
+    if (a) { if (b) { .. } }             if (a && b) { .. }
+    a `found` flag                       break, or return from a fn
+    var i = 0; while (i < n) { .. }      for i in 0..n { .. }
+    while (1 == 1) { .. }                loop { .. }
+    fn ok(x) { .. return 1; }            fn ok(x): bool { return x > 0 && x < 9; }
+    var s = 0; if (c) { s = 1; }         var s = if (c) { 1 } else { 0 };
+    if (k == A) .. elif (k == B) ..      match k { A => { .. } B => { .. } }      # warns when a variant is missing
+    a tag word and untyped payloads      enum E: union { Move(Pt); Quit(); }      match e { Move(p) => { p.x += 1; } .. }
+    return -1 for "failed"               : Result, Ok(v) / Err(e), and f(x)? to pass an error up
+    cleanup before each return           defer { file_close(fd); }  beside the open
+    T_f(&x, 2)                           impl T { fn f(self: *T, n): i64 { .. } }     x.f(2)
+    a pointer and a length               var s: [u8] = &buf;    s.len, and s[i] is checked
+    syscall(87, path)                    sys_unlink(path)       # by name, and right on every target
+    syscall(60, r)                       sys_exit_group(r)      # ends every thread
+
+Leave raw loads and stores where the bytes are the subject:
+a file header, a packet, an allocator's own free list.
+
+== WHAT TRIPS YOU ON THE WAY ==
+
+- A FLOAT `var` NEEDS ITS TYPE. `var x = 3.0;` is an untyped
+  word holding the float's bits, and `x * 2.0` is then integer
+  arithmetic: wrong, under a warning. So for an operator
+  expression, a negation, an if-expression and an `f64_*`
+  builtin. Write `var x: f64 = 3.0;`. A plain copy of a float
+  and a call of a fn declared `: f64` are typed by themselves.
+- A `*T` FROM A CALL NEEDS ITS TYPE TOO: `var r: *Record =
+  rec(3);`. With `var r = rec(3);` there is no `r.ttl`. (A fn
+  that returns the STRUCT types its variable.)
+- MEMORY FROM `alloc` GOES INTO A STRUCT-TYPED NAME: `var n:
+  Node = alloc(sizeof(Node));`, a handle. `var n: *Node =
+  alloc(..)` warns. `alloc` memory is not cleared.
+- AN ELEMENT OF A STRUCT ARRAY HAS NO SUBSCRIPT: `recs[i].ttl`
+  and `s.pts[i].x` are refused. Go through a `*T`.
+- `(p + 2).f = v` IS REFUSED, reading it is not. Name it first.
+- A STRUCT LITERAL ONLY INITIALISES: not in `return S { .. };`,
+  nor as an argument.
+- `/` AND `>>>` ROUND APART below zero: -7 / 2 is -3 and -7 >>>
+  1 is -4. `>>` fills with zeros: never on a signed value.
+- `+ - * /` can be defined for a struct (`fn V_add(a: V, b: V):
+  V`). `==`, `<`, `%` and the bitwise operators cannot.
+- A `: stack` enum's or a plain enum's name is no return type:
+  write `: i64`. `Result` and `Option` are, without `<..>`.
+- `cyrius build --bounds` checks every subscript against the
+  array's length. It cannot see `store64(&a + i * 8, v)`. An
+  example wrote 4 values into a 3-slot array that way for
+  months; as `a[3] = v` the compiler warned at once.
+- A `case` DOES NOT FALL THROUGH, and nothing says so: in `case
+  1: case 2: return 5;` the first label has an empty body, so 1
+  leaves the switch. Give each value its own body.
+
+[[entries]]
 name = "tcyr_test_conventions"
 description = "How to write a `.tcyr` test that passes both local check.sh and CI without surprises."
 category = "cyrius"
@@ -811,28 +885,25 @@ explicit exit syscall using the assert-summary return value.
 
 == WHY `var r = assert_summary(); syscall(60, r);` ==
 
-`assert_summary()` returns the COUNT of failures (NOT a
-0/1 boolean). Without an explicit exit syscall:
-- Local `check.sh` greps the "X passed, Y failed" line
-  and PASSES if Y == 0 — even if the binary exits with
-  the pass count as its exit code.
-- CI uses `if [ "$ec" -ne 0 ]; then FAIL; fi` PLUS the
-  passed/failed grep. CI's exit-code check trips first
-  → the test reports FAIL at CI even when local says PASS.
-
-The explicit `syscall(60, r)` aligns both runners: r==0
-on full pass, r>0 on any failure, exit code matches.
+`assert_summary()` returns the COUNT of failures and exits
+nothing. Leave the exit out of a file with no `fn main` and
+the program ends with status 0 whatever failed: a runner that
+reads the status passes it, and only one that also reads the
+"X passed, Y failed" line sees the failure. (With a `fn main`,
+`return assert_summary();` from it does the same job: see
+`cyrius_for_agents`.) Clamp a large suite's count to 1: 256
+failures would be status 0.
 
 == TEST GROUPING ==
 
-`test_group("name")` prints a banner header and resets the
-in-group counters. The summary aggregates across all groups.
-Use one group per logical area; the assertion message is
-the per-case description.
+`test_group("name")` prints a banner line and does nothing
+else: the counters run on, and the one summary covers every
+group. Use one group per logical area; the assertion message
+is the per-case description.
 
 == ASSERTION HELPERS (lib/assert.cyr) ==
 
-    assert(expr, "message")           # expr must be non-zero
+    assert(expr, "message")           # expr must be exactly 1: a comparison or a bool
     assert_eq(actual, expected, "msg") # actual == expected
     assert_neq(actual, ne_val, "msg")  # actual != ne_val
     assert_summary()                   # returns failure count

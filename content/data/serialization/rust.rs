@@ -113,9 +113,9 @@ fn main() {
     let trunc = vec![100u8, b'B', b'C', b'D', b'E', b'F'];
     assert!(decode_frame(&trunc, MAX_MSG_SIZE).is_none());
 
-    // Oversize length rejected
+    // Oversize length rejected: a complete frame, so only its length is wrong
     let mut over = Vec::new();
-    encode_varint(9999, &mut over);
+    encode_frame(&[0u8; 9999], &mut over);
     assert!(decode_frame(&over, MAX_MSG_SIZE).is_none());
 
     println!("serialization: 21/21 ok");

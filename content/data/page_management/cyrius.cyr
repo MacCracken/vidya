@@ -9,84 +9,97 @@ include "lib/fmt.cyr"
 include "lib/io.cyr"
 include "lib/assert.cyr"
 
-enum PG { PAGE_SZ = 4096; MAGIC = 0x50415452; }
-enum HD { H_MAGIC = 0; H_PGCOUNT = 8; H_FREEHEAD = 16; }
+const PAGE_SZ = 4096;
+const MAGIC = 0x50415452;
+const SEEK_SET = 0;
 
-fn hdr_init(buf) {
-    memset(buf, 0, PAGE_SZ);
-    store32(buf, MAGIC);
-    store64(buf + H_PGCOUNT, 1);
+# The start of the file's first page. The rest of that page is reserved.
+struct Header { magic; pgcount; freehead; }
+
+# The start of a freed page. The free list is threaded through the pages
+# themselves, so it costs no space: next is a page number, 0 ends the list.
+struct FreePage { reserved; next; }
+
+fn hdr_init(h: *Header): i64 {
+    memset(h, 0, PAGE_SZ);
+    h.magic = MAGIC;
+    h.pgcount = 1;      # page 0 is never handed out, so 0 can mean "no page"
+    return 0;
 }
 
-fn hdr_verify(buf) {
-    return load32(buf) == MAGIC;
-}
+fn hdr_verify(h: *Header): bool { return h.magic == MAGIC; }
 
-fn page_offset(num) { return PAGE_SZ + num * PAGE_SZ; }
+# Page n sits after the header page
+fn page_offset(num): i64 { return PAGE_SZ + num * PAGE_SZ; }
 
 # Both return the byte count (PAGE_SZ on success) or a negative errno.
-fn page_read(fd, num, buf) {
-    var off = syscall(SYS_LSEEK, fd, page_offset(num), 0);
+fn page_read(fd, num, buf): i64 {
+    var off = xlseek(fd, page_offset(num), SEEK_SET);
     if (off < 0) { return off; }
-    return syscall(SYS_READ, fd, buf, PAGE_SZ);
+    return file_read(fd, buf, PAGE_SZ);
 }
 
-fn page_write(fd, num, buf) {
-    var off = syscall(SYS_LSEEK, fd, page_offset(num), 0);
+fn page_write(fd, num, buf): i64 {
+    var off = xlseek(fd, page_offset(num), SEEK_SET);
     if (off < 0) { return off; }
-    return syscall(SYS_WRITE, fd, buf, PAGE_SZ);
+    return file_write(fd, buf, PAGE_SZ);
 }
 
-fn page_alloc(fd, hdr) {
-    var fh = load64(hdr + H_FREEHEAD);
-    if (fh != 0) {
-        var buf = fl_alloc(PAGE_SZ);
-        page_read(fd, fh, buf);
-        store64(hdr + H_FREEHEAD, load64(buf + 8));
-        fl_free(buf);
-        return fh;
+# Take the free list's first page, or grow the file by one zeroed page.
+# Returns the page number, or 0 if the disk refused: the header is changed
+# only after the I/O worked, so a failure leaves the free list as it was.
+fn page_alloc(fd, h: *Header): i64 {
+    var p: FreePage = fl_calloc(PAGE_SZ);
+    defer { fl_free(p); }
+
+    if (h.freehead != 0) {
+        var num = h.freehead;
+        if (page_read(fd, num, p) != PAGE_SZ) { return 0; }
+        h.freehead = p.next;
+        return num;
     }
-    var num = load64(hdr + H_PGCOUNT);
-    store64(hdr + H_PGCOUNT, num + 1);
-    var buf = fl_alloc(PAGE_SZ);
-    memset(buf, 0, PAGE_SZ);
-    page_write(fd, num, buf);
-    fl_free(buf);
+
+    var num = h.pgcount;
+    if (page_write(fd, num, p) != PAGE_SZ) { return 0; }
+    h.pgcount += 1;
     return num;
 }
 
-fn page_free(fd, hdr, num) {
-    var buf = fl_alloc(PAGE_SZ);
-    memset(buf, 0, PAGE_SZ);
-    store64(buf + 8, load64(hdr + H_FREEHEAD));
-    page_write(fd, num, buf);
-    store64(hdr + H_FREEHEAD, num);
-    fl_free(buf);
+# Push the page on the free list. Returns false if the disk refused.
+fn page_free(fd, h: *Header, num): bool {
+    var p: FreePage = fl_calloc(PAGE_SZ);
+    defer { fl_free(p); }
+
+    p.next = h.freehead;
+    if (page_write(fd, num, p) != PAGE_SZ) { return false; }
+    h.freehead = num;
+    return true;
 }
 
-fn main() {
+fn main(): i64 {
     alloc_init();
     fl_init();
 
-    var path = "/tmp/vidya_page_test.bin";
-    syscall(SYS_UNLINK, path);
+    # test_scratch adds the pid, so two runs at once use two files
+    var path = test_scratch("/tmp/vidya_page_test.bin");
 
-    # Create file with header
-    # 194 = O_RDWR | O_CREAT | O_EXCL, mode 0644. Every fallible call below is
-    # checked: a failed open would make every later read/write act on -errno.
-    var fd = syscall(SYS_OPEN, path, 194, 420);
+    # Create file with header. Every fallible call below is checked: a
+    # failed open would make every later read/write act on -errno.
+    var fd = file_open(path, O_RDWR | O_CREAT | O_EXCL, 0o644);
     if (fd < 0) { return 1; }
-    var hdr = fl_alloc(PAGE_SZ);
-    if (hdr == 0) { syscall(SYS_CLOSE, fd); return 1; }
+    defer { file_close(fd); xunlink(path); }
+
+    var hdr: Header = fl_alloc(PAGE_SZ);
+    if (hdr == 0) { return 1; }
+    defer { fl_free(hdr); }
     hdr_init(hdr);
 
     test_group("page management");
 
-    syscall(SYS_LSEEK, fd, 0, 0);
-    assert_eq(syscall(SYS_WRITE, fd, hdr, PAGE_SZ), PAGE_SZ, "header page written");
+    assert_eq(file_write(fd, hdr, PAGE_SZ), PAGE_SZ, "header page written");
 
     assert(hdr_verify(hdr), "magic ok");
-    assert_eq(load64(hdr + H_PGCOUNT), 1, "pgcount starts at 1");
+    assert_eq(hdr.pgcount, 1, "pgcount starts at 1");
 
     # Alloc pages
     var p1 = page_alloc(fd, hdr);
@@ -95,26 +108,21 @@ fn main() {
     assert_eq(p2, 2, "second alloc = 2");
 
     # Write and read back
-    var buf = fl_alloc(PAGE_SZ);
-    memset(buf, 0, PAGE_SZ);
-    store64(buf, 42);
-    assert_eq(page_write(fd, p1, buf), PAGE_SZ, "page write");
-    memset(buf, 0, PAGE_SZ);
-    assert_eq(page_read(fd, p1, buf), PAGE_SZ, "page read");
-    assert_eq(load64(buf), 42, "read back 42");
+    var buf: i64[PAGE_SZ / sizeof(i64)];
+    memset(&buf, 0, PAGE_SZ);
+    buf[0] = 42;
+    assert_eq(page_write(fd, p1, &buf), PAGE_SZ, "page write");
+    memset(&buf, 0, PAGE_SZ);
+    assert_eq(page_read(fd, p1, &buf), PAGE_SZ, "page read");
+    assert_eq(buf[0], 42, "read back 42");
 
     # Free and reuse
     page_free(fd, hdr, p2);
     var p3 = page_alloc(fd, hdr);
     assert_eq(p3, 2, "reused freed page");
 
-    fl_free(buf);
-    fl_free(hdr);
-    syscall(SYS_CLOSE, fd);
-    syscall(SYS_UNLINK, path);
-
     return assert_summary();
 }
 
-var r = main();
-syscall(SYS_EXIT, r);
+var exit_code = main();
+sys_exit_group(exit_code);

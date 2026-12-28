@@ -1,18 +1,14 @@
 # Vidya — Code Generation in Cyrius
 #
-# PATTERN-FOCUSED: documents the codegen patterns of Cyrius's bootstrap
-# compiler, cc2 (the ancestor of today's cycc). This is not a
-# reimplementation — it checks the constants, offsets and conventions of
-# that stack-machine baseline. The current compiler, cycc, adds opt-in
-# optimisation on top (the `#regalloc` fn attribute, and the CYRIUS_IR=3
-# IR path with constant folding and DCE), so its output can differ.
-#
-# Key patterns:
+# The codegen patterns of cc2, Cyrius's bootstrap compiler: a stack machine, the simplest correct
+# design. This checks its constants, offsets and conventions; it is not a reimplementation.
 #   - Stack frame layout: params at [rbp-8], [rbp-16], locals after
 #   - Expression evaluation: push/pop stack machine
 #   - Syscall ABI: args in rdi, rsi, rdx, r10, r8, r9
 #   - Function call ABI: args in rdi, rsi, rdx, rcx, r8, r9
 #   - Division: cqo + idiv (never xor rdx,rdx + idiv)
+# Today's cycc still evaluates expressions this way, but keeps a fn's busiest locals in rbx and
+# r12-r15, so its params start at [rbp-48], below those save slots (a fn with asm keeps cc2's layout).
 
 include "lib/string.cyr"
 include "lib/fmt.cyr"
@@ -34,25 +30,24 @@ include "lib/syscalls.cyr"
 #   [rsp]     = bottom of frame (16-byte aligned)
 
 # Slot of register-passed param i (0-based): [rbp - (i + 1) * 8].
-fn param_offset(i) { return 0 - (i + 1) * 8; }
+fn param_offset(i): i64 { return -8 * (i + 1); }
 # Stack-passed arg n (1-based, n >= 7): above the saved rbp (8) and the
 # return address (8), one slot per arg.
-fn stack_arg_offset(n) { return 16 + (n - 7) * 8; }
+fn stack_arg_offset(n): i64 { return 16 + (n - 7) * 8; }
 
-fn test_frame_offsets() {
-    assert_eq(param_offset(0), 0 - 8, "param 0 at [rbp-8]");
-    assert_eq(param_offset(1), 0 - 16, "param 1 at [rbp-16]");
-    assert_eq(param_offset(2), 0 - 24, "param 2 at [rbp-24]");
+fn test_frame_offsets(): i64 {
+    assert_eq(param_offset(0), -8, "param 0 at [rbp-8]");
+    assert_eq(param_offset(1), -16, "param 1 at [rbp-16]");
+    assert_eq(param_offset(2), -24, "param 2 at [rbp-24]");
     assert_eq(stack_arg_offset(7), 16, "arg 7 at [rbp+16]");
     assert_eq(stack_arg_offset(8), 24, "arg 8 at [rbp+24]");
     return 0;
 }
 
 # Frame size for n 8-byte locals, rounded up to 16 (System V AMD64).
-# Same as (n * 8 + 15) & ~15.
-fn frame_size(n) { return ((n * 8 + 15) / 16) * 16; }
+fn frame_size(n): i64 { return (n * 8 + 15) & ~15; }
 
-fn test_frame_alignment() {
+fn test_frame_alignment(): i64 {
     # Frame size must be 16-byte aligned (System V AMD64 ABI)
     # RSP must be 16-byte aligned before any CALL instruction
 
@@ -73,7 +68,7 @@ fn test_frame_alignment() {
 #   3. This is the simplest correct pattern (no register allocation:
 #      every intermediate goes through rax and the stack)
 
-fn test_stack_machine_pattern() {
+fn test_stack_machine_pattern(): i64 {
     # Simulating stack depth for expression: (2 + 3) * 4
     # Step 1: eval 2 -> rax=2 (depth 0)
     # Step 2: push rax (depth 1)
@@ -105,7 +100,7 @@ fn test_stack_machine_pattern() {
 #   - Two-pass assembly (pass 1 computes offsets, pass 2 emits bytes)
 #   - Jump offset calculation (target - (current + instruction_size))
 
-fn test_instruction_sizes() {
+fn test_instruction_sizes(): i64 {
     # MOV r64, imm64 = 10 bytes (REX.W + opcode + 8-byte immediate)
     var mov_imm64 = 10;
 
@@ -115,8 +110,9 @@ fn test_instruction_sizes() {
     # POP r64 = 1 byte
     var pop_r64 = 1;
 
-    # ADD r64, r64 = 3 bytes (REX.W + opcode + ModR/M)
+    # ADD r64, r64 = 3 bytes (REX.W + opcode + ModR/M), and so is MOV r64, r64
     var add_r64 = 3;
+    var mov_r64 = 3;
 
     # IMUL r64, r64 = 4 bytes (REX.W + 0F AF + ModR/M)
     var imul_r64 = 4;
@@ -134,7 +130,7 @@ fn test_instruction_sizes() {
 
     # A division: mov + push + mov + mov + pop + cqo + idiv
     # = 10 + 1 + 10 + 3 + 1 + 2 + 3 = 30 bytes
-    var div_expr_size = mov_imm64 + push_r64 + mov_imm64 + add_r64 + pop_r64 + cqo + idiv_r64;
+    var div_expr_size = mov_imm64 + push_r64 + mov_imm64 + mov_r64 + pop_r64 + cqo + idiv_r64;
     assert_eq(div_expr_size, 30, "div expression size");
     return 0;
 }
@@ -147,7 +143,7 @@ fn test_instruction_sizes() {
 #                 (r10 instead of rcx — SYSCALL clobbers rcx)
 # Return value: rax (both conventions)
 
-fn test_syscall_abi() {
+fn test_syscall_abi(): i64 {
     # Syscall numbers (Linux x86_64) — checked against lib/syscalls.cyr's
     # own table, not against local copies of the same literals.
     assert_eq(SYS_READ, 0, "read syscall number");
@@ -173,30 +169,34 @@ fn test_syscall_abi() {
     return 0;
 }
 
-fn popcount(x) {
+# The hardware register numbers, in the order an instruction encodes them.
+enum Reg { RAX; RCX; RDX; RBX; RSP; RBP; RSI; RDI; R8; R9; R10; R11; R12; R13; R14; R15; }
+
+# A register set is a bitmask with bit r set for register r.
+fn popcount(x): i64 {
     var n = 0;
-    while (x != 0) { n = n + (x & 1); x = x >> 1; }
+    while (x != 0) { n += x & 1; x >>= 1; }
     return n;
 }
 
-fn test_function_call_abi() {
+fn test_function_call_abi(): i64 {
     # Function calls use the same pattern but rcx instead of r10
     # Args 1-6: rdi, rsi, rdx, rcx, r8, r9
     # Args 7+:  pushed to stack right-to-left
 
-    # As bitmasks over the hardware register numbers (rax=0 rcx=1 rdx=2
-    # rbx=3 rsp=4 rbp=5 rsi=6 rdi=7 r8..r15=8..15):
     # Caller-saved (clobbered by a call): rax rcx rdx rsi rdi r8-r11
-    var caller_saved = 1 | 2 | 4 | 64 | 128 | 256 | 512 | 1024 | 2048;
+    var caller_saved = (1 << RAX) | (1 << RCX) | (1 << RDX) | (1 << RSI) | (1 << RDI);
+    for (var r = R8; r <= R11; r += 1) { caller_saved |= 1 << r; }
     # Callee-saved (a function must preserve): rbx rbp r12-r15
-    var callee_saved = 8 | 32 | 4096 | 8192 | 16384 | 32768;
-    var rsp_bit = 16;
+    var callee_saved = (1 << RBX) | (1 << RBP);
+    for (var r = R12; r <= R15; r += 1) { callee_saved |= 1 << r; }
     assert_eq(popcount(caller_saved), 9, "9 caller-saved registers");
     assert_eq(popcount(callee_saved), 6, "6 callee-saved registers");
     assert_eq(caller_saved & callee_saved, 0, "no register is in both sets");
     # Together with rsp (the stack pointer, never allocatable) they
     # cover all 16 general-purpose registers exactly once.
-    assert_eq(caller_saved | callee_saved | rsp_bit, 65535, "sets + rsp = all 16 GPRs");
+    var all = caller_saved | callee_saved | (1 << RSP);
+    assert_eq(all, 65535, "sets + rsp = all 16 GPRs");
     return 0;
 }
 
@@ -211,7 +211,7 @@ fn test_function_call_abi() {
 #   xor rdx,rdx: divides 0x0000000000000000:0xFFFFFFFFFFFFFFF6 = huge positive / 3 = wrong
 #   cqo:         divides 0xFFFFFFFFFFFFFFFF:0xFFFFFFFFFFFFFFF6 = -10 / 3 = -3 (correct)
 
-fn test_division_correctness() {
+fn test_division_correctness(): i64 {
     # Positive division works with either method
     assert_eq(100 / 10, 10, "positive division");
     assert_eq(42 / 7, 6, "positive division 2");
@@ -219,9 +219,9 @@ fn test_division_correctness() {
     # Negative division: MUST use sign extension. The dividend goes
     # through a variable so a real idiv runs (`0 - 10 / 2` would parse as
     # 0 - (10 / 2) and never divide a negative number at all).
-    var neg = 0 - 10;
-    assert_eq(neg / 3, 0 - 3, "-10 / 3 == -3 (cqo sign-extends, truncates toward 0)");
-    assert_eq(neg % 3, 0 - 1, "-10 % 3 == -1 (remainder takes the dividend's sign)");
+    var neg = -10;
+    assert_eq(neg / 3, -3, "-10 / 3 == -3 (cqo sign-extends, truncates toward 0)");
+    assert_eq(neg % 3, -1, "-10 % 3 == -1 (remainder takes the dividend's sign)");
 
     # Size is not the reason to prefer CQO: CQO is 2 bytes (48 99), and the
     # usual zeroing idiom xor edx,edx is also 2 bytes (31 D2; it zero-
@@ -240,7 +240,7 @@ fn test_division_correctness() {
 # 'leave' = mov rsp, rbp; pop rbp (1 byte vs 4 bytes)
 # N is patched after parsing the function body (locals discovered during parse)
 
-fn test_prologue_epilogue() {
+fn test_prologue_epilogue(): i64 {
     # Prologue size: push rbp (1) + mov rbp,rsp (3) + sub rsp,imm32 (7) = 11
     var prologue_size = 1 + 3 + 7;
     assert_eq(prologue_size, 11, "prologue is 11 bytes");
@@ -260,7 +260,7 @@ fn test_prologue_epilogue() {
     return 0;
 }
 
-fn main() {
+fn main(): i64 {
     alloc_init();
     test_frame_offsets();
     test_frame_alignment();
@@ -272,5 +272,6 @@ fn main() {
     test_prologue_epilogue();
     return assert_summary();
 }
+
 var exit_code = main();
-syscall(60, exit_code);
+sys_exit_group(exit_code);

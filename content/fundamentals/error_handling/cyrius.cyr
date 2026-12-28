@@ -1,73 +1,112 @@
 # Error Handling — Cyrius reference (runnable)
-# Patterns: error codes, Result, Option, unwrap_or
+# Patterns: error codes, Result with a typed error, `?`, Option, unwrap_or
+# There is no try / catch: a fn that can fail says so in its return type.
 
 include "lib/string.cyr"
 include "lib/fmt.cyr"
 include "lib/alloc.cyr"
-include "lib/assert.cyr"
+include "lib/io.cyr"
 include "lib/tagged.cyr"
+include "lib/assert.cyr"
 
 # Error code pattern: an in-band sentinel (-1 here). Its weakness is the
 # point of the Result below: divide(-1, 1) is ALSO -1, so a caller cannot
 # tell a real quotient from the error. A sentinel only works when it lies
 # outside every valid result.
-fn divide(a, b) {
-    if (b == 0) { return 0 - 1; }
+fn divide(a, b): i64 {
+    if (b == 0) { return -1; }
     return a / b;
 }
 
-# Result pattern: since v6.6.0 Ok(v)/Err(e) are VALUES — a (tag, payload)
-# register pair, zero allocation. Bind both halves and pass both on:
-# is_ok(t), is_err_result(t), result_unwrap(t, v). `payload()` was deleted
-# at 6.6.0; there is no one-argument reader.
-fn safe_divide(a, b) {
-    if (b == 0) { return Err(1); }
+# Result pattern: Ok(v) or Err(e). Both halves come back in registers, a tag
+# and a payload, and nothing is allocated. Naming the errors in an enum tells
+# the caller which one it was.
+enum MathError { DivByZero = 1; NotExact; }
+
+fn safe_divide(a, b): Result {
+    if (b == 0) { return Err(DivByZero); }
     return Ok(a / b);
 }
 
-fn test_error_codes() {
+fn exact_divide(a, b): Result {
+    # `?` takes the value out of an Ok. An Err leaves this fn at once, as its result.
+    var q = safe_divide(a, b)?;
+    if (q * b != a) { return Err(NotExact); }
+    return Ok(q);
+}
+
+fn explain(e: MathError): cstring {
+    match e {
+        DivByZero => { return "division by zero"; }
+        NotExact => { return "not an exact division"; }
+    }
+    return "unknown error";
+}
+
+fn test_error_codes(): i64 {
     assert_eq(divide(10, 2), 5, "div ok");
-    assert_eq(divide(10, 0), 0 - 1, "div by zero");
+    assert_eq(divide(10, 0), -1, "div by zero");
     # The collision: a valid quotient and the error look identical.
-    assert_eq(divide(0 - 1, 1), divide(10, 0), "sentinel collides with -1 / 1");
+    assert_eq(divide(-1, 1), divide(10, 0), "sentinel collides with -1 / 1");
     return 0;
 }
 
-fn test_result() {
-    # A Result is a (tag, payload) PAIR since v6.6.0 — `var t, v = f();` is the
-    # only form that binds both. A single `var r = f();` (or `r = f();`) is a
-    # compile error at 6.7.18: "a `: stack` enum returns two values — bind
-    # both: `var tag, val = f();`".
+fn test_result(): i64 {
+    # Two values come back, so bind both. `var r = safe_divide(42, 2);` would
+    # lose the payload, and the compiler refuses it.
     var t1, v1 = safe_divide(42, 2);
-    assert(is_ok(t1) == 1, "result ok");
+    assert(is_ok(t1), "result ok");
     assert_eq(result_unwrap(t1, v1), 21, "unwrap ok");
 
     var t2, v2 = safe_divide(42, 0);
-    assert(is_err_result(t2) == 1, "result err");
+    assert(is_err_result(t2), "result err");
     assert_eq(result_unwrap_or(t2, v2, 99), 99, "unwrap_or");
     return 0;
 }
 
-fn test_option() {
-    # `Some(v)` carries a payload, so it binds as a PAIR. `None()` is nullary —
-    # tag only, no payload register — so a single `var` is correct there and is
-    # the one case where a lone binding is not a bug.
+fn test_propagation(): i64 {
+    var t1, v1 = exact_divide(42, 6);
+    assert(is_ok(t1), "? passes an Ok's value on");
+    assert_eq(v1, 7, "exact quotient");
+
+    var t2, e2 = exact_divide(42, 0);
+    assert(is_err_result(t2), "? returns the inner Err");
+    assert_streq(explain(e2), "division by zero", "with its reason intact");
+
+    var t3, e3 = exact_divide(42, 5);
+    assert(is_err_result(t3), "the fn's own Err");
+    assert_streq(explain(e3), "not an exact division", "has its own reason");
+    return 0;
+}
+
+# The stdlib does the same: fns ending in _r return a Result, here with an IoError.
+fn test_stdlib_errors(): i64 {
+    var t, e = file_open_r("/nonexistent/file", O_RDONLY, 0);
+    assert(is_err_result(t), "a missing file is an Err");
+    assert_eq(e, IoNotFound, "and says which error");
+    return 0;
+}
+
+fn test_option(): i64 {
+    # Some(v) is a pair like Ok(v). None() carries nothing, so one name binds it.
     var st, sv = Some(42);
     var nt = None();
-    assert(is_some(st) == 1, "is_some");
-    assert(is_none(nt) == 1, "is_none");
+    assert(is_some(st), "is_some");
+    assert(is_none(nt), "is_none");
     assert_eq(unwrap(st, sv), 42, "unwrap some");
     # None has no payload to pass, so any value does; unwrap_or returns the fallback.
     assert_eq(unwrap_or(nt, 0, 99), 99, "unwrap_or none");
     return 0;
 }
 
-fn main() {
-    alloc_init();
+fn main(): i64 {
     test_error_codes();
     test_result();
+    test_propagation();
+    test_stdlib_errors();
     test_option();
     return assert_summary();
 }
+
 var exit_code = main();
-syscall(60, exit_code);
+sys_exit_group(exit_code);

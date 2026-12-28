@@ -108,8 +108,9 @@ pub fn main() !void {
     const d3 = decode(tok[0..t3], BUF_CAP, &out) orelse return error.DecodeBomb;
     if (d3 != s3.len or !std.mem.eql(u8, out[0..d3], s3)) return error.BadRoundtrip3;
 
-    // 4. Bomb guard
-    const bomb = [_]u8{ 1, 200 };
+    // 4. Bomb guard. A literal comes first, so that the match's offset is
+    // valid and only its length is wrong.
+    const bomb = [_]u8{ 0, 'A', 1, 200 };
     if (decode(&bomb, 10, &out) != null) return error.BombNotCaught;
 
     // 4b. Offset reaching before the output start is rejected

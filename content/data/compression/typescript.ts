@@ -97,8 +97,9 @@ function main(): void {
   const t3 = encode(s3);
   eq(decode(t3, 512)!, s3, "Hello roundtrip");
 
-  // 4. Bomb guard
-  const bomb = new Uint8Array([1, 200]);
+  // 4. Bomb guard. A literal (0x41) comes first, so that the match's offset
+  // is valid and only its length is wrong.
+  const bomb = new Uint8Array([0, 0x41, 1, 200]);
   if (decode(bomb, 10) !== null) throw new Error("bomb guard rejects oversize");
 
   // 4b. Back-reference before the start of output

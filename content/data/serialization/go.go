@@ -128,7 +128,8 @@ func main() {
 	_, _, okTrunc := decodeFrame(trunc, MaxMsgSize)
 	check(!okTrunc, "trunc")
 
-	over := encodeVarint(9999)
+	// Complete, so only its length can be the reason.
+	over := encodeFrame(make([]byte, 9999))
 	_, _, okOver := decodeFrame(over, MaxMsgSize)
 	check(!okOver, "oversize")
 

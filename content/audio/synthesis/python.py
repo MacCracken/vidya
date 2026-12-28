@@ -244,6 +244,7 @@ def test_voice_silent_when_idle():
     e = Adsr()
     e.set_params(4, 4, 16384, 4)
     v = Voice(WAVE_SINE, 8192, e)
+    v.phase = 16384     # the sine's peak: at phase 0 the sample is 0 anyway
     check(v.step() == 0, "voice silent when env idle")
 
 

@@ -166,7 +166,9 @@ func main() {
 	srv := []uint16{TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384}
 	cli := []uint16{TLS_AES_128_GCM_SHA256, TLS_CHACHA20_POLY1305_SHA256}
 	check(pickCipher(srv, cli) == TLS_AES_128_GCM_SHA256, "pick")
-	check(pickCipher([]uint16{TLS_RSA_AES_128_CBC_SHA}, cli) == 0, "legacy")
+	// Both sides have it, and it is refused all the same.
+	legacy := []uint16{TLS_RSA_AES_128_CBC_SHA}
+	check(pickCipher(legacy, legacy) == 0, "legacy")
 
 	leaf := Cert{100, 200}
 	inter := Cert{200, 300}

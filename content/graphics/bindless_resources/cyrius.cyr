@@ -1,112 +1,96 @@
 # Vidya — Bindless Resources — Cyrius reference (runnable)
 #
-# In-memory descriptor table — the "one global table per frame" pattern
-# from concept.toml's first BP. Each table slot stores a u64 descriptor
-# (an opaque resource handle, e.g. a GPU virtual address). Slot 0 is
-# reserved as the null sentinel (matching the page_management gotcha).
-# Free list is a stack — freed slot stores the next-freed slot ID; head
-# in a global. O(1) alloc / O(1) free with no external data structure.
+# One global descriptor table, indexed by handle. A slot holds a descriptor (an opaque
+# 64-bit resource address), its generation and, while free, the index of the next free
+# slot: the free list lives in the table, so alloc and free are O(1) with no other
+# storage. Slot 0 is never handed out, so 0 can mean "no slot".
 #
-# A handle is (generation << 8) | slot, never the raw slot index. Freeing
-# a slot bumps its generation, so a handle kept after free_handle no longer
-# matches and is rejected instead of silently reading whatever descriptor
-# reuses the slot (concept.toml: "an invalid handle detects the generation
-# mismatch rather than reading a freed slot"). A double free is rejected
+# A handle is (generation << 8) | slot, never the raw slot index. Freeing a slot bumps
+# its generation, so a handle kept too long no longer matches and is rejected, instead
+# of silently reading whatever descriptor reuses the slot. A double free is rejected
 # the same way, so the free list can never point at itself.
-#
-# Tests:
-#   1. Sequential alloc returns increasing slots (1, 2, 3, ...).
-#   2. Slot 0 is never returned (null-sentinel reserved).
-#   3. Lookup returns the descriptor written at allocation time.
-#   4. Update (rebind) replaces the descriptor without changing the handle.
-#   5. Free + alloc reuses the slot (free list LIFO) under a NEW handle;
-#      the stale handle reads 0, cannot update, and cannot be freed twice.
-#   6. Capacity exhaustion returns 0 (the null sentinel = "no slot").
 
-include "lib/string.cyr"
-include "lib/fmt.cyr"
-include "lib/alloc.cyr"
 include "lib/assert.cyr"
 
-var TABLE_CAP = 64;
-var SLOT_BYTES = 8;             # one i64 per descriptor
+const TABLE_CAP = 64;
+const SLOT_BITS = 8;
+const SLOT_MASK = 0xFF;
 
-# Descriptor table: TABLE_CAP i64 slots (64 * 8 = 512 bytes). Slot 0 reserved.
-var table: i64[64];
-var next_id = 1;                # bump pointer; slot 0 reserved
-var free_head = 0;              # 0 = empty free list
-var free_links: i64[64];        # parallel array; freed slot stores next-free slot
-var slot_gen: i64[64];          # current generation of each slot
-var slot_live: i64[64];         # 1 = slot holds a live allocation
+struct Slot {
+    desc;               # opaque 64-bit resource address
+    gen;                # goes up by one at each free
+    next_free;          # index of the next free slot, while this one is free
+    live: bool;
+}
 
-fn table_init() {
-    memset(&table, 0, TABLE_CAP * SLOT_BYTES);
-    memset(&free_links, 0, TABLE_CAP * SLOT_BYTES);
-    memset(&slot_live, 0, TABLE_CAP * SLOT_BYTES);
-    var i = 0;
-    while (i < TABLE_CAP) { slot_gen[i] = 1; i = i + 1; }
+var table: Slot[TABLE_CAP];
+var next_id = 1;                # first slot never used yet; slot 0 is reserved
+var free_head = 0;              # last freed slot; 0 = the free list is empty
+
+fn slot_at(i): *Slot {
+    var first: *Slot = &table;
+    return first + i;
+}
+
+fn table_init(): i64 {
+    memset(&table, 0, TABLE_CAP * sizeof(Slot));
+    for i in 0..TABLE_CAP { slot_at(i).gen = 1; }
     next_id = 1;
     free_head = 0;
     return 0;
 }
 
-fn make_handle(slot) { return (slot_gen[slot] << 8) | slot; }
-
-# handle → slot, or 0 if the handle is null, out of range, freed or stale.
-fn handle_slot(h) {
-    var slot = h & 0xFF;
-    if (slot == 0) { return 0; }
-    if (slot >= TABLE_CAP) { return 0; }
-    if (slot_live[slot] != 1) { return 0; }
-    if ((h >> 8) != slot_gen[slot]) { return 0; }
-    return slot;
+# The slot a handle names, or 0 if the handle is null, out of range, freed or stale.
+fn resolve(h): *Slot {
+    var i = h & SLOT_MASK;
+    if (i == 0 || i >= TABLE_CAP) { return 0; }
+    var s: *Slot = slot_at(i);
+    if (!s.live || s.gen != (h >> SLOT_BITS)) { return 0; }
+    return s;
 }
 
-# alloc_handle(descriptor) — returns a handle, or 0 if exhausted.
-fn alloc_handle(desc) {
-    var slot = 0;
-    if (free_head != 0) {
-        slot = free_head;
-        free_head = load64(&free_links + slot * 8);
+# A new handle, or 0 if the table is full.
+fn alloc_handle(desc): i64 {
+    var i = free_head;
+    if (i != 0) {
+        free_head = slot_at(i).next_free;
     } else {
-        if (next_id >= TABLE_CAP) {
-            return 0;             # exhausted
-        }
-        slot = next_id;
-        next_id = next_id + 1;
+        if (next_id >= TABLE_CAP) { return 0; }
+        i = next_id;
+        next_id += 1;
     }
-    slot_live[slot] = 1;
-    store64(&table + slot * 8, desc);
-    return make_handle(slot);
+    var s: *Slot = slot_at(i);
+    s.live = true;
+    s.desc = desc;
+    return (s.gen << SLOT_BITS) | i;
 }
 
-# update_handle(handle, descriptor) — replaces descriptor at slot.
-fn update_handle(h, desc) {
-    var slot = handle_slot(h);
-    if (slot == 0) { return 0; }
-    store64(&table + slot * 8, desc);
-    return 1;
+# Point an existing handle at another descriptor. The handle stays the same.
+fn update_handle(h, desc): bool {
+    var s: *Slot = resolve(h);
+    if (s == 0) { return false; }
+    s.desc = desc;
+    return true;
 }
 
-fn lookup_handle(h) {
-    var slot = handle_slot(h);
-    if (slot == 0) { return 0; }
-    return load64(&table + slot * 8);
+fn lookup_handle(h): i64 {
+    var s: *Slot = resolve(h);
+    if (s == 0) { return 0; }
+    return s.desc;
 }
 
-fn free_handle(h) {
-    var slot = handle_slot(h);
-    if (slot == 0) { return 0; }      # stale handle or double free
-    slot_live[slot] = 0;
-    slot_gen[slot] = slot_gen[slot] + 1;
-    store64(&free_links + slot * 8, free_head);
-    free_head = slot;
-    store64(&table + slot * 8, 0);
-    return 1;
+fn free_handle(h): bool {
+    var s: *Slot = resolve(h);
+    if (s == 0) { return false; }     # stale handle or double free
+    s.live = false;
+    s.gen += 1;
+    s.desc = 0;
+    s.next_free = free_head;
+    free_head = h & SLOT_MASK;
+    return true;
 }
 
-fn main() {
-    alloc_init();
+fn main(): i64 {
     table_init();
 
     test_group("bindless_resources");
@@ -115,9 +99,9 @@ fn main() {
     var id1 = alloc_handle(0x1111111111111111);
     var id2 = alloc_handle(0x2222222222222222);
     var id3 = alloc_handle(0x3333333333333333);
-    assert_eq(id1 & 0xFF, 1, "first alloc = slot 1");
-    assert_eq(id2 & 0xFF, 2, "second alloc = slot 2");
-    assert_eq(id3 & 0xFF, 3, "third alloc = slot 3");
+    assert_eq(id1 & SLOT_MASK, 1, "first alloc = slot 1");
+    assert_eq(id2 & SLOT_MASK, 2, "second alloc = slot 2");
+    assert_eq(id3 & SLOT_MASK, 3, "third alloc = slot 3");
 
     # --- Test 2: slot 0 is reserved (lookup_handle(0) returns 0) ---
     assert_eq(lookup_handle(0), 0, "slot 0 reserved");
@@ -128,39 +112,35 @@ fn main() {
     assert_eq(lookup_handle(id3), 0x3333333333333333, "lookup id3");
 
     # --- Test 4: update replaces descriptor without changing the handle ---
-    var ok = update_handle(id2, 0xAAAAAAAAAAAAAAAA);
-    assert_eq(ok, 1, "update_handle returns 1 on success");
+    assert(update_handle(id2, 0xAAAAAAAAAAAAAAAA), "update_handle returns 1 on success");
     assert_eq(lookup_handle(id2), 0xAAAAAAAAAAAAAAAA, "id2 holds new desc");
     assert_eq(lookup_handle(id1), 0x1111111111111111, "id1 unchanged");
     assert_eq(lookup_handle(id3), 0x3333333333333333, "id3 unchanged");
 
     # --- Test 5: free + alloc reuses the slot under a new generation ---
-    assert_eq(free_handle(id2), 1, "free id2");
+    assert(free_handle(id2), "free id2");
     assert_eq(lookup_handle(id2), 0, "freed handle reads as 0");
     var id4 = alloc_handle(0x4444444444444444);
-    assert_eq(id4 & 0xFF, id2 & 0xFF, "alloc reuses the freed slot (LIFO)");
+    assert_eq(id4 & SLOT_MASK, id2 & SLOT_MASK, "alloc reuses the freed slot (LIFO)");
     assert_neq(id4, id2, "reused slot gets a new handle (generation bumped)");
     assert_eq(lookup_handle(id4), 0x4444444444444444, "reused slot has new desc");
     assert_eq(lookup_handle(id2), 0, "stale handle does NOT see the new descriptor");
-    assert_eq(update_handle(id2, 0x5555), 0, "stale handle cannot rebind");
-    assert_eq(free_handle(id2), 0, "double free rejected");
+    assert(!update_handle(id2, 0x5555), "stale handle cannot rebind");
+    assert(!free_handle(id2), "double free rejected");
     assert_eq(lookup_handle(id4), 0x4444444444444444, "live handle unharmed by stale ops");
 
     # --- Test 6: exhaustion returns 0 ---
     table_init();
     var allocated = 0;
-    var i = 1;
-    while (i < TABLE_CAP) {
+    for i in 1..TABLE_CAP {
         if (alloc_handle(i) == 0) { break; }
-        allocated = allocated + 1;
-        i = i + 1;
+        allocated += 1;
     }
     assert_eq(allocated, TABLE_CAP - 1, "slots 1..63 all allocate");
-    var overflow = alloc_handle(0xDEADBEEF);
-    assert_eq(overflow, 0, "exhausted table returns 0");
+    assert_eq(alloc_handle(0xDEADBEEF), 0, "exhausted table returns 0");
 
     return assert_summary();
 }
 
-var r = main();
-syscall(SYS_EXIT, r);
+var exit_code = main();
+sys_exit_group(exit_code);

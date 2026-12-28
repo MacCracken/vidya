@@ -3,133 +3,124 @@
 # replay them on recovery to restore committed state. No real fsync —
 # tests use a deterministic in-memory log to validate the algorithm.
 
+include "lib/syscalls.cyr"
 include "lib/string.cyr"
 include "lib/fmt.cyr"
 include "lib/alloc.cyr"
 include "lib/assert.cyr"
 
-# --- Log record format (24 bytes per record) ---
-# Each record:
-#   +0  op   (i64; 1 = SET, 2 = DEL, 0 = INVALID)
-#   +8  key  (i64)
-#   +16 val  (i64; ignored for DEL)
-# Records are 24 bytes; we use OP+KEY+VAL i64 each for simplicity.
+const LOG_CAP = 256;        # records
+const STORE_KEYS = 16;
 
-var REC_SZ = 24;
-var OP_INVALID = 0;
-var OP_SET = 1;
-var OP_DEL = 2;
+# A zeroed slot is no record: its op is OP_INVALID
+enum Op { OP_INVALID = 0; OP_SET; OP_DEL; }
 
-# --- Storage buffers ---
-# WAL log: 256 records max (24 * 256 = 6144 bytes)
-var log_buf: i64[768];
-var log_offset = 0;        # bytes written
-var log_committed = 0;     # bytes persisted (post-fsync); WAL durability boundary
+struct Record { op: Op; key; val; }     # val is ignored for OP_DEL
 
-# Data store: 16 keys × i64 values + presence map
-var STORE_KEYS = 16;
-var data_vals: i64[16];        # 16 × i64
-var data_present: u8[16];      # 1 = key has a value, 0 = absent
+# The log. Records below log_durable are on disk; those from there up to
+# log_len are only in memory, and a crash loses them.
+var log_recs: Record[LOG_CAP];
+var log_len = 0;
+var log_durable = 0;
+
+# The data store the log protects
+struct Cell { present: bool; val; }
+var cells: Cell[STORE_KEYS];
+
+fn log_rec(i): *Record {
+    var first: *Record = &log_recs;
+    return first + i;
+}
+
+fn cell(key): *Cell {
+    var first: *Cell = &cells;
+    return first + key;
+}
 
 # --- Log primitives ---
 
-fn log_reset() {
-    log_offset = 0;
-    log_committed = 0;
+fn log_reset(): i64 {
+    log_len = 0;
+    log_durable = 0;
+    return 0;
 }
 
-fn log_append(op, key, val) {
-    # Returns 1 if the record was appended, 0 if the log is full. Per the
-    # WAL rule, callers call log_append BEFORE the data-store mutation and
-    # mutate only on 1 — the public helpers below enforce this.
-    if (log_offset + REC_SZ > 6144) { return 0; }
-    store64(&log_buf + log_offset + 0, op);
-    store64(&log_buf + log_offset + 8, key);
-    store64(&log_buf + log_offset + 16, val);
-    log_offset = log_offset + REC_SZ;
-    return 1;
+# Returns the new record, or 0 if the log is full.
+fn log_append(op: Op, key, val): *Record {
+    if (log_len == LOG_CAP) { return 0; }
+    var r: *Record = log_rec(log_len);
+    r.op = op;
+    r.key = key;
+    r.val = val;
+    log_len += 1;
+    return r;
 }
 
-fn log_commit() {
-    # Real implementations call fsync(wal_fd) here. The contract is:
-    # after log_commit returns, every record up to log_offset is durable
-    # and survives a crash. We model that by snapshotting the offset.
-    log_committed = log_offset;
-    return log_committed;
+# Real implementations call fsync(wal_fd) here. The contract is: after
+# log_commit returns, every record appended so far survives a crash.
+fn log_commit(): i64 {
+    log_durable = log_len;
+    return log_durable;
 }
 
-# --- Public store API: log-then-mutate ---
+# --- Data store ---
 
-fn store_set(key, val) {
-    if (key < 0) { return 0; }
-    if (key >= STORE_KEYS) { return 0; }
-    # WAL rule: log BEFORE data
-    if (log_append(OP_SET, key, val) == 0) { return 0; }
-    store64(&data_vals + key * 8, val);
-    store8(&data_present + key, 1);
-    return 1;
-}
-
-fn store_del(key) {
-    if (key < 0) { return 0; }
-    if (key >= STORE_KEYS) { return 0; }
-    if (log_append(OP_DEL, key, 0) == 0) { return 0; }
-    store64(&data_vals + key * 8, 0);
-    store8(&data_present + key, 0);
-    return 1;
-}
-
-fn store_get(key) {
-    # Returns -1 if absent — keys are 0..15, values can be any i64
-    # so we use a sentinel that the tests don't otherwise produce.
-    if (key < 0) { return 0 - 1; }
-    if (key >= STORE_KEYS) { return 0 - 1; }
-    if (load8(&data_present + key) == 0) { return 0 - 1; }
-    return load64(&data_vals + key * 8);
-}
-
-fn store_clear() {
-    var i = 0;
-    while (i < STORE_KEYS) {
-        store64(&data_vals + i * 8, 0);
-        store8(&data_present + i, 0);
-        i = i + 1;
+# The only fn that changes a cell, in normal running and in recovery, so a
+# replay cannot come out different. Returns false if r is no record.
+fn apply(r: *Record): bool {
+    var c: *Cell = cell(r.key);
+    match r.op {
+        OP_SET => { c.present = true; c.val = r.val; return true; }
+        OP_DEL => { c.present = false; c.val = 0; return true; }
+        OP_INVALID => { return false; }
     }
+    return false;
 }
+
+fn key_ok(key): bool { return key >= 0 && key < STORE_KEYS; }
+
+# The WAL rule: log BEFORE data. A change the log refused never happens.
+fn log_then_apply(op: Op, key, val): bool {
+    if (!key_ok(key)) { return false; }
+    var r: *Record = log_append(op, key, val);
+    if (r == 0) { return false; }
+    return apply(r);
+}
+
+fn store_set(key, val): bool { return log_then_apply(OP_SET, key, val); }
+
+fn store_del(key): bool { return log_then_apply(OP_DEL, key, 0); }
+
+# Returns -1 if absent, a value the tests never store.
+fn store_get(key): i64 {
+    if (!key_ok(key)) { return -1; }
+    var c: *Cell = cell(key);
+    return if (c.present) { c.val } else { -1 };
+}
+
+fn store_clear(): i64 { return memset(&cells, 0, sizeof(Cell) * STORE_KEYS); }
 
 # --- Recovery: replay durable log against an empty store ---
 
-fn replay() {
+# Returns the number of records applied.
+fn replay(): i64 {
     store_clear();
-    var pos = 0;
     var applied = 0;
-    while (pos < log_committed) {
-        var op = load64(&log_buf + pos + 0);
-        var key = load64(&log_buf + pos + 8);
-        var val = load64(&log_buf + pos + 16);
-        if (op == OP_SET) {
-            store64(&data_vals + key * 8, val);
-            store8(&data_present + key, 1);
-            applied = applied + 1;
-        }
-        if (op == OP_DEL) {
-            store64(&data_vals + key * 8, 0);
-            store8(&data_present + key, 0);
-            applied = applied + 1;
-        }
-        pos = pos + REC_SZ;
+    for i in 0..log_durable {
+        if (apply(log_rec(i))) { applied += 1; }
     }
     return applied;
 }
 
 # --- Tests ---
 
-fn reset_all() {
+fn reset_all(): i64 {
     log_reset();
     store_clear();
+    return 0;
 }
 
-fn test_append_and_replay() {
+fn test_append_and_replay(): i64 {
     reset_all();
     store_set(0, 100);
     store_set(1, 200);
@@ -146,20 +137,20 @@ fn test_append_and_replay() {
     return 0;
 }
 
-fn test_log_before_data_invariant() {
+fn test_log_before_data_invariant(): i64 {
     reset_all();
     var ok = store_set(5, 42);
-    assert_eq(ok, 1, "first set succeeds");
-    # Log must hold the op record at offset 0.
-    assert_eq(load64(&log_buf + 0), OP_SET, "log[0].op = SET");
-    assert_eq(load64(&log_buf + 8), 5, "log[0].key = 5");
-    assert_eq(load64(&log_buf + 16), 42, "log[0].val = 42");
+    assert(ok, "first set succeeds");
+    var r: *Record = log_rec(0);
+    assert_eq(r.op, OP_SET, "log[0].op = SET");
+    assert_eq(r.key, 5, "log[0].key = 5");
+    assert_eq(r.val, 42, "log[0].val = 42");
     # Data store also reflects the change.
     assert_eq(store_get(5), 42, "data has key 5 = 42");
     return 0;
 }
 
-fn test_uncommitted_writes_lost_on_crash() {
+fn test_uncommitted_writes_lost_on_crash(): i64 {
     reset_all();
     store_set(0, 1);
     store_set(1, 2);
@@ -173,12 +164,12 @@ fn test_uncommitted_writes_lost_on_crash() {
     assert_eq(n, 2, "only 2 committed records replayed");
     assert_eq(store_get(0), 1, "committed key 0 survived");
     assert_eq(store_get(1), 2, "committed key 1 survived");
-    assert_eq(store_get(2), 0 - 1, "uncommitted key 2 lost");
-    assert_eq(store_get(3), 0 - 1, "uncommitted key 3 lost");
+    assert_eq(store_get(2), -1, "uncommitted key 2 lost");
+    assert_eq(store_get(3), -1, "uncommitted key 3 lost");
     return 0;
 }
 
-fn test_delete_replays_correctly() {
+fn test_delete_replays_correctly(): i64 {
     reset_all();
     store_set(0, 100);
     store_set(1, 200);
@@ -187,12 +178,12 @@ fn test_delete_replays_correctly() {
 
     store_clear();
     replay();
-    assert_eq(store_get(0), 0 - 1, "key 0 deleted");
+    assert_eq(store_get(0), -1, "key 0 deleted");
     assert_eq(store_get(1), 200, "key 1 = 200");
     return 0;
 }
 
-fn test_overwrite_uses_last_record() {
+fn test_overwrite_uses_last_record(): i64 {
     reset_all();
     store_set(7, 100);
     store_set(7, 200);
@@ -205,34 +196,28 @@ fn test_overwrite_uses_last_record() {
     return 0;
 }
 
-fn test_sequential_offsets_monotonic() {
+fn test_sequential_offsets_monotonic(): i64 {
     reset_all();
-    var prev = log_offset;
-    var i = 0;
-    while (i < 5) {
+    var prev = log_len;
+    for i in 0..5 {
         store_set(i, i * 10);
-        var now = log_offset;
-        assert(now > prev, "log offset advances monotonically");
-        prev = now;
-        i = i + 1;
+        assert(log_len > prev, "log offset advances monotonically");
+        prev = log_len;
     }
     return 0;
 }
 
-fn test_log_capacity_limit() {
+fn test_log_capacity_limit(): i64 {
     reset_all();
-    var i = 0;
     var failures = 0;
-    while (i < 300) {       # buffer holds 256 records
-        var ok = store_set(0, i);
-        if (ok == 0) { failures = failures + 1; }
-        i = i + 1;
+    for i in 0..LOG_CAP + 44 {
+        if (!store_set(0, i)) { failures += 1; }
     }
     assert(failures > 0, "log capacity is bounded");
     return 0;
 }
 
-fn main() {
+fn main(): i64 {
     alloc_init();
     test_append_and_replay();
     test_log_before_data_invariant();
@@ -245,4 +230,4 @@ fn main() {
 }
 
 var exit_code = main();
-syscall(60, exit_code);
+sys_exit_group(exit_code);

@@ -129,10 +129,11 @@ int main(void) {
     consumed = decode_frame(trunc, 6, pl_out, sizeof pl_out, MAX_MSG_SIZE);
     assert(consumed == -1);
 
-    /* Oversize length rejected */
-    uint8_t over[16];
+    /* Oversize length rejected: the frame is complete and the output has room
+     * for it, so only the length can be the reason */
+    uint8_t over[16 + 9999] = {0}, over_out[9999];
     int oh = encode_varint(9999, over);
-    consumed = decode_frame(over, oh, pl_out, sizeof pl_out, MAX_MSG_SIZE);
+    consumed = decode_frame(over, oh + 9999, over_out, sizeof over_out, MAX_MSG_SIZE);
     assert(consumed == -1);
 
     /* Under the DoS limit but larger than the destination buffer */

@@ -222,6 +222,7 @@ eq $env_release_start 8192; check $_RET "release captures partial-attack level"
 env_set_params 4 4 16384 4
 env_reset
 voice_init $WAVE_SINE 8192
+voice_phase=16384     # the sine's peak: at phase 0 the sample is 0 anyway
 voice_step; eq $_RET 0; check $_RET "voice silent when idle"
 
 # voice audible when gated

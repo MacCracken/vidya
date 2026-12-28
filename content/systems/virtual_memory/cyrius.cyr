@@ -1,50 +1,44 @@
-# Virtual Memory -- Cyrius reference
-# Patterns from AGNOS: identity mapping, 2MB huge pages, per-process address spaces
+# Vidya — Virtual Memory — Cyrius reference (runnable)
+#
+# x86_64 translates an address through four tables: PML4, PDPT, PD, PT. Each index is 9 bits
+# of the address, and each entry holds the physical address of the next table with flags in
+# its low bits. AGNOS maps memory in 2MB pages: the walk stops at the PD, whose entry has the
+# Page Size bit set and points at the page itself.
+#
+# A flag has to hold at every level. If the User bit is missing in the PML4 or PDPT entry,
+# ring 3 faults even though the PD entry has it, which is why table entries are 0x07.
 
-include "lib/string.cyr"
-include "lib/fmt.cyr"
-include "lib/alloc.cyr"
 include "lib/assert.cyr"
 
-# x86_64 4-level paging: PML4 -> PDPT -> PD -> PT
-# AGNOS uses 2MB huge pages (PD entry with PS bit) for simplicity.
-# Page flags:
-#   0x01 = Present
-#   0x02 = Writable
-#   0x04 = User (ring 3 accessible)
-#   0x80 = Page Size (2MB in PD, 1GB in PDPT)
-# Common combinations:
-#   0x83 = Present + Writable + 2MB (kernel page)
-#   0x87 = Present + Writable + User + 2MB (user page)
-#   0x07 = Present + Writable + User (page table pointer)
+const PTE_PRESENT = 0x01;
+const PTE_WRITABLE = 0x02;
+const PTE_USER = 0x04;                  # ring 3 may use it
+const PTE_HUGE = 0x80;                  # a page, not a table: 2MB in a PD, 1GB in a PDPT
 
-fn page_flags_kernel() { return 0x83; }
-fn page_flags_user() { return 0x87; }
-fn page_flags_table() { return 0x07; }
+const PAGE_KERNEL = PTE_PRESENT | PTE_WRITABLE | PTE_HUGE;                  # 0x83
+const PAGE_USER = PTE_PRESENT | PTE_WRITABLE | PTE_USER | PTE_HUGE;         # 0x87
+const PAGE_TABLE = PTE_PRESENT | PTE_WRITABLE | PTE_USER;                   # 0x07
 
-# PD index from virtual address (for 2MB pages)
-fn pd_index(virt) { return (virt >> 21) & 0x1FF; }
+const PAGE_2MB = 1 << 21;
 
-# Align address down to 2MB boundary
-fn align_2mb(addr) { return addr & 0xFFFFFFFFFFE00000; }
+# Which PD entry maps this address: bits 21-29.
+fn pd_index(virt): i64 { return (virt >> 21) & 0x1FF; }
 
-# Per-process address space creation:
-# 1. Allocate 3 physical pages: PML4, PDPT, PD
-# 2. PML4[0] = PDPT | 0x07  (present + writable + user)
-# 3. PDPT[0] = PD | 0x07
-# 4. Copy kernel PD entries (first N entries) into new PD
-# 5. Set U/S bit on PML4[0] and PDPT[0] for ring 3 access
+# Start of the 2MB page that holds this address.
+fn align_2mb(addr): i64 { return addr & ~(PAGE_2MB - 1); }
 
-# IMPORTANT: U/S bit must be set at EVERY level of the page walk.
-# If PML4 or PDPT lacks U/S, ring 3 will page fault even if PD has it.
+# A new address space, one per process:
+#   1. take three pages: a PML4, a PDPT and a PD
+#   2. PML4[0] = PDPT | PAGE_TABLE
+#   3. PDPT[0] = PD | PAGE_TABLE
+#   4. copy the kernel's PD entries, so that the kernel is mapped in every process and an
+#      interrupt can run without changing tables
+#
+# On a context switch, load CR3 only if the new process has another PML4. Writing it throws
+# away the cached translations (all but global pages, or those of other address spaces when
+# PCIDs are on), and each one then costs a walk to get back.
 
-# CR3 switch on context switch:
-# When switching processes, load new CR3 only if it differs from old.
-# This avoids unnecessary TLB flushes: mov cr3 flushes every NON-global TLB
-# entry (pages marked global with CR4.PGE survive, and with CR4.PCIDE the
-# flush can be skipped per address space).
-
-fn test_pd_index() {
+fn test_pd_index(): i64 {
     assert_eq(pd_index(0), 0, "pd idx 0");
     assert_eq(pd_index(0x200000), 1, "pd idx 1 (2MB)");
     assert_eq(pd_index(0x400000), 2, "pd idx 2 (4MB)");
@@ -52,28 +46,26 @@ fn test_pd_index() {
     return 0;
 }
 
-fn test_alignment() {
+fn test_alignment(): i64 {
     assert_eq(align_2mb(0x200000), 0x200000, "2MB aligned");
     assert_eq(align_2mb(0x200001), 0x200000, "2MB+1 -> 2MB");
     assert_eq(align_2mb(0x3FFFFF), 0x200000, "4MB-1 -> 2MB");
     return 0;
 }
 
-fn test_flags() {
-    var kflags = page_flags_kernel();
-    assert_eq(kflags & 1, 1, "kernel present");
-    assert_eq(kflags & 4, 0, "kernel not user");
-    var uflags = page_flags_user();
-    assert_eq(uflags & 4, 4, "user accessible");
+fn test_flags(): i64 {
+    assert_eq(PAGE_KERNEL & PTE_PRESENT, 1, "kernel present");
+    assert_eq(PAGE_KERNEL & PTE_USER, 0, "kernel not user");
+    assert_eq(PAGE_USER & PTE_USER, 4, "user accessible");
     return 0;
 }
 
-fn main() {
-    alloc_init();
+fn main(): i64 {
     test_pd_index();
     test_alignment();
     test_flags();
     return assert_summary();
 }
+
 var exit_code = main();
-syscall(60, exit_code);
+sys_exit_group(exit_code);

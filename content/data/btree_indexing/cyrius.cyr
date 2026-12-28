@@ -2,7 +2,7 @@
 # Demonstrates: node layout, sorted insert into a leaf, point search.
 # Scope: one leaf, no split and no range scan — bt_find_leaf's internal-node
 # descent is shown for shape but never reached (the root stays a leaf).
-# Order-8 for clarity (production uses order-64)
+# Order 8 for clarity (production uses order 64 and up)
 
 include "lib/syscalls.cyr"
 include "lib/string.cyr"
@@ -11,92 +11,73 @@ include "lib/freelist.cyr"
 include "lib/fmt.cyr"
 include "lib/assert.cyr"
 
-# Simplified in-memory B+ tree (order 8, max 7 keys per node)
-enum BT { BT_ORDER = 8; BT_MAX = 7; }
+# An order-N node has at most N children and N - 1 keys
+const BT_ORDER = 8;
+const BT_MAX = BT_ORDER - 1;
 
-# Node: { is_leaf, nkeys, keys[7], vals_or_children[8] }
-# Size: 8 + 8 + 56 + 64 = 136 bytes
-enum BN { BN_LEAF = 0; BN_NK = 8; BN_KEYS = 16; BN_VALS = 72; BN_SZ = 136; }
+# Leaf: slots[i] is the value of keys[i].
+# Internal: slots[i] is the child holding keys below keys[i]; the last child
+# holds the rest, so there is one more slot than there are keys.
+struct Node {
+    leaf: bool;
+    nkeys;
+    keys: i64[BT_MAX];
+    slots: i64[BT_ORDER];
+}
 
-fn bt_new_leaf() {
-    var n = fl_alloc(BN_SZ);
-    memset(n, 0, BN_SZ);
-    store64(n + BN_LEAF, 1);
+fn node_new(leaf: bool): *Node {
+    var n: Node = fl_calloc(sizeof(Node));
+    n.leaf = leaf;
     return n;
 }
 
-fn bt_new_internal() {
-    var n = fl_alloc(BN_SZ);
-    memset(n, 0, BN_SZ);
-    return n;
-}
+# An internal node's slot i, as the node it points at
+fn node_child(n: *Node, i): *Node { return n.slots[i]; }
 
-# Find leaf for key (returns node pointer)
-fn bt_find_leaf(root, key) {
-    var node = root;
-    while (load64(node + BN_LEAF) == 0) {
-        var nk = load64(node + BN_NK);
-        var ci = nk;
-        var found = 0;
-        for (var i = 0; i < nk; i = i + 1) {
-            if (found == 0) {
-                if (key < load64(node + BN_KEYS + i * 8)) {
-                    ci = i;
-                    found = 1;
-                }
-            }
-        }
-        node = load64(node + BN_VALS + ci * 8);
+# Descend from the root to the leaf that covers key
+fn bt_find_leaf(root: *Node, key): *Node {
+    var node: *Node = root;
+    while (!node.leaf) {
+        var i = 0;
+        while (i < node.nkeys && key >= node.keys[i]) { i += 1; }
+        node = node_child(node, i);
     }
     return node;
 }
 
-# Insert key/val into a NON-FULL leaf (precondition: nkeys < BT_MAX; this
-# demo never splits: an 8th key would land on vals[0] and an 8th value
-# past the end of the 136-byte node)
-fn bt_leaf_insert(leaf, key, val) {
-    var nk = load64(leaf + BN_NK);
-    var pos = nk;
-    var found = 0;
-    for (var i = 0; i < nk; i = i + 1) {
-        if (found == 0) {
-            if (key <= load64(leaf + BN_KEYS + i * 8)) {
-                pos = i;
-                found = 1;
-            }
-        }
+# Insert key/val into a NON-FULL leaf (precondition: nkeys < BT_MAX). A full
+# leaf has to be split first, which this example leaves out.
+fn bt_leaf_insert(leaf: *Node, key, val): i64 {
+    # Shift larger keys right until the gap is where key belongs
+    var pos = leaf.nkeys;
+    while (pos > 0 && leaf.keys[pos - 1] >= key) {
+        leaf.keys[pos] = leaf.keys[pos - 1];
+        leaf.slots[pos] = leaf.slots[pos - 1];
+        pos -= 1;
     }
-    var j = nk - 1;
-    while (j >= pos) {
-        store64(leaf + BN_KEYS + (j + 1) * 8, load64(leaf + BN_KEYS + j * 8));
-        store64(leaf + BN_VALS + (j + 1) * 8, load64(leaf + BN_VALS + j * 8));
-        j = j - 1;
-    }
-    store64(leaf + BN_KEYS + pos * 8, key);
-    store64(leaf + BN_VALS + pos * 8, val);
-    store64(leaf + BN_NK, nk + 1);
+    leaf.keys[pos] = key;
+    leaf.slots[pos] = val;
+    leaf.nkeys += 1;
+    return 0;
 }
 
 # Search: value of the first entry matching key (keys are unique here), or -1
-fn bt_search(root, key) {
-    var leaf = bt_find_leaf(root, key);
-    var nk = load64(leaf + BN_NK);
-    for (var i = 0; i < nk; i = i + 1) {
-        if (load64(leaf + BN_KEYS + i * 8) == key) {
-            return load64(leaf + BN_VALS + i * 8);
-        }
+fn bt_search(root: *Node, key): i64 {
+    var leaf: *Node = bt_find_leaf(root, key);
+    for i in 0..leaf.nkeys {
+        if (leaf.keys[i] == key) { return leaf.slots[i]; }
     }
-    return 0 - 1;
+    return -1;
 }
 
-fn main() {
+fn main(): i64 {
     alloc_init();
     fl_init();
 
     test_group("btree in-memory");
 
     # Create tree and insert
-    var root = bt_new_leaf();
+    var root: *Node = node_new(true);
     bt_leaf_insert(root, 10, 100);
     bt_leaf_insert(root, 5, 50);
     bt_leaf_insert(root, 20, 200);
@@ -107,14 +88,14 @@ fn main() {
     assert_eq(bt_search(root, 10), 100, "find 10");
     assert_eq(bt_search(root, 5), 50, "find 5");
     assert_eq(bt_search(root, 3), 30, "find 3");
-    assert_eq(bt_search(root, 99), 0 - 1, "miss 99");
+    assert_eq(bt_search(root, 99), -1, "miss 99");
 
     # Keys are sorted in the leaf
-    assert_eq(load64(root + BN_KEYS), 3, "sorted: first=3");
-    assert_eq(load64(root + BN_KEYS + 32), 20, "sorted: last=20");
+    assert_eq(root.keys[0], 3, "sorted: first=3");
+    assert_eq(root.keys[root.nkeys - 1], 20, "sorted: last=20");
 
     return assert_summary();
 }
 
-var r = main();
-syscall(SYS_EXIT, r);
+var exit_code = main();
+sys_exit_group(exit_code);

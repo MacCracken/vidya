@@ -8,7 +8,7 @@
 #   "ABC"        → [0,A, 0,B, 0,C]                 (3 literals)
 #   "AAAAAAAA"   → [0,A, 1,7]                      (literal + RLE match)
 #   "ABCABCABC"  → [0,A, 0,B, 0,C, 3,6]            (literals + substring)
-#   bomb         → [1,200] decoded with cap=10 → -1
+#   bomb         → [0,'A', 1,200] decoded with cap=10 → -1
 #   bad offset   → [0,A, 2,1] (offset reaches before byte 0) → -1
 #
 # Token format matches cyrius.cyr exactly: 2-byte tokens; b0=0 means
@@ -43,8 +43,9 @@ tok_abcabc:   .byte 0, 'A', 0, 'B', 0, 'C', 3, 6
 exp_abcabc:   .ascii "ABCABCABC"
 .equ exp_abcabc_len, . - exp_abcabc
 
-# Test 4: bomb — single match claiming length 200
-tok_bomb:     .byte 1, 200
+# Test 4: bomb — a literal, then a match claiming length 200. The literal
+# makes the match's offset valid, so only the length guard can reject it.
+tok_bomb:     .byte 0, 'A', 1, 200
 .equ tok_bomb_len, . - tok_bomb
 
 # Test 6: match offset 2 with only 1 byte decoded — would read out_buf[-1]

@@ -1,86 +1,134 @@
 # Macro Systems — Cyrius reference (runnable)
-#
-# Cyrius has no macro system in the Rust sense: no macro_rules!, no
-# procedural macros over token trees, no hygiene. What it does have:
-#   1. #define NAME(a, b) ... — C-style function-like TEXT macros (main
-#      source file only, at most 16 — cyrius-guide "Preprocessor limits")
-#   2. const / enum — compile-time constants (`const` since 6.7.2)
-#   3. #ifdef / #if / #elif / #endif — conditional compilation
-#   4. #derive(accessors) / #derive(Serialize) — compiler-generated fns
-#   5. Operator overloading — `a + b` on a struct dispatches to T_add
-#   6. include — textual inclusion, include-once by spelling
-#
-# A function-like #define is textual substitution, exactly like C's:
-# parenthesise every parameter and the whole body.
+# Cyrius has no macros over syntax trees: no macro_rules!, no procedural
+# macros, no hygiene. The jobs that other languages give to macros go to:
+#   1. const, const fn, #assert — values and checks computed by the compiler
+#   2. #derive(..)              — accessors, JSON and debug text for a struct
+#   3. generics and traits      — one fn for many types
+#   4. operator fns             — `a + b` on a struct calls T_add
+#   5. #ifdef / #if             — conditional compilation
+#   6. #define NAME(a) ..       — C's text macros, at most 16, main file only
 
 include "lib/string.cyr"
 include "lib/fmt.cyr"
 include "lib/alloc.cyr"
+include "lib/str.cyr"
+include "lib/bayan.cyr"
 include "lib/assert.cyr"
 
-# ================================================================
-# include: textual file inclusion
-# ================================================================
-# include "path" pastes the file contents at that point — ONCE: a second
-# include of the same spelling is skipped (include-once by spelling), so
-# no header guards are needed. This file includes lib/string.cyr twice.
-#
-# Common pattern:
-#   include "lib/string.cyr"   — standard library
-#   include "lib/alloc.cyr"    — bump allocator
-#   include "lib/assert.cyr"   — test assertions
-#
-# Each lib file defines functions that become globally visible, unless
-# the file declares `private` (then only its `public` items are). A
-# same-named fn is a `duplicate fn` warning and the LAST definition wins
-# for every caller — which is why the gate treats it as a failure.
-
-include "lib/string.cyr"           # second include: skipped, not redefined
+# `include` pastes a file's text, once: a second include of the same spelling
+# is skipped, so no header guards are needed.
+include "lib/string.cyr"
 
 # ================================================================
-# enum: compile-time constants
+# Compile-time constants, computation and checks
 # ================================================================
-# Enums (and, since 6.7.2, `const NAME = expr;`) are compile-time
-# constants. They take zero global variable slots and are resolved at
-# compile time.
+# A const has no storage: each use is its value. A `const fn` can run in the
+# compiler, where a lookup table's size or a flag is needed.
 
-enum MacroConst {
-    MAX_ITEMS = 100;
-    VERSION = 178;
-    FEATURE_LOGGING = 1;
+const MAX_ITEMS = 100;
+const VERSION = 178;
+const FEATURE_LOGGING = 1;
+
+const fn next_power_of_two(n): i64 {
+    var p = 1;
+    while (p < n) { p <<= 1; }
+    return p;
 }
 
-fn test_constants() {
+const SLOTS = next_power_of_two(MAX_ITEMS);
+var table: i64[SLOTS];
+
+# #assert stops the build. It costs nothing in the program.
+#assert SLOTS & (SLOTS - 1) == 0, "the slot count must be a power of two";
+#assert next_power_of_two(64) == 64, "a power of two is its own answer";
+
+fn test_constants(): i64 {
     assert_eq(MAX_ITEMS, 100, "enum constant");
     assert_eq(VERSION, 178, "version constant");
     assert_eq(FEATURE_LOGGING, 1, "feature flag");
+    assert_eq(SLOTS, 128, "computed by the compiler");
+    table[VERSION & (SLOTS - 1)] = 7;       # `& (SLOTS - 1)` is `% SLOTS` for a power of two
+    assert_eq(table[50], 7, "178 % 128 = 50");
     return 0;
 }
 
 # ================================================================
-# Operator overloading as implicit dispatch
+# #derive: code the compiler writes from a declaration
 # ================================================================
-# Cyrius allows operator overloading on structs. The compiler
-# dispatches + to StructName_add, == to StructName_eq, etc.
-# This is not a macro — it's implicit method dispatch by the compiler.
-#
-# Supported operators:
-#   +  dispatches to StructName_add(self, other)
-#   -  dispatches to StructName_sub(self, other)
-#   *  dispatches to StructName_mul(self, other)
-#   /  dispatches to StructName_div(self, other)
+# accessors:              Endpoint_port(p), Endpoint_set_port(p, v), ..
+# Serialize, Deserialize: Endpoint_to_json(p, sb), Endpoint_from_json_str(text)
+# Debug:                  Endpoint_debug(p, sb, 0), the text Rust's {:?} gives
+# The list is fixed: a program cannot add a derive of its own.
+
+#derive(accessors)
+#derive(Serialize)
+#derive(Deserialize)
+#derive(Debug)
+struct Endpoint { host: Str; port: u16; }
+
+fn test_derive_accessors(): i64 {
+    var ep = Endpoint { str_from("db"), 0 };
+    Endpoint_set_port(&ep, 443);
+    assert(str_eq(Endpoint_host(&ep), "db"), "derived getter host");
+    assert_eq(Endpoint_port(&ep), 443, "derived getter port");
+    return 0;
+}
+
+fn test_derive_text(): i64 {
+    var ep = Endpoint { str_from("db"), 443 };
+
+    var json = str_builder_new();
+    Endpoint_to_json(&ep, json);
+    var text: Str = str_builder_build(json);
+    assert(str_eq(text, "{\"host\":\"db\",\"port\":443}"), "derived JSON writer");
+
+    var back: Endpoint = Endpoint_from_json_str(str_data(text));
+    assert_eq(back.port, 443, "derived JSON reader");
+
+    var debug = str_builder_new();
+    Endpoint_debug(&ep, debug, 0);
+    var shown: Str = str_builder_build(debug);
+    assert(str_eq(shown, "Endpoint { host: \"db\", port: 443 }"), "derived debug text");
+    return 0;
+}
+
+# What the accessors derive writes, by hand. A struct's field does the same.
+struct Config { host; port; }
+
+fn Config_new(host, port): *Config {
+    var c: Config = alloc(sizeof(Config));
+    c.host = host;
+    c.port = port;
+    return c;
+}
+
+fn Config_host(c: *Config): i64 { return c.host; }
+fn Config_port(c: *Config): i64 { return c.port; }
+
+fn test_convention_codegen(): i64 {
+    var cfg = Config_new(8080, 443);
+    assert_eq(Config_host(cfg), 8080, "cfg host");
+    assert_eq(Config_port(cfg), 443, "cfg port");
+    return 0;
+}
+
+# ================================================================
+# Operators on a struct
+# ================================================================
+# `a + b` calls Vec2_add, and `-`, `*` and `/` call _sub, _mul and _div. Those
+# four only: `a == b` on a struct is refused, so write a named fn for it.
 
 struct Vec2 { x; y; }
 
 fn Vec2_add(a: Vec2, b: Vec2): Vec2 {
-    var r: Vec2 = Vec2 { a.x + b.x, a.y + b.y };
+    var r = Vec2 { a.x + b.x, a.y + b.y };
     return r;
 }
 
-fn test_operator_overload() {
+fn test_operator_overload(): i64 {
     var a = Vec2 { 1, 2 };
     var b = Vec2 { 3, 4 };
-    var c = a + b;              # the compiler calls Vec2_add(a, b)
+    var c: Vec2 = a + b;        # the compiler calls Vec2_add(a, b)
     assert_eq(c.x, 4, "vec2 add x");
     assert_eq(c.y, 6, "vec2 add y");
     return 0;
@@ -89,81 +137,68 @@ fn test_operator_overload() {
 # ================================================================
 # Function-like #define: textual substitution
 # ================================================================
+# As in C, the text is pasted: parenthesise each parameter and the whole body.
+# A generic fn is checked and evaluates its argument once, so prefer one.
 #define SQUARE(x) ((x) * (x))
+fn square<T>(x: T): T { return x * x; }
 
-fn test_function_like_macro() {
+var _calls = 0;
+fn next(): i64 {
+    _calls += 1;
+    return 3;
+}
+
+fn test_function_like_macro(): i64 {
     assert_eq(SQUARE(7), 49, "SQUARE(7)");
     # The parentheses in the body are what make this 9, not 2 + 1*2 + 1 = 5.
     assert_eq(SQUARE(2 + 1), 9, "SQUARE(2 + 1) with a parenthesised body");
+
+    # TRAP: the argument's text is pasted twice, so it runs twice.
+    _calls = 0;
+    assert_eq(SQUARE(next()), 9, "the macro's value is right");
+    assert_eq(_calls, 2, "but its argument ran twice");
+    _calls = 0;
+    assert_eq(square(next()), 9, "the generic fn's value");
+    assert_eq(_calls, 1, "and its argument ran once");
     return 0;
 }
 
 # ================================================================
-# Code generation via convention (no macros needed)
+# Conditional compilation
 # ================================================================
-# Where Rust uses macros for code generation, Cyrius uses:
-#   1. Functions — extract repeated patterns into functions
-#   2. Vtable pattern — dynamic dispatch via function pointers
-#   3. include — share code between files by textual inclusion
-#   4. Naming conventions — StructName_method for methods
-#
-# Example: a "constructor + accessors" is just functions following
-# the naming convention — written by hand below, or generated by the
-# compiler with #derive(accessors) (Endpoint further down).
+# `#ifdef` asks whether a name is defined, `#if` compares its value. The arm
+# not taken is never compiled. `cyrius build -D TRACE` defines a name from outside.
+#define LEVEL 2
 
-fn Config_new(host, port) {
-    var cfg = alloc(16);
-    store64(cfg, host);
-    store64(cfg + 8, port);
-    return cfg;
-}
-
-fn Config_host(cfg) { return load64(cfg); }
-fn Config_port(cfg) { return load64(cfg + 8); }
-
-fn test_convention_codegen() {
-    var cfg = Config_new(8080, 443);
-    assert_eq(Config_host(cfg), 8080, "cfg host");
-    assert_eq(Config_port(cfg), 443, "cfg port");
+fn test_conditional(): i64 {
+    var mode = 0;
+    #if LEVEL == 1
+    mode = 10;
+    #elif LEVEL == 2
+    mode = 20;
+    #endif
+    #ifdef NEVER_DEFINED
+    this line is not Cyrius, and is not compiled
+    #endif
+    assert_eq(mode, 20, "#elif took the LEVEL 2 arm");
     return 0;
 }
 
-# The same accessors, generated: #derive(accessors) emits
-# Endpoint_host / Endpoint_set_host / Endpoint_port / Endpoint_set_port.
-#derive(accessors)
-struct Endpoint { host; port; }
+# What there is no equivalent of: macros over tokens or trees, hygiene (a
+# #define's body is pasted as text), variadic macros (a fn may be variadic),
+# token pasting (`##`) and stringifying (`#`).
 
-fn test_derive_accessors() {
-    var ep = alloc(16);
-    Endpoint_set_host(ep, 8080);
-    Endpoint_set_port(ep, 443);
-    assert_eq(Endpoint_host(ep), 8080, "derived getter host");
-    assert_eq(Endpoint_port(ep), 443, "derived getter port");
-    return 0;
-}
-
-# ================================================================
-# Comparison: what Cyrius does NOT have
-# ================================================================
-#   - No declarative macros (no macro_rules! equivalent)
-#   - No procedural macros (no AST manipulation; #derive is built in)
-#   - No hygiene (a #define body is pasted as text)
-#   - No variadic macros (but fns may be variadic, `fn f(n, ...)`, and
-#     take defaults / named arguments since 6.7.7)
-#   - No token pasting (no ## operator)
-#   - No stringify (no # operator)
-#
-# The tradeoff: simpler compiler, simpler mental model.
-# The cost: more boilerplate, naming discipline required.
-
-fn main() {
+fn main(): i64 {
     alloc_init();
     test_constants();
+    test_derive_accessors();
+    test_derive_text();
+    test_convention_codegen();
     test_operator_overload();
     test_function_like_macro();
-    test_convention_codegen();
-    test_derive_accessors();
+    test_conditional();
     return assert_summary();
 }
+
 var exit_code = main();
-syscall(60, exit_code);
+sys_exit_group(exit_code);

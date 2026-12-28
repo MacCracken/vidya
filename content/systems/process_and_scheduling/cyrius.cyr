@@ -1,93 +1,97 @@
-# Process and Scheduling -- Cyrius reference
-# Patterns from AGNOS: process table, context switch, round-robin scheduler
+# Vidya — Process and Scheduling — Cyrius reference (runnable)
+#
+# The process table and the round-robin scheduler of the AGNOS kernel. A process that is
+# not running is only a record: its state and every register it had. Switching to another
+# one means copying the CPU's registers into one record and loading them from the next.
+#
+# The timer interrupt does it. Its handler pushes the registers it may change, and the CPU
+# has pushed the rest of what is needed to return, so the interrupted process lies on the
+# stack as an IsrFrame. The kernel saves that frame into the table, writes another process's
+# registers in its place, and the handler returns into the other process.
 
-include "lib/string.cyr"
-include "lib/fmt.cyr"
-include "lib/alloc.cyr"
 include "lib/assert.cyr"
 
-# Process states
-fn PROC_HALTED() { return 0; }
-fn PROC_READY() { return 1; }
-fn PROC_RUNNING() { return 2; }
+enum ProcState { PROC_HALTED = 0; PROC_READY = 1; PROC_RUNNING = 2; }
 
-# Process context: 168 bytes (21 fields x 8 bytes)
-# Layout: pid state rsp rip rax rbx rcx rdx rsi rdi rbp r8-r15 rflags cr3
-# Context switch saves/restores all GPRs + RFLAGS + RSP + RIP + CR3.
+# 21 words: the general registers, and RFLAGS, RIP and RSP, which say where the process was.
+# CR3 is its page table.
+struct Proc {
+    pid;
+    state: ProcState;
+    rsp; rip;
+    rax; rbx; rcx; rdx; rsi; rdi; rbp;
+    r8; r9; r10; r11; r12; r13; r14; r15;
+    rflags;
+    cr3;
+}
+#assert sizeof(Proc) == 168
 
-# ISR stack frame after pushing 9 caller-saved regs:
-#   [rsp+0]=rax [+8]=rcx [+16]=rdx [+24]=rsi [+32]=rdi
-#   [+40]=r8 [+48]=r9 [+56]=r10 [+64]=r11
-#   [+72]=RIP [+80]=CS [+88]=RFLAGS [+96]=RSP [+104]=SS
-# The context switch reads from this frame into the process table,
-# then writes the new process's saved state back onto the frame.
-# When the ISR pops and iretq, it resumes the new process.
+# The stack inside the timer handler, lowest address first. The stack grows down, so the
+# last register pushed comes first. The last five words are the CPU's own.
+struct IsrFrame {
+    r11; r10; r9; r8; rdi; rsi; rdx; rcx; rax;
+    rip; cs; rflags; rsp; ss;
+}
 
-fn isr_frame_rip_off() { return 72; }
-fn isr_frame_rsp_off() { return 96; }
-fn isr_frame_rflags_off() { return 88; }
+const PROC_CAP = 4;
+var procs: Proc[PROC_CAP];
 
-# Round-robin scheduler: find next ready process after current
-# Wraps around the process table. Returns current if none ready.
-fn sched_round_robin(current, count, states) {
-    var start = current + 1;
-    var si = 0;
-    while (si < count) {
-        var idx = start + si;
-        if (idx >= count) { idx = idx - count; }
-        if (load64(states + idx * 8) == PROC_READY()) { return idx; }
-        si = si + 1;
+fn proc_at(i): *Proc {
+    var first: *Proc = &procs;
+    return first + i;
+}
+
+# The next ready process after `current`, wrapping around the table, so that each one gets
+# its turn. `current` itself if no other is ready.
+fn sched_round_robin(current): i64 {
+    for i in 1..PROC_CAP {
+        var next = (current + i) % PROC_CAP;
+        if (proc_at(next).state == PROC_READY) { return next; }
     }
     return current;
 }
 
-# Ring 3 transition via iretq:
-# Write 5 values to a fixed address (e.g., 0x7000):
-#   [0]=RIP [8]=CS(0x23) [16]=RFLAGS(0x202) [24]=RSP [32]=SS(0x1B)
-# Then: mov rsp, 0x7000; iretq
-# IMPORTANT: do NOT push to the current stack -- the compiler manages RSP
-# for local variables and will interleave stack operations between pushes.
+# Entering ring 3 for the first time uses the same instruction: put the CPU's five words in
+# memory, point RSP at them and run iretq.
+#   [0] RIP   [8] CS = 0x23   [16] RFLAGS = 0x202   [24] RSP   [32] SS = 0x1B
+# Store them at a fixed address and do not push them from separate `asm` blocks: between
+# two blocks the compiler may use the stack for its own temporaries.
 
-fn test_states() {
-    # The scheduler compares against PROC_READY, so the three states must be
-    # distinct codes (a RUNNING process must never look READY).
-    assert_neq(PROC_HALTED(), PROC_READY(), "halted != ready");
-    assert_neq(PROC_RUNNING(), PROC_READY(), "running != ready");
-    assert_neq(PROC_HALTED(), PROC_RUNNING(), "halted != running");
+# === Tests ===
+
+fn test_states(): i64 {
+    # The scheduler compares against PROC_READY, so no other state may share its value.
+    assert_neq(PROC_HALTED, PROC_READY, "halted != ready");
+    assert_neq(PROC_RUNNING, PROC_READY, "running != ready");
+    assert_neq(PROC_HALTED, PROC_RUNNING, "halted != running");
     return 0;
 }
 
-fn test_scheduler() {
-    # Simulate 4 processes: 0=running, 1=halted, 2=ready, 3=ready
-    var states: i64[4];         # 4 i64 slots; a bare fn-local `var states[4]` is 4 BYTES
-    store64(&states, 2);
-    store64(&states + 8, 0);
-    store64(&states + 16, 1);
-    store64(&states + 24, 1);
-    # Current=0, should pick 2 (first ready after 0)
-    assert_eq(sched_round_robin(0, 4, &states), 2, "picks proc 2");
-    # Current=2, should pick 3
-    assert_eq(sched_round_robin(2, 4, &states), 3, "picks proc 3");
-    # Current=3, should wrap to 2
-    assert_eq(sched_round_robin(3, 4, &states), 2, "wraps to proc 2");
+fn test_scheduler(): i64 {
+    proc_at(0).state = PROC_RUNNING;
+    proc_at(1).state = PROC_HALTED;
+    proc_at(2).state = PROC_READY;
+    proc_at(3).state = PROC_READY;
+    assert_eq(sched_round_robin(0), 2, "picks proc 2");
+    assert_eq(sched_round_robin(2), 3, "picks proc 3");
+    assert_eq(sched_round_robin(3), 2, "wraps to proc 2");
     return 0;
 }
 
-fn test_isr_offsets() {
-    # The CPU frame starts right above the 9 pushed registers, and its
-    # fields are RIP, CS, RFLAGS, RSP, SS at 8-byte steps.
-    assert_eq(isr_frame_rip_off(), 9 * 8, "rip just above 9 pushed regs");
-    assert_eq(isr_frame_rflags_off(), isr_frame_rip_off() + 2 * 8, "rflags = rip + 16 (after CS)");
-    assert_eq(isr_frame_rsp_off(), isr_frame_rip_off() + 3 * 8, "rsp = rip + 24");
+fn test_isr_offsets(): i64 {
+    var rip = offsetof(IsrFrame, rip);
+    assert_eq(rip, 9 * 8, "rip just above 9 pushed regs");
+    assert_eq(offsetof(IsrFrame, rflags), rip + 2 * 8, "rflags = rip + 16 (after CS)");
+    assert_eq(offsetof(IsrFrame, rsp), rip + 3 * 8, "rsp = rip + 24");
     return 0;
 }
 
-fn main() {
-    alloc_init();
+fn main(): i64 {
     test_states();
     test_scheduler();
     test_isr_offsets();
     return assert_summary();
 }
+
 var exit_code = main();
-syscall(60, exit_code);
+sys_exit_group(exit_code);

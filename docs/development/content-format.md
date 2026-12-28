@@ -150,6 +150,23 @@ These yield an empty explanation: a C `/* … */` block, a Python module docstri
 fn main() { }
 ```
 
+### Cyrius Notes
+
+- Write it as Cyrius is now, not as older examples elsewhere have it. The
+  `current_idioms` entry in `content/cyrius/language/agents.cyml` puts the
+  current form beside each old one.
+- Work outside the project: there `cyrius build` takes 0.02 s, and
+  `cyrius run` in this tree 0.8 s, because it resolves the dependencies each time.
+  Link the pinned library beside a copy of the file:
+  `ln -s ~/.cyrius/versions/<pin>/lib lib`, then
+  `cyrius build --strict x.cyr x && ./x`.
+- Build it once more with `--bounds` and run that. It checks every `a[i]` against
+  the array's length, which the gate does not. It cannot check
+  `store64(&a + i * 8, v)`, one more reason to write the subscript.
+- Then run the gate, which compiles the example with the project's libraries. A fn
+  that shares a name with one of theirs (`is_digit` is vyakarana's) is a
+  `duplicate fn` there and nowhere else, and fails.
+
 ### OpenQASM Notes
 
 - Use `OPENQASM 3.1;` and `include "stdgates.inc";` (built into the

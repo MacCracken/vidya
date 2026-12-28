@@ -1,318 +1,237 @@
 # Vidya — LLM Inference (Decoding) — Cyrius reference (runnable)
 #
-# Three primitives, all integer arithmetic:
+# Three primitives, all in integer arithmetic:
+#   1. Greedy decoding: argmax over the next-token logits.
+#   2. Top-k filter: keep the K highest logits, mask the others to NEG_INF.
+#   3. Autoregressive loop: look up the logits for the current token, pick the
+#      next one, feed it back in; stop at EOS or at max_length.
 #
-#   1. Greedy decoding: argmax over next-token logits
-#   2. Top-k filter:    keep only the K highest logits, others → NEG_INF
-#   3. Autoregressive loop: starting token + bigram table →
-#                           generated sequence; terminates on EOS
-#                           or when max_length reached
-#
-# Skipping temperature / softmax / random sampling — those need
-# either exp() or a portable PRNG. Both belong in concept.toml as
-# best practices and gotchas; the runnable code stays integer-only
-# so every port (including asm + shell) can produce bit-identical
-# output. (vidya 2.9.4: this port masks filtered logits with NEG_INF,
-# not 0 — see topk_filter.)
-#
-# Vocabulary (8 tokens):
-#   0 = UNK   (unknown / out-of-vocabulary)
-#   1 = EOS   (end-of-sequence — terminates decode loop)
-#   2 = "hello"
-#   3 = "world"
-#   4 = "foo"
-#   5 = "bar"
-#   6 = "the"
-#   7 = "end"
-#
-# Bigram next-token logits table: bigram[prev][next] = i64.
-# Hand-designed so greedy decode from "hello" produces:
-#   hello → world → the → end → <EOS>
+# Temperature, softmax and random sampling are left out: they need exp() or a
+# random generator, and the output here must be the same bits in every port.
 
 include "lib/string.cyr"
 include "lib/fmt.cyr"
 include "lib/alloc.cyr"
 include "lib/assert.cyr"
 
-var VOCAB_SIZE = 8;
-var TOK_UNK = 0;
-var TOK_EOS = 1;
+enum Token {
+    TOK_UNK;                # unknown / out-of-vocabulary
+    TOK_EOS;                # end of sequence: stops the decode loop
+    TOK_HELLO;
+    TOK_WORLD;
+    TOK_FOO;
+    TOK_BAR;
+    TOK_THE;
+    TOK_END;
+    VOCAB_SIZE;             # the number of tokens above
+}
 
 # Mask value for filtered logits. NOT 0: a zeroed logit still wins argmax
 # whenever every kept logit is negative, and softmax gives it exp(0) = 1
 # worth of weight. The most negative i64 + 1 (so negating it cannot
 # overflow) loses every comparison, standing in for -inf.
-var NEG_INF = 0 - 0x7FFFFFFFFFFFFFFF;
+const NEG_INF = -0x7FFFFFFFFFFFFFFF;
 
-# === Bigram table: 8 prev × 8 next = 64 i64 cells ===
-var bigram: i64[64];     # 64 × 8 bytes
-
-fn init_bigram_table() {
-    # Zero everything first.
-    var i = 0;
-    while (i < 64) {
-        store64(&bigram + i * 8, 0);
-        i = i + 1;
-    }
-    # After UNK (0): no preference (all zero, argmax → 0).
-    # After EOS (1): irrelevant (loop should already have stopped).
-    # After "hello" (2): predict "world" (3).
-    store64(&bigram + (2 * VOCAB_SIZE + 3) * 8, 1000);
-    store64(&bigram + (2 * VOCAB_SIZE + 4) * 8, 100);
-    # After "world" (3): predict "the" (6).
-    store64(&bigram + (3 * VOCAB_SIZE + 6) * 8, 800);
-    store64(&bigram + (3 * VOCAB_SIZE + 5) * 8, 200);
-    # After "foo" (4): predict "bar" (5).
-    store64(&bigram + (4 * VOCAB_SIZE + 5) * 8, 700);
-    # After "bar" (5): predict EOS (1).
-    store64(&bigram + (5 * VOCAB_SIZE + 1) * 8, 600);
-    # After "the" (6): predict "end" (7).
-    store64(&bigram + (6 * VOCAB_SIZE + 7) * 8, 900);
-    store64(&bigram + (6 * VOCAB_SIZE + 3) * 8, 100);
-    # After "end" (7): predict EOS (1).
-    store64(&bigram + (7 * VOCAB_SIZE + 1) * 8, 950);
-}
+# === Bigram table: the logits of each next token (column) after a token (row) ===
+# Chosen so greedy decoding from "hello" gives: world → the → end → EOS.
+var bigram: i64[VOCAB_SIZE * VOCAB_SIZE] = {
+    # UNK, EOS, hello, world, foo, bar, the, end
+    0, 0, 0, 0, 0, 0, 0, 0,         # UNK: no preference
+    0, 0, 0, 0, 0, 0, 0, 0,         # EOS: never looked up, the loop has stopped
+    0, 0, 0, 1000, 100, 0, 0, 0,    # hello → world
+    0, 0, 0, 0, 0, 200, 800, 0,     # world → the
+    0, 0, 0, 0, 0, 700, 0, 0,       # foo → bar
+    0, 600, 0, 0, 0, 0, 0, 0,       # bar → EOS
+    0, 0, 0, 100, 0, 0, 0, 900,     # the → end
+    0, 950, 0, 0, 0, 0, 0, 0,       # end → EOS
+};
 
 # === Greedy decoding: argmax over logits ===
-# First-found wins on ties (matches numpy / torch convention).
-fn argmax_logits(logits, n_vocab) {
-    var best_idx = 0;
-    var best_val = load64(logits);
-    var i = 1;
-    while (i < n_vocab) {
-        var v = load64(logits + i * 8);
-        if (v > best_val) {
-            best_val = v;
-            best_idx = i;
-        }
-        i = i + 1;
+# The first of equal values wins, as in numpy and torch.
+fn argmax_logits(logits: *i64, n_vocab): i64 {
+    var best = 0;
+    for i in 1..n_vocab {
+        if (logits[i] > logits[best]) { best = i; }
     }
-    return best_idx;
+    return best;
 }
 
 # === Top-k filter: mask everything below the k-th-highest logit ===
-# In-place modification of logits buffer. Naive O(N*K) implementation
-# (loop K times, find max, mark it as "kept", set to a sentinel). For
-# educational corpus example; production uses a min-heap for O(N log K).
-fn topk_filter(logits, n_vocab, k) {
-    # We need to remember which indices to keep — track in a separate
-    # marks buffer. For simplicity, scratch-zero a marks[] of size
-    # n_vocab, then loop k times finding+marking the max.
-    var marks[64];        # vocab cap = 8 fits, this allows up to 8.
-    var i = 0;
-    while (i < n_vocab) {
-        store64(&marks + i * 8, 0);
-        i = i + 1;
+# Edits `logits` in place and returns how many it kept. Each round keeps the
+# highest logit not kept yet, O(N×K); production uses a min-heap, O(N log K).
+fn topk_filter(logits: *i64, n_vocab, k): i64 {
+    var keep: bool[VOCAB_SIZE];
+    for i in 0..n_vocab { keep[i] = false; }
+
+    var kept = 0;
+    while (kept < k) {
+        var best = -1;
+        for i in 0..n_vocab {
+            if (!keep[i] && (best < 0 || logits[i] > logits[best])) { best = i; }
+        }
+        if (best < 0) { break; }            # k > n_vocab: nothing left to keep
+        keep[best] = true;
+        kept += 1;
     }
 
-    # Find top-k by repeated argmax-on-unmarked.
-    var picked = 0;
-    while (picked < k) {
-        var best_idx = 0 - 1;
-        var best_val = 0;
-        var first = 1;
-        var j = 0;
-        while (j < n_vocab) {
-            if (load64(&marks + j * 8) == 0) {
-                var v = load64(logits + j * 8);
-                if (first == 1) {
-                    best_idx = j;
-                    best_val = v;
-                    first = 0;
-                } else {
-                    if (v > best_val) {
-                        best_val = v;
-                        best_idx = j;
-                    }
-                }
-            }
-            j = j + 1;
-        }
-        if (best_idx < 0) { return picked; }
-        store64(&marks + best_idx * 8, 1);
-        picked = picked + 1;
+    for i in 0..n_vocab {
+        if (!keep[i]) { logits[i] = NEG_INF; }
     }
-
-    # Mask unmarked logits to NEG_INF (keep only top-k).
-    var m = 0;
-    while (m < n_vocab) {
-        if (load64(&marks + m * 8) == 0) {
-            store64(logits + m * 8, NEG_INF);
-        }
-        m = m + 1;
-    }
-    return picked;
+    return kept;
 }
 
-# === Bigram lookup: copy logits row for prev_token ===
-fn bigram_logits(prev_token, dest, n_vocab) {
-    var i = 0;
-    while (i < n_vocab) {
-        var v = load64(&bigram + (prev_token * n_vocab + i) * 8);
-        store64(dest + i * 8, v);
-        i = i + 1;
-    }
+# === Bigram lookup: copy the logits row for prev_token ===
+# A copy, because a filter like topk_filter edits its logits in place.
+fn bigram_logits(prev_token: Token, dest: *i64, n_vocab): i64 {
+    for i in 0..n_vocab { dest[i] = bigram[prev_token * n_vocab + i]; }
+    return 0;
 }
 
 # === Autoregressive decode loop ===
-# Starting from `start_token`, generate next tokens via bigram +
-# argmax until EOS is produced OR max_length is reached.
-# Writes generated sequence to `output` buffer; returns count.
-# The starting token is NOT included in the output.
-fn decode_sequence(start_token, output, max_length) {
-    var logits_buf[64];     # 8 i64s
+# Writes the tokens that follow `start_token` (which is not itself written) to
+# `output` and returns their count: up to and including EOS, or max_length.
+fn decode_sequence(start_token: Token, output: *i64, max_length): i64 {
+    var logits: i64[VOCAB_SIZE];
     var current = start_token;
-    var count = 0;
-    while (count < max_length) {
-        bigram_logits(current, &logits_buf, VOCAB_SIZE);
-        var next_tok = argmax_logits(&logits_buf, VOCAB_SIZE);
-        store64(output + count * 8, next_tok);
-        count = count + 1;
-        if (next_tok == TOK_EOS) { return count; }
-        current = next_tok;
+    for i in 0..max_length {
+        bigram_logits(current, &logits, VOCAB_SIZE);
+        current = argmax_logits(&logits, VOCAB_SIZE);
+        output[i] = current;
+        if (current == TOK_EOS) { return i + 1; }
     }
-    return count;
+    return max_length;
 }
 
 # === Test scratch buffers ===
-var test_logits: i64[8];
-var output_buf: i64[16];      # up to 16 tokens
+var test_logits: i64[VOCAB_SIZE];
+var output_buf: i64[16];
 
 # === Tests ===
 
-fn test_argmax_picks_max() {
-    store64(&test_logits + 0,  100);
-    store64(&test_logits + 8,  500);
-    store64(&test_logits + 16, 200);
-    store64(&test_logits + 24, 300);
+fn test_argmax_picks_max(): i64 {
+    test_logits[0] = 100;
+    test_logits[1] = 500;
+    test_logits[2] = 200;
+    test_logits[3] = 300;
     var idx = argmax_logits(&test_logits, 4);
     assert_eq(idx, 1, "argmax picks index 1 (value 500)");
     return 0;
 }
 
-fn test_argmax_first_found_on_ties() {
-    store64(&test_logits + 0,  100);
-    store64(&test_logits + 8,  500);
-    store64(&test_logits + 16, 500);
+fn test_argmax_first_found_on_ties(): i64 {
+    test_logits[0] = 100;
+    test_logits[1] = 500;
+    test_logits[2] = 500;
     var idx = argmax_logits(&test_logits, 3);
     assert_eq(idx, 1, "first-found wins on ties");
     return 0;
 }
 
-fn test_argmax_negative_logits() {
-    store64(&test_logits + 0,  0 - 100);
-    store64(&test_logits + 8,  0 - 50);
-    store64(&test_logits + 16, 0 - 200);
+fn test_argmax_negative_logits(): i64 {
+    test_logits[0] = -100;
+    test_logits[1] = -50;
+    test_logits[2] = -200;
     var idx = argmax_logits(&test_logits, 3);
     assert_eq(idx, 1, "argmax over negatives picks max (least negative)");
     return 0;
 }
 
-fn test_topk_keeps_top3() {
+fn test_topk_keeps_top3(): i64 {
     # Logits: [10, 50, 30, 20, 40, 5, 60, 25]
-    store64(&test_logits + 0,  10);
-    store64(&test_logits + 8,  50);
-    store64(&test_logits + 16, 30);
-    store64(&test_logits + 24, 20);
-    store64(&test_logits + 32, 40);
-    store64(&test_logits + 40, 5);
-    store64(&test_logits + 48, 60);
-    store64(&test_logits + 56, 25);
+    test_logits[0] = 10;
+    test_logits[1] = 50;
+    test_logits[2] = 30;
+    test_logits[3] = 20;
+    test_logits[4] = 40;
+    test_logits[5] = 5;
+    test_logits[6] = 60;
+    test_logits[7] = 25;
     var picked = topk_filter(&test_logits, 8, 3);
     assert_eq(picked, 3, "topk picked 3");
     # Top 3 are 60 (idx 6), 50 (idx 1), 40 (idx 4) — these stay.
-    assert_eq(load64(&test_logits + 48), 60, "idx 6 (top) kept");
-    assert_eq(load64(&test_logits + 8), 50,  "idx 1 kept");
-    assert_eq(load64(&test_logits + 32), 40, "idx 4 kept");
+    assert_eq(test_logits[6], 60, "idx 6 (top) kept");
+    assert_eq(test_logits[1], 50, "idx 1 kept");
+    assert_eq(test_logits[4], 40, "idx 4 kept");
     # Others masked to NEG_INF.
-    assert_eq(load64(&test_logits + 0), NEG_INF,   "idx 0 masked");
-    assert_eq(load64(&test_logits + 16), NEG_INF,  "idx 2 masked");
-    assert_eq(load64(&test_logits + 24), NEG_INF,  "idx 3 masked");
-    assert_eq(load64(&test_logits + 40), NEG_INF,  "idx 5 masked");
-    assert_eq(load64(&test_logits + 56), NEG_INF,  "idx 7 masked");
+    assert_eq(test_logits[0], NEG_INF, "idx 0 masked");
+    assert_eq(test_logits[2], NEG_INF, "idx 2 masked");
+    assert_eq(test_logits[3], NEG_INF, "idx 3 masked");
+    assert_eq(test_logits[5], NEG_INF, "idx 5 masked");
+    assert_eq(test_logits[7], NEG_INF, "idx 7 masked");
     return 0;
 }
 
-fn test_topk_mask_beats_negative_survivors() {
+fn test_topk_mask_beats_negative_survivors(): i64 {
     # All-negative logits: with a 0 mask the filtered idx 0 would read 0 and
     # win argmax over the kept -3. NEG_INF keeps the survivor on top.
-    store64(&test_logits + 0,  0 - 5);
-    store64(&test_logits + 8,  0 - 3);
-    store64(&test_logits + 16, 0 - 10);
+    test_logits[0] = -5;
+    test_logits[1] = -3;
+    test_logits[2] = -10;
     topk_filter(&test_logits, 3, 1);
     assert_eq(argmax_logits(&test_logits, 3), 1, "top-1 survivor (-3) still wins argmax");
     return 0;
 }
 
-fn test_topk_k_equals_n_keeps_all() {
-    store64(&test_logits + 0,  1);
-    store64(&test_logits + 8,  2);
-    store64(&test_logits + 16, 3);
+fn test_topk_k_equals_n_keeps_all(): i64 {
+    test_logits[0] = 1;
+    test_logits[1] = 2;
+    test_logits[2] = 3;
     var picked = topk_filter(&test_logits, 3, 3);
     assert_eq(picked, 3, "topk(3, 3) keeps all 3");
-    assert_eq(load64(&test_logits + 0), 1, "all preserved");
-    assert_eq(load64(&test_logits + 8), 2, "all preserved");
-    assert_eq(load64(&test_logits + 16), 3, "all preserved");
+    assert_eq(test_logits[0], 1, "all preserved");
+    assert_eq(test_logits[1], 2, "all preserved");
+    assert_eq(test_logits[2], 3, "all preserved");
     return 0;
 }
 
-fn test_bigram_lookup() {
-    init_bigram_table();
-    bigram_logits(2, &test_logits, VOCAB_SIZE);     # after "hello"
+fn test_bigram_lookup(): i64 {
+    bigram_logits(TOK_HELLO, &test_logits, VOCAB_SIZE);
     var next_tok = argmax_logits(&test_logits, VOCAB_SIZE);
-    assert_eq(next_tok, 3, "after hello (2), argmax → world (3)");
+    assert_eq(next_tok, TOK_WORLD, "after hello (2), argmax → world (3)");
     return 0;
 }
 
-fn test_decode_hello_to_eos() {
-    init_bigram_table();
-    var n = decode_sequence(2, &output_buf, 10);    # start "hello"
+fn test_decode_hello_to_eos(): i64 {
+    var n = decode_sequence(TOK_HELLO, &output_buf, 10);
     # Expected sequence: world (3), the (6), end (7), EOS (1)
     assert_eq(n, 4, "decode produced 4 tokens");
-    assert_eq(load64(&output_buf + 0),  3, "tok[0] = world");
-    assert_eq(load64(&output_buf + 8),  6, "tok[1] = the");
-    assert_eq(load64(&output_buf + 16), 7, "tok[2] = end");
-    assert_eq(load64(&output_buf + 24), 1, "tok[3] = EOS");
+    assert_eq(output_buf[0], TOK_WORLD, "tok[0] = world");
+    assert_eq(output_buf[1], TOK_THE, "tok[1] = the");
+    assert_eq(output_buf[2], TOK_END, "tok[2] = end");
+    assert_eq(output_buf[3], TOK_EOS, "tok[3] = EOS");
     return 0;
 }
 
-fn test_decode_terminates_on_eos_in_short_chain() {
-    init_bigram_table();
+fn test_decode_terminates_on_eos_in_short_chain(): i64 {
     # Start with "bar" (5) → next is EOS.
-    var n = decode_sequence(5, &output_buf, 10);
+    var n = decode_sequence(TOK_BAR, &output_buf, 10);
     assert_eq(n, 1, "decode produced 1 token before EOS");
-    assert_eq(load64(&output_buf + 0), 1, "tok[0] = EOS");
+    assert_eq(output_buf[0], TOK_EOS, "tok[0] = EOS");
     return 0;
 }
 
-fn test_decode_respects_max_length() {
-    init_bigram_table();
+fn test_decode_respects_max_length(): i64 {
     # Start "hello", but cap at 2 — no EOS produced.
-    var n = decode_sequence(2, &output_buf, 2);
+    var n = decode_sequence(TOK_HELLO, &output_buf, 2);
     assert_eq(n, 2, "decode capped at max_length=2");
-    assert_eq(load64(&output_buf + 0), 3, "tok[0] = world");
-    assert_eq(load64(&output_buf + 8), 6, "tok[1] = the");
+    assert_eq(output_buf[0], TOK_WORLD, "tok[0] = world");
+    assert_eq(output_buf[1], TOK_THE, "tok[1] = the");
     return 0;
 }
 
-fn test_decode_deterministic() {
-    init_bigram_table();
-    var n1 = decode_sequence(2, &output_buf, 10);
+fn test_decode_deterministic(): i64 {
+    var n1 = decode_sequence(TOK_HELLO, &output_buf, 10);
     # Capture first run's EOS position.
-    var first_eos = load64(&output_buf + 24);
+    var first_eos = output_buf[3];
     # Wipe + run again.
-    var i = 0;
-    while (i < 4) {
-        store64(&output_buf + i * 8, 0 - 999);
-        i = i + 1;
-    }
-    var n2 = decode_sequence(2, &output_buf, 10);
+    for i in 0..n1 { output_buf[i] = -999; }
+    var n2 = decode_sequence(TOK_HELLO, &output_buf, 10);
     assert_eq(n2, n1, "second run produces same length");
-    assert_eq(load64(&output_buf + 24), first_eos, "second run produces same final tok");
+    assert_eq(output_buf[3], first_eos, "second run produces same final tok");
     return 0;
 }
 
-fn main() {
+fn main(): i64 {
     alloc_init();
     test_group("inference");
 
@@ -331,5 +250,5 @@ fn main() {
     return assert_summary();
 }
 
-var r = main();
-syscall(SYS_EXIT, r);
+var exit_code = main();
+sys_exit_group(exit_code);

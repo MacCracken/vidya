@@ -32,7 +32,9 @@ tok_abcabc:   .byte 0, 'A', 0, 'B', 0, 'C', 3, 6
 exp_abcabc:   .ascii "ABCABCABC"
 .equ exp_abcabc_len, . - exp_abcabc
 
-tok_bomb:     .byte 1, 200
+// A literal, then a match claiming length 200. The literal makes the
+// match's offset valid, so only the length guard can reject it.
+tok_bomb:     .byte 0, 'A', 1, 200
 .equ tok_bomb_len, . - tok_bomb
 
 tok_back:     .byte 200, 5        // match 200 bytes back with no output yet

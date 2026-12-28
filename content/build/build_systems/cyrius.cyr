@@ -8,100 +8,93 @@
 # signature" (an integer). A target's INPUT signature mixes its own
 # source with the OUTPUT signatures of its dependencies; if that differs
 # from the signature it was last built against, the target is dirty and
-# rebuilds. Editing a source changes its signature, which transitively
-# re-dirties everything downstream — exactly how mtime/hash-based tools
-# (make, ninja, bazel) decide what to redo.
+# rebuilds. So an edited source re-dirties everything downstream, as in
+# the tools that hash their inputs (bazel) or compare mtimes (make).
 
 include "lib/string.cyr"
 include "lib/fmt.cyr"
 include "lib/alloc.cyr"
 include "lib/assert.cyr"
 
-# --- Capacity / signature params ---
-var MAXD = 8;            # max deps per target
-var HB = 131;           # signature polynomial base
-var HM = 1000003;       # signature modulus (prime; keeps values < 2^53)
+const MAX_TARGETS = 16;
+const MAX_DEPS = 8;          # per target
+const SIG_BASE = 131;        # signature polynomial base
+const SIG_MOD = 1000003;     # signature modulus (prime)
+const NEVER_BUILT = -1;      # no signature is negative
 
-# --- Target table (parallel i64 arrays, element t at byte offset t*8) ---
-# NB: a TOP-LEVEL bare `var x[N]` is N i64 SLOTS (8N bytes); only a
-# fn-local one is N bytes. The typed form says what it holds either way:
-# `var t_src: i64[16];` is 16 targets, 128 bytes, at top level or not.
-var t_src: i64[16];         # source content signature   (16 targets)
-var t_depcnt: i64[16];      # number of dependencies
-var t_deps: i64[128];       # flat deps: t_deps[t*MAXD + k]  (16*8 slots)
-var t_built: i64[16];       # signature last built against (-1 = never)
-var t_out: i64[16];         # current output signature
-var t_order: i64[16];       # topological order (target ids)
-var t_placed: i64[16];      # topo scratch: placed flag
+struct Target {
+    src;                     # source content signature
+    dep_count;
+    deps: i64[MAX_DEPS];     # target ids
+    built;                   # input signature it was last built against
+    out;                     # current output signature
+    placed: bool;            # already in the build order (bs_topo)
+}
+
+var targets: Target[MAX_TARGETS];
+var order: i64[MAX_TARGETS];         # target ids, dependencies first
 var n_targets = 0;
 
+fn target(id): *Target {
+    var first: *Target = &targets;
+    return first + id;
+}
+
 # --- Construction ---
-fn bs_reset(n) {
+fn bs_reset(n): i64 {
     n_targets = n;
-    var i = 0;
-    while (i < n) {
-        store64(&t_src + i * 8, 0);
-        store64(&t_depcnt + i * 8, 0);
-        store64(&t_built + i * 8, 0 - 1);    # never built
-        store64(&t_out + i * 8, 0);
-        i = i + 1;
+    for id in 0..n {
+        memset(target(id), 0, sizeof(Target));
+        target(id).built = NEVER_BUILT;
     }
     return 0;
 }
 
-fn bs_set_src(t, sig) { store64(&t_src + t * 8, sig); return 0; }
+fn bs_set_src(id, sig): i64 {
+    target(id).src = sig;
+    return 0;
+}
 
-fn bs_add_dep(t, d) {
-    var c = load64(&t_depcnt + t * 8);
-    store64(&t_deps + (t * MAXD + c) * 8, d);
-    store64(&t_depcnt + t * 8, c + 1);
+fn bs_add_dep(id, dep): i64 {
+    var t: *Target = target(id);
+    t.deps[t.dep_count] = dep;
+    t.dep_count += 1;
     return 0;
 }
 
 # --- Topological sort (Kahn-style ready-scan). Writes target ids into
-#     t_order and returns how many were ordered; < n_targets ⇒ a cycle
+#     order and returns how many were ordered; < n_targets ⇒ a cycle
 #     left some targets unreachable. ---
-fn bs_topo() {
-    var i = 0;
-    while (i < n_targets) { store64(&t_placed + i * 8, 0); i = i + 1; }
+fn is_ready(t: *Target): bool {
+    for k in 0..t.dep_count {
+        if (!target(t.deps[k]).placed) { return false; }
+    }
+    return true;
+}
+
+fn bs_topo(): i64 {
+    for id in 0..n_targets { target(id).placed = false; }
     var placed = 0;
-    while (placed < n_targets) {
-        var progress = 0;
-        var t = 0;
-        while (t < n_targets) {
-            if (load64(&t_placed + t * 8) == 0) {
-                # ready iff every dependency is already placed
-                var ready = 1;
-                var k = 0;
-                var dc = load64(&t_depcnt + t * 8);
-                while (k < dc) {
-                    var d = load64(&t_deps + (t * MAXD + k) * 8);
-                    if (load64(&t_placed + d * 8) == 0) { ready = 0; }
-                    k = k + 1;
-                }
-                if (ready == 1) {
-                    store64(&t_order + placed * 8, t);
-                    store64(&t_placed + t * 8, 1);
-                    placed = placed + 1;
-                    progress = 1;
-                }
-            }
-            t = t + 1;
+    var progress = true;
+    while (progress) {                       # a pass that places nothing is the last
+        progress = false;
+        for id in 0..n_targets {
+            var t: *Target = target(id);
+            if (t.placed || !is_ready(t)) { continue; }
+            t.placed = true;
+            order[placed] = id;
+            placed += 1;
+            progress = true;
         }
-        if (progress == 0) { return placed; }   # stuck ⇒ cycle
     }
     return placed;
 }
 
 # --- Input signature: mix this target's source with deps' outputs. ---
-fn bs_sig(t) {
-    var sig = load64(&t_src + t * 8) % HM;
-    var k = 0;
-    var dc = load64(&t_depcnt + t * 8);
-    while (k < dc) {
-        var d = load64(&t_deps + (t * MAXD + k) * 8);
-        sig = (sig * HB + load64(&t_out + d * 8)) % HM;
-        k = k + 1;
+fn bs_sig(t: *Target): i64 {
+    var sig = t.src % SIG_MOD;
+    for k in 0..t.dep_count {
+        sig = (sig * SIG_BASE + target(t.deps[k]).out) % SIG_MOD;
     }
     return sig;
 }
@@ -110,19 +103,16 @@ fn bs_sig(t) {
 #     Output is content-addressed (out == input signature), so a target
 #     whose inputs are unchanged keeps its output and its dependents
 #     stay clean. Returns the number of targets rebuilt. ---
-fn bs_build() {
+fn bs_build(): i64 {
     var ordered = bs_topo();
     var rebuilt = 0;
-    var i = 0;
-    while (i < ordered) {
-        var t = load64(&t_order + i * 8);
+    for i in 0..ordered {
+        var t: *Target = target(order[i]);
         var sig = bs_sig(t);
-        if (sig != load64(&t_built + t * 8)) {
-            store64(&t_out + t * 8, sig);      # produce output
-            store64(&t_built + t * 8, sig);    # remember what we built
-            rebuilt = rebuilt + 1;
-        }
-        i = i + 1;
+        if (sig == t.built) { continue; }
+        t.out = sig;         # produce output
+        t.built = sig;       # remember what we built
+        rebuilt += 1;
     }
     return rebuilt;
 }
@@ -130,7 +120,7 @@ fn bs_build() {
 # === Tests ===
 
 # Classic C build graph:  app(2) <- util.o(0), main.o(1)
-fn build_graph() {
+fn build_graph(): i64 {
     bs_reset(3);
     bs_set_src(0, 1001);     # util.c
     bs_set_src(1, 2002);     # main.c
@@ -140,37 +130,35 @@ fn build_graph() {
     return 0;
 }
 
-fn order_pos(target) {
-    var i = 0;
-    while (i < n_targets) {
-        if (load64(&t_order + i * 8) == target) { return i; }
-        i = i + 1;
+fn order_pos(id): i64 {
+    for i in 0..n_targets {
+        if (order[i] == id) { return i; }
     }
-    return 0 - 1;
+    return -1;
 }
 
-fn test_topo_order() {
+fn test_topo_order(): i64 {
     build_graph();
     assert_eq(bs_topo(), 3, "topo orders all 3 targets");
-    assert_eq(order_pos(2) > order_pos(0), 1, "app built after util.o");
-    assert_eq(order_pos(2) > order_pos(1), 1, "app built after main.o");
+    assert(order_pos(2) > order_pos(0), "app built after util.o");
+    assert(order_pos(2) > order_pos(1), "app built after main.o");
     return 0;
 }
 
-fn test_cold_build_rebuilds_all() {
+fn test_cold_build_rebuilds_all(): i64 {
     build_graph();
     assert_eq(bs_build(), 3, "cold build rebuilds all 3");
     return 0;
 }
 
-fn test_noop_build_rebuilds_none() {
+fn test_noop_build_rebuilds_none(): i64 {
     build_graph();
     bs_build();                       # cold
     assert_eq(bs_build(), 0, "second build (no edits) rebuilds nothing");
     return 0;
 }
 
-fn test_edit_leaf_rebuilds_transitively() {
+fn test_edit_leaf_rebuilds_transitively(): i64 {
     build_graph();
     bs_build();                       # cold: all up to date
     bs_set_src(1, 2999);              # edit main.c
@@ -178,25 +166,25 @@ fn test_edit_leaf_rebuilds_transitively() {
     return 0;
 }
 
-fn test_edit_other_leaf_skips_sibling() {
+fn test_edit_other_leaf_skips_sibling(): i64 {
     build_graph();
     bs_build();
-    var main_built = load64(&t_built + 1 * 8);
+    var main_built = target(1).built;
     bs_set_src(0, 1999);              # edit util.c
     assert_eq(bs_build(), 2, "edit util.c rebuilds util.o + app");
-    assert_eq(load64(&t_built + 1 * 8), main_built, "main.o left untouched");
+    assert_eq(target(1).built, main_built, "main.o left untouched");
     return 0;
 }
 
-fn test_cycle_detected() {
+fn test_cycle_detected(): i64 {
     bs_reset(2);
     bs_add_dep(0, 1);
     bs_add_dep(1, 0);                 # 0 <-> 1 cycle
-    assert_eq(bs_topo() < 2, 1, "cycle leaves targets unordered");
+    assert(bs_topo() < 2, "cycle leaves targets unordered");
     return 0;
 }
 
-fn main() {
+fn main(): i64 {
     alloc_init();
     test_topo_order();
     test_cold_build_rebuilds_all();
@@ -208,4 +196,4 @@ fn main() {
 }
 
 var exit_code = main();
-syscall(60, exit_code);
+sys_exit_group(exit_code);

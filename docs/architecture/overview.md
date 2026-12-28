@@ -4,7 +4,7 @@
 > describes how the two fit together and how the program runs at startup,
 > per-command, and per-HTTP-request.
 >
-> Last updated: v3.0.2.
+> Last updated: v3.0.3.
 
 ## Two Layers
 
@@ -58,8 +58,8 @@ src/
                        # json_*_response builders. Included by
                        # main.cyr and by both test entry points.
 
-lib/                   # Vendored Cyrius stdlib snapshot (80 entries at
-                       # cyrius 6.7.24). Rehydrate with `cyrius lib sync` then
+lib/                   # Vendored Cyrius stdlib snapshot (85 entries at
+                       # cyrius 6.8.5). Rehydrate with `cyrius lib sync` then
                        # `cyrius deps`. Sandhi and sakshi are the
                        # load-bearing service-layer modules:
 ├── sandhi.cyr         # HTTP/TLS/discovery service stdlib

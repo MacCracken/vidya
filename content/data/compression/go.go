@@ -130,8 +130,9 @@ func main() {
 	t3 := encode(s3)
 	mustEq(decode(t3, 512), s3, "Hello roundtrip")
 
-	// 4. Bomb guard
-	bomb := []byte{1, 200}
+	// 4. Bomb guard. A literal comes first, so that the match's offset is
+	// valid and only its length is wrong.
+	bomb := []byte{0, 'A', 1, 200}
 	check(decode(bomb, 10) == nil, "bomb guard rejects oversize")
 	check(decode([]byte{5, 3}, 10) == nil, "decoder rejects an offset past the start of the output")
 

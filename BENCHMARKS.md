@@ -1,8 +1,38 @@
 # Vidya Benchmarks
 
-> **Last run**: 2026-12-28 | **Version**: 3.0.2 | **Platform**: x86_64 Linux | **Cyrius**: 6.7.24
+> **Last run**: 2026-12-28 | **Version**: 3.0.3 | **Platform**: x86_64 Linux | **Cyrius**: 6.8.5
 >
-> Vidya binary: 2,160,960 B static ELF (80 topics, 920 examples in the corpus)
+> Vidya binary: 2,235,352 B static ELF (80 topics, 920 examples in the corpus)
+
+## 3.0.2 against 3.0.3
+
+3.0.2 at cyrius 6.7.24 and 3.0.3 at 6.8.5, over the same content.
+Each figure is the median of the per-run averages of 11 runs of
+`tests/vidya.bcyr`; the two binaries took turns on one core.
+
+| Benchmark | 3.0.2 | 3.0.3 | Change |
+|---|---|---|---|
+| `reg_get_miss` | 51 ns | 63 ns | not stable: 39 to 104 ns between runs |
+| `reg_get_hit` | 58 ns | 57 ns | −1.7 % |
+| `field_raw_splice` | 209 ns | 211 ns | +1.0 % |
+| `field_escaped` | 1.03 μs | 1.03 μs | +0.2 % |
+| `toml_sections` | 1.00 μs | 1.02 μs | +1.8 % |
+| `search_text` | 4.94 μs | 4.71 μs | −4.7 % |
+| `search_text_exact` | 9.51 μs | 9.72 μs | +2.3 % |
+| `json_info_response` | 3.63 μs | 3.64 μs | +0.4 % |
+| `load_concept` | 27.9 μs | 33.3 μs | **+19.2 %** |
+| `json_list_response` | 46.4 μs | 46.7 μs | +0.6 % |
+| `json_search_response` | 168 μs | 163 μs | −2.7 % |
+| `load_all` | 3.75 ms | 4.78 ms | **+27.3 %** |
+
+**The two loading rows are code layout, not work.** 3.0.2's own source built with
+6.8.5 shows them too, so vidya's edits are not the cause. A loop of 60 loads runs
+7,595 M instructions against 7,584 M, in 1,715 M cycles against 1,479 M, with the
+extra cycles in the front end and in `_toml_str_end` and `_toml_parse_str_a`, whose
+machine code is the same in both. Shifting the code, the heap or the globals by a few
+bytes changes nothing, but a program that includes the same modules in another order
+takes 1,488 M cycles with 6.8.5's compiler and library, and 1,505 M with 6.7.24's.
+The order of the modules is the manifest's, so a later pin may well move it back.
 
 ## 3.0.1 against 3.0.2
 

@@ -7,223 +7,177 @@ include "lib/fmt.cyr"
 include "lib/alloc.cyr"
 include "lib/assert.cyr"
 
-# --- Constants ---
-var FX_SHIFT = 16;
-var FX_ONE = 65536;
+const FX_ONE = 1 << 16;             # 1.0 in 16.16
 
-fn fx(n) { return n << FX_SHIFT; }
+fn fx(n): i64 { return n * FX_ONE; }
 
-# Signed shift that rounds toward zero (asr(-1, 4) == 0), so dist_sq is
-# symmetric in its two points. `>>` alone is LOGICAL in Cyrius; `>>>` is
-# the arithmetic shift, which floors instead (-1 >>> 4 == -1).
-fn asr(v, n) {
-    if (v < 0) { return 0 - ((0 - v) >> n); }
-    return v >> n;
-}
+fn abs_i(v): i64 { return if (v < 0) { -v } else { v }; }
+
+struct Circle { x; y; r; }
+
+# An axis-aligned bounding box (AABB). y grows downward: top < bottom.
+struct Rect { left; top; right; bottom; }
 
 # --- Collision primitives ---
 
-fn dist_sq(x1, y1, x2, y2) {
-    # Squared distance between two points (avoids sqrt).
-    # Pre-shift by 4 to prevent overflow on large coordinates.
-    var dx = asr(x2 - x1, 4);
-    var dy = asr(y2 - y1, 4);
+# Lengths are divided by this before they are squared, so that the squares of
+# large coordinates still fit in an i64.
+const PRESCALE = 16;
+
+# Squared distance between two points: comparing squares avoids a sqrt.
+# `/` rounds toward zero, so swapping the points gives the same result; an
+# arithmetic shift (`>>>`) rounds down and would not.
+fn dist_sq(x1, y1, x2, y2): i64 {
+    var dx = (x2 - x1) / PRESCALE;
+    var dy = (y2 - y1) / PRESCALE;
     return dx * dx + dy * dy;
 }
 
-fn circle_circle(x1, y1, r1, x2, y2, r2) {
-    # Test if two circles overlap.
-    # Uses squared distances to avoid sqrt.
-    var d2 = dist_sq(x1, y1, x2, y2);
-    var sum_r = asr(r1 + r2, 4);    # same shift as dist_sq
-    var r2_sq = sum_r * sum_r;
-    if (d2 <= r2_sq) { return 1; }
-    return 0;
+# Circles overlap when their centres are no further apart than the radii reach.
+fn circle_circle(a: *Circle, b: *Circle): bool {
+    var reach = (a.r + b.r) / PRESCALE;
+    return dist_sq(a.x, a.y, b.x, b.y) <= reach * reach;
 }
 
-fn aabb_overlap(l1, t1, r1, b1, l2, t2, r2, b2) {
-    # Test if two axis-aligned bounding boxes overlap.
-    # Four comparisons, no multiplication.
-    if (l1 >= r2) { return 0; }
-    if (r1 <= l2) { return 0; }
-    if (t1 >= b2) { return 0; }
-    if (b1 <= t2) { return 0; }
-    return 1;
+# Boxes overlap when they overlap on both axes: four comparisons, no
+# multiplication. Boxes that only share an edge do not overlap.
+fn aabb_overlap(a: *Rect, b: *Rect): bool {
+    return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
 }
 
-fn point_in_rect(px, py, left, top, right, bottom) {
-    # Test if a point is inside a rectangle.
-    if (px < left) { return 0; }
-    if (px >= right) { return 0; }
-    if (py < top) { return 0; }
-    if (py >= bottom) { return 0; }
-    return 1;
+# The left and top edges are inside, the right and bottom ones are not, so a
+# point on the border of two tiles belongs to exactly one.
+fn point_in_rect(px, py, r: *Rect): bool {
+    return px >= r.left && px < r.right && py >= r.top && py < r.bottom;
 }
 
-fn circle_aabb(cx, cy, cr, left, top, right, bottom) {
-    # Test if a circle overlaps an AABB.
-    # Find the closest point on the AABB to the circle center,
-    # then check distance.
+fn clamp(v, low, high): i64 {
+    return if (v < low) { low } elif (v > high) { high } else { v };
+}
 
-    # Clamp circle center to AABB bounds
-    var closest_x = cx;
-    if (closest_x < left) { closest_x = left; }
-    if (closest_x > right) { closest_x = right; }
-
-    var closest_y = cy;
-    if (closest_y < top) { closest_y = top; }
-    if (closest_y > bottom) { closest_y = bottom; }
-
-    var d2 = dist_sq(cx, cy, closest_x, closest_y);
-    var r_shifted = asr(cr, 4);
-    if (d2 <= r_shifted * r_shifted) { return 1; }
-    return 0;
+# Find the point of the box closest to the circle's centre, then check whether
+# the circle reaches it.
+fn circle_aabb(c: *Circle, box: *Rect): bool {
+    var closest_x = clamp(c.x, box.left, box.right);
+    var closest_y = clamp(c.y, box.top, box.bottom);
+    var reach = c.r / PRESCALE;
+    return dist_sq(c.x, c.y, closest_x, closest_y) <= reach * reach;
 }
 
 # --- Collision response ---
 
-fn push_apart(x1, y1, x2, y2, overlap) {
-    # Push two entities apart along the dominant axis (the one with the
-    # larger separation). Returns ONE signed scalar: entity 1's push along
-    # that axis, half the overlap, away from entity 2 (entity 2 gets the
-    # negation). Simplified: a full response would push along the center line.
+# Push two entities apart along the dominant axis (the one with the larger
+# separation). Returns ONE signed scalar: entity 1's push along that axis, half
+# the overlap, away from entity 2 (entity 2 gets the negation). Simplified: a
+# full response would push along the center line.
+fn push_apart(x1, y1, x2, y2, overlap): i64 {
     var dx = x2 - x1;
     var dy = y2 - y1;
-
-    # Push along the axis with larger separation
-    var abs_dx = dx;
-    if (abs_dx < 0) { abs_dx = 0 - abs_dx; }
-    var abs_dy = dy;
-    if (abs_dy < 0) { abs_dy = 0 - abs_dy; }
-
-    if (abs_dx > abs_dy) {
-        # Push along X
-        if (dx > 0) { return 0 - asr(overlap, 1); }
-        return asr(overlap, 1);
-    }
-    # Push along Y
-    if (dy > 0) { return 0 - asr(overlap, 1); }
-    return asr(overlap, 1);
+    var toward_2 = if (abs_i(dx) > abs_i(dy)) { dx } else { dy };
+    return if (toward_2 > 0) { -(overlap / 2) } else { overlap / 2 };
 }
 
 # --- Tests ---
 
-fn test_circle_overlap() {
+fn test_circle_overlap(): i64 {
     # Two circles close together — should collide
-    var x1 = fx(10);
-    var y1 = fx(10);
-    var r1 = fx(5);
-    var x2 = fx(13);
-    var y2 = fx(10);
-    var r2 = fx(5);
-
-    assert_eq(circle_circle(x1, y1, r1, x2, y2, r2), 1,
-              "overlapping circles collide");
+    var a = Circle { fx(10), fx(10), fx(5) };
+    var b = Circle { fx(13), fx(10), fx(5) };
+    assert(circle_circle(&a, &b), "overlapping circles collide");
     return 0;
 }
 
-fn test_circle_no_overlap() {
+fn test_circle_no_overlap(): i64 {
     # Two circles far apart — should not collide
-    var x1 = fx(0);
-    var y1 = fx(0);
-    var r1 = fx(1);
-    var x2 = fx(100);
-    var y2 = fx(100);
-    var r2 = fx(1);
-
-    assert_eq(circle_circle(x1, y1, r1, x2, y2, r2), 0,
-              "distant circles don't collide");
+    var a = Circle { fx(0), fx(0), fx(1) };
+    var b = Circle { fx(100), fx(100), fx(1) };
+    assert(!circle_circle(&a, &b), "distant circles don't collide");
     return 0;
 }
 
-fn test_circle_touching() {
+fn test_circle_touching(): i64 {
     # Two circles exactly touching — should collide (<=)
-    var x1 = fx(0);
-    var y1 = fx(0);
-    var r1 = fx(5);
-    var x2 = fx(10);
-    var y2 = fx(0);
-    var r2 = fx(5);
-
-    assert_eq(circle_circle(x1, y1, r1, x2, y2, r2), 1,
-              "touching circles collide (edge case)");
+    var a = Circle { fx(0), fx(0), fx(5) };
+    var b = Circle { fx(10), fx(0), fx(5) };
+    assert(circle_circle(&a, &b), "touching circles collide (edge case)");
     return 0;
 }
 
-fn test_aabb_overlap() {
+fn test_aabb_overlap(): i64 {
     # Box A: (0,0)-(10,10), Box B: (5,5)-(15,15) — overlap
-    assert_eq(aabb_overlap(fx(0), fx(0), fx(10), fx(10),
-                           fx(5), fx(5), fx(15), fx(15)), 1,
-              "overlapping AABBs");
+    var a = Rect { fx(0), fx(0), fx(10), fx(10) };
+    var b = Rect { fx(5), fx(5), fx(15), fx(15) };
+    assert(aabb_overlap(&a, &b), "overlapping AABBs");
     return 0;
 }
 
-fn test_aabb_no_overlap() {
+fn test_aabb_no_overlap(): i64 {
     # Box A: (0,0)-(5,5), Box B: (10,10)-(20,20) — no overlap
-    assert_eq(aabb_overlap(fx(0), fx(0), fx(5), fx(5),
-                           fx(10), fx(10), fx(20), fx(20)), 0,
-              "separated AABBs");
+    var a = Rect { fx(0), fx(0), fx(5), fx(5) };
+    var b = Rect { fx(10), fx(10), fx(20), fx(20) };
+    assert(!aabb_overlap(&a, &b), "separated AABBs");
     return 0;
 }
 
-fn test_aabb_adjacent() {
+fn test_aabb_adjacent(): i64 {
     # Box A: (0,0)-(10,10), Box B: (10,0)-(20,10) — adjacent, not overlapping
-    assert_eq(aabb_overlap(fx(0), fx(0), fx(10), fx(10),
-                           fx(10), fx(0), fx(20), fx(10)), 0,
-              "adjacent AABBs don't overlap");
+    var a = Rect { fx(0), fx(0), fx(10), fx(10) };
+    var b = Rect { fx(10), fx(0), fx(20), fx(10) };
+    assert(!aabb_overlap(&a, &b), "adjacent AABBs don't overlap");
     return 0;
 }
 
-fn test_point_inside() {
-    assert_eq(point_in_rect(fx(5), fx(5), fx(0), fx(0), fx(10), fx(10)), 1,
-              "point (5,5) inside rect (0,0)-(10,10)");
+fn test_point_inside(): i64 {
+    var r = Rect { fx(0), fx(0), fx(10), fx(10) };
+    assert(point_in_rect(fx(5), fx(5), &r), "point (5,5) inside rect (0,0)-(10,10)");
     return 0;
 }
 
-fn test_point_outside() {
-    assert_eq(point_in_rect(fx(15), fx(5), fx(0), fx(0), fx(10), fx(10)), 0,
-              "point (15,5) outside rect (0,0)-(10,10)");
+fn test_point_outside(): i64 {
+    var r = Rect { fx(0), fx(0), fx(10), fx(10) };
+    assert(!point_in_rect(fx(15), fx(5), &r), "point (15,5) outside rect (0,0)-(10,10)");
     return 0;
 }
 
-fn test_point_on_edge() {
+fn test_point_on_edge(): i64 {
     # Point on left edge: inside (>=). Point on right edge: outside (<).
-    assert_eq(point_in_rect(fx(0), fx(5), fx(0), fx(0), fx(10), fx(10)), 1,
-              "point on left edge is inside");
-    assert_eq(point_in_rect(fx(10), fx(5), fx(0), fx(0), fx(10), fx(10)), 0,
-              "point on right edge is outside");
+    var r = Rect { fx(0), fx(0), fx(10), fx(10) };
+    assert(point_in_rect(fx(0), fx(5), &r), "point on left edge is inside");
+    assert(!point_in_rect(fx(10), fx(5), &r), "point on right edge is outside");
     return 0;
 }
 
-fn test_circle_aabb() {
+fn test_circle_aabb(): i64 {
+    var box = Rect { fx(0), fx(0), fx(10), fx(10) };
+
     # Circle at (5,5) r=3 vs AABB (0,0)-(10,10) — inside, should overlap
-    assert_eq(circle_aabb(fx(5), fx(5), fx(3), fx(0), fx(0), fx(10), fx(10)), 1,
-              "circle inside AABB");
+    var inside = Circle { fx(5), fx(5), fx(3) };
+    assert(circle_aabb(&inside, &box), "circle inside AABB");
 
     # Circle at (20,20) r=3 vs AABB (0,0)-(10,10) — far away
-    assert_eq(circle_aabb(fx(20), fx(20), fx(3), fx(0), fx(0), fx(10), fx(10)), 0,
-              "circle far from AABB");
+    var far = Circle { fx(20), fx(20), fx(3) };
+    assert(!circle_aabb(&far, &box), "circle far from AABB");
     return 0;
 }
 
-fn test_dist_sq() {
+fn test_dist_sq(): i64 {
     # 3-4-5 triangle: dist from (0,0) to (3,4) should give dist^2 = 25
     var d2 = dist_sq(fx(0), fx(0), fx(3), fx(4));
-    # Pre-shifted by 4, so actual value = (3*65536/16)^2 + (4*65536/16)^2
+    # Prescaled by 16, so actual value = (3*65536/16)^2 + (4*65536/16)^2
     # = (12288)^2 + (16384)^2 = 150994944 + 268435456 = 419430400
     assert_eq(d2, 419430400, "3-4-5 triangle: dist^2 = 25 * 4096^2");
     return 0;
 }
 
-fn test_push_apart() {
+fn test_push_apart(): i64 {
     # Entity 2 to the right (x dominant): entity 1 is pushed left by half.
-    assert_eq(push_apart(fx(0), fx(0), fx(10), fx(1), fx(4)), 0 - fx(2), "push left along x");
+    assert_eq(push_apart(fx(0), fx(0), fx(10), fx(1), fx(4)), -fx(2), "push left along x");
     # Entity 2 above (y dominant, dy < 0): entity 1 is pushed down by half.
-    assert_eq(push_apart(fx(0), fx(0), fx(1), 0 - fx(10), fx(4)), fx(2), "push down along y");
+    assert_eq(push_apart(fx(0), fx(0), fx(1), -fx(10), fx(4)), fx(2), "push down along y");
     return 0;
 }
 
-fn main() {
+fn main(): i64 {
     alloc_init();
     test_circle_overlap();
     test_circle_no_overlap();
@@ -241,4 +195,4 @@ fn main() {
 }
 
 var exit_code = main();
-syscall(60, exit_code);
+sys_exit_group(exit_code);

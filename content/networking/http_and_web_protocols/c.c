@@ -189,8 +189,11 @@ int main(void) {
     const char *req8 = "POST /x HTTP/1.1\r\nContent-Length: 20\r\n\r\nshort";
     ok = parse_request((const uint8_t *)req8, (int)strlen(req8), &r);
     assert(!ok);
-    const char *req9 = "POST /x HTTP/1.1\r\nContent-Length: 99999\r\n\r\n";
-    ok = parse_request((const uint8_t *)req9, (int)strlen(req9), &r);
+    /* Over the body cap, with the whole body there: only the cap can refuse it */
+    char req9[2100];
+    int head9 = snprintf(req9, sizeof req9, "POST /x HTTP/1.1\r\nContent-Length: 2000\r\n\r\n");
+    memset(req9 + head9, 'x', 2000);
+    ok = parse_request((const uint8_t *)req9, head9 + 2000, &r);
     assert(!ok);
 
     printf("http_and_web_protocols: 23/23 ok\n");

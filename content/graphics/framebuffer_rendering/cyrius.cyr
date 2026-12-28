@@ -1,100 +1,73 @@
 # Vidya — Framebuffer Rendering — Cyrius reference (runnable)
 #
-# 16×16 BGRA8888 framebuffer (1024 bytes) — small enough for assertion-
-# based byte-exact verification, large enough to exercise stride math
-# and the bounds-check gotcha. Mirrors the encom-hits draw_pixel
-# pattern from concept.toml. Operations covered:
-#   - fb_clear: memset to 0 (the "use memset, not per-pixel loops" BP)
-#   - fb_set: per-pixel BGRA write with x/y bounds check
-#   - fb_get: read back BGRA color at (x, y)
-#   - draw_hline: row-major sequential writes (cache-friendly, BP)
-#   - draw_vline: column-major stride-spaced writes
-#   - count_lit_pixels: scans 4-byte BGRA chunks
+# A 16x16 BGRA8888 framebuffer, small enough to check byte by byte. A colour is written
+# in code as 0xRRGGBB and stored as the bytes B, G, R, A: the order most display
+# hardware wants, and the reverse of how the number reads.
 #
-# All in-memory; no real display surface. Color encoding: 0xRRGGBB →
-# stored as B,G,R,A=255 (BGRA8888 native byte order, the gotcha).
+# A pixel's byte offset is (y * width + x) * 4, and every write checks x and y first:
+# x = 16 is not an error to the memory, it is the first pixel of the next row. A
+# horizontal line writes bytes that lie together; a vertical one jumps a whole row each
+# step, which is why real code draws in rows.
 
-include "lib/string.cyr"
-include "lib/fmt.cyr"
-include "lib/alloc.cyr"
 include "lib/assert.cyr"
 
-var FB_W = 16;
-var FB_H = 16;
-var FB_BPP = 4;       # bytes per pixel (BGRA)
-var FB_BYTES = 1024;  # 16 * 16 * 4
+const FB_W = 16;
+const FB_H = 16;
+const FB_BPP = 4;                       # bytes per pixel
+const FB_BYTES = FB_W * FB_H * FB_BPP;
 
-var fb_buf: u8[1024];   # exactly 1024 bytes (a bare top-level `var fb_buf[1024]` is 1024 i64 SLOTS = 8 KB)
+var fb_buf: u8[FB_BYTES];
 
-fn fb_clear() {
+fn fb_clear(): i64 {
     memset(&fb_buf, 0, FB_BYTES);
     return 0;
 }
 
-fn fb_set(x, y, color) {
-    if (x < 0) { return 0; }
-    if (x >= FB_W) { return 0; }
-    if (y < 0) { return 0; }
-    if (y >= FB_H) { return 0; }
-    var offset = (y * FB_W + x) * FB_BPP;
-    store8(&fb_buf + offset, color & 255);              # B
-    store8(&fb_buf + offset + 1, (color / 256) & 255);  # G
-    store8(&fb_buf + offset + 2, (color / 65536) & 255); # R
-    store8(&fb_buf + offset + 3, 255);                   # A (always opaque)
-    return 1;
+fn in_bounds(x, y): bool { return x >= 0 && x < FB_W && y >= 0 && y < FB_H; }
+
+# Byte offset of a pixel.
+fn fb_offset(x, y): i64 { return (y * FB_W + x) * FB_BPP; }
+
+# Write one pixel. False if it is off the screen.
+fn fb_set(x, y, color): bool {
+    if (!in_bounds(x, y)) { return false; }
+    var at = fb_offset(x, y);
+    fb_buf[at] = color & 0xFF;                  # B
+    fb_buf[at + 1] = (color >> 8) & 0xFF;       # G
+    fb_buf[at + 2] = (color >> 16) & 0xFF;      # R
+    fb_buf[at + 3] = 0xFF;                      # A: always opaque
+    return true;
 }
 
-fn fb_get(x, y) {
-    if (x < 0) { return 0; }
-    if (x >= FB_W) { return 0; }
-    if (y < 0) { return 0; }
-    if (y >= FB_H) { return 0; }
-    var offset = (y * FB_W + x) * FB_BPP;
-    var b = load8(&fb_buf + offset);
-    var g = load8(&fb_buf + offset + 1);
-    var r = load8(&fb_buf + offset + 2);
-    return (r * 65536) + (g * 256) + b;
+fn fb_get(x, y): i64 {
+    if (!in_bounds(x, y)) { return 0; }
+    var at = fb_offset(x, y);
+    return (fb_buf[at + 2] << 16) | (fb_buf[at + 1] << 8) | fb_buf[at];
 }
 
-fn draw_hline(x, y, len, color) {
-    var i = 0;
-    while (i < len) {
-        fb_set(x + i, y, color);
-        i = i + 1;
-    }
+fn draw_hline(x, y, len, color): i64 {
+    for i in 0..len { fb_set(x + i, y, color); }
     return 0;
 }
 
-fn draw_vline(x, y, len, color) {
-    var i = 0;
-    while (i < len) {
-        fb_set(x, y + i, color);
-        i = i + 1;
-    }
+fn draw_vline(x, y, len, color): i64 {
+    for i in 0..len { fb_set(x, y + i, color); }
     return 0;
 }
 
-# Count pixels whose BGRA chunk is non-zero (ignores alpha-only writes
-# because fb_set always sets A=255 — we want "set" pixels, not "ever-
-# touched" ones, so we check the RGB triple).
-fn count_lit_pixels() {
+# Pixels with any colour in them. Alpha does not count: a black pixel that was drawn
+# has A = 255 and is still dark.
+fn count_lit_pixels(): i64 {
     var n = 0;
-    var i = 0;
-    while (i < FB_BYTES) {
-        var b = load8(&fb_buf + i);
-        var g = load8(&fb_buf + i + 1);
-        var r = load8(&fb_buf + i + 2);
-        if (b != 0) { n = n + 1; }
-        elif (g != 0) { n = n + 1; }
-        elif (r != 0) { n = n + 1; }
-        i = i + 4;
+    for y in 0..FB_H {
+        for x in 0..FB_W {
+            if (fb_get(x, y) != 0) { n += 1; }
+        }
     }
     return n;
 }
 
-fn main() {
-    alloc_init();
-
+fn main(): i64 {
     test_group("framebuffer_rendering");
 
     # Test 1: clear leaves all bytes zero
@@ -103,26 +76,26 @@ fn main() {
 
     # Test 2: write red at (5, 7); verify BGRA bytes
     fb_set(5, 7, 0xFF0000);   # 0xRRGGBB = pure red
-    var off = (7 * FB_W + 5) * FB_BPP;
-    assert_eq(load8(&fb_buf + off), 0, "B=0 at (5,7)");
-    assert_eq(load8(&fb_buf + off + 1), 0, "G=0 at (5,7)");
-    assert_eq(load8(&fb_buf + off + 2), 255, "R=255 at (5,7)");
-    assert_eq(load8(&fb_buf + off + 3), 255, "A=255 at (5,7)");
+    var off = fb_offset(5, 7);
+    assert_eq(fb_buf[off], 0, "B=0 at (5,7)");
+    assert_eq(fb_buf[off + 1], 0, "G=0 at (5,7)");
+    assert_eq(fb_buf[off + 2], 255, "R=255 at (5,7)");
+    assert_eq(fb_buf[off + 3], 255, "A=255 at (5,7)");
 
     # Test 3: fb_get round-trip
     assert_eq(fb_get(5, 7), 0xFF0000, "get returns 0xFF0000");
 
     # Test 4: bounds check — out-of-range writes do nothing
     var lit_before = count_lit_pixels();
-    fb_set(0 - 1, 5, 0x00FF00);
+    fb_set(-1, 5, 0x00FF00);
     fb_set(16, 5, 0x00FF00);
-    fb_set(5, 0 - 1, 0x00FF00);
+    fb_set(5, -1, 0x00FF00);
     fb_set(5, 16, 0x00FF00);
     assert_eq(count_lit_pixels(), lit_before, "OOB writes rejected");
 
-    # Test 5: fb_set returns 1 on success, 0 on bounds reject
-    assert_eq(fb_set(3, 3, 0x0000FF), 1, "in-bounds returns 1");
-    assert_eq(fb_set(0 - 5, 3, 0x0000FF), 0, "OOB returns 0");
+    # Test 5: fb_set reports whether the pixel was on the screen
+    assert(fb_set(3, 3, 0x0000FF), "in-bounds returns 1");
+    assert(!fb_set(-5, 3, 0x0000FF), "OOB returns 0");
 
     # Test 6: horizontal line — 4 pixels in a row
     fb_clear();
@@ -142,12 +115,11 @@ fn main() {
 
     # Test 8: hline that runs partially off-screen — only in-bounds pixels lit
     fb_clear();
-    draw_hline(14, 5, 4, 0xFF0000);  # would draw (14,5) (15,5) (16,5) (17,5)
-                                      # but 16 and 17 are OOB
+    draw_hline(14, 5, 4, 0xFF0000);  # x = 14, 15, 16, 17; the last two are off-screen
     assert_eq(count_lit_pixels(), 2, "hline clipped to screen edge");
 
     return assert_summary();
 }
 
-var r = main();
-syscall(SYS_EXIT, r);
+var exit_code = main();
+sys_exit_group(exit_code);

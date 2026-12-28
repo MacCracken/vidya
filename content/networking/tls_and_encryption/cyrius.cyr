@@ -10,98 +10,76 @@
 # Crypto is stubbed (XOR + sum) — the structural concept is the
 # state machine and the verification logic, not the math.
 
+include "lib/syscalls.cyr"
 include "lib/string.cyr"
 include "lib/fmt.cyr"
 include "lib/alloc.cyr"
 include "lib/assert.cyr"
 
-# --- Handshake states ---
-var TLS_INIT = 0;
-var TLS_HELLO_SENT = 1;
-var TLS_SERVER_HELLO = 2;
-var TLS_CERT_VERIFIED = 3;
-var TLS_ESTABLISHED = 4;
-var TLS_FAILED = 5;
-
-# --- Cipher suite IDs (TLS 1.3 only) ---
-var TLS_AES_128_GCM_SHA256 = 0x1301;
-var TLS_AES_256_GCM_SHA384 = 0x1302;
-var TLS_CHACHA20_POLY1305_SHA256 = 0x1303;
-var TLS_RSA_AES_128_CBC_SHA = 0x002F;       # legacy 1.2 — must reject
-
-# --- Per-connection state ---
-var hs_state = 0;
-var negotiated_cipher = 0;
-
 # --- Cipher negotiation ---
-# pick_cipher: returns the first server-offered cipher that's also in
-# the client allowlist (TLS 1.3 only — explicitly reject 0x002F etc).
-# Returns 0 if no shared TLS 1.3 cipher.
 
-fn is_tls13_cipher(c) {
-    if (c == TLS_AES_128_GCM_SHA256) { return 1; }
-    if (c == TLS_AES_256_GCM_SHA384) { return 1; }
-    if (c == TLS_CHACHA20_POLY1305_SHA256) { return 1; }
-    return 0;
+const TLS_AES_128_GCM_SHA256 = 0x1301;
+const TLS_AES_256_GCM_SHA384 = 0x1302;
+const TLS_CHACHA20_POLY1305_SHA256 = 0x1303;
+const TLS_RSA_AES_128_CBC_SHA = 0x002F;       # legacy 1.2 — must reject
+
+# An allowlist: a suite nobody here has heard of is refused like a weak one.
+fn is_tls13_cipher(c): bool {
+    return c == TLS_AES_128_GCM_SHA256
+    || c == TLS_AES_256_GCM_SHA384
+    || c == TLS_CHACHA20_POLY1305_SHA256;
 }
 
-fn pick_cipher(server_list, server_n, client_list, client_n) {
-    var i = 0;
-    while (i < server_n) {
-        var s = load64(server_list + i * 8);
-        if (is_tls13_cipher(s) == 1) {
-            var j = 0;
-            while (j < client_n) {
-                var c = load64(client_list + j * 8);
-                if (s == c) { return s; }
-                j = j + 1;
-            }
+# The server's first cipher that is a TLS 1.3 one and that the client has
+# too, or 0 if there is none.
+fn pick_cipher(server: *i64, server_n, client: *i64, client_n): i64 {
+    for i in 0..server_n {
+        if (!is_tls13_cipher(server[i])) { continue; }
+        for j in 0..client_n {
+            if (client[j] == server[i]) { return server[i]; }
         }
-        i = i + 1;
     }
     return 0;
 }
 
 # --- Certificate chain validation ---
-# A cert is { subject, issuer } (two i64 names). A chain validates
-# if cert[i].issuer == cert[i+1].subject for all i, and the LAST
-# cert's subject is in the trust store. Rejecting self-signed certs
-# (subject == issuer) at intermediate slots prevents the silent-MITM
-# gotcha from concept.toml.
 
-fn cert_subject(cert) { return load64(cert); }
-fn cert_issuer(cert) { return load64(cert + 8); }
+# Names are integers here. A root signs itself: subject == issuer.
+struct Cert { subject; issuer; }
 
-fn verify_chain(chain, n_certs, trust_store, n_roots) {
-    if (n_certs == 0) { return 0; }
-    # Each link: chain[i].issuer == chain[i+1].subject
-    var i = 0;
-    while (i < n_certs - 1) {
-        var here_cert = load64(chain + i * 8);
-        var next_cert = load64(chain + (i + 1) * 8);
-        if (cert_issuer(here_cert) != cert_subject(next_cert)) { return 0; }
-        # A self-signed cert below the top of the chain is an attacker's
-        # "intermediate": refuse it (only the trust anchor signs itself).
-        if (i > 0) {
-            if (cert_subject(here_cert) == cert_issuer(here_cert)) { return 0; }
-        }
-        i = i + 1;
-    }
-    # Last cert's subject must be in trust store
-    var last_cert = load64(chain + (n_certs - 1) * 8);
-    var last_subj = cert_subject(last_cert);
-    var k = 0;
-    while (k < n_roots) {
-        var root = load64(trust_store + k * 8);
-        if (cert_subject(root) == last_subj) { return 1; }
-        k = k + 1;
-    }
+fn cert_set(list: *Cert, i, subject, issuer): i64 {
+    var c: *Cert = list + i;
+    c.subject = subject;
+    c.issuer = issuer;
     return 0;
 }
 
+# A chain runs from the leaf up. It is good if each cert's issuer is the next
+# one's subject and the LAST one's subject is in the trust store.
+fn verify_chain(chain: *Cert, n_certs, trust: *Cert, n_roots): bool {
+    if (n_certs == 0) { return false; }
+
+    var cert: *Cert = chain;
+    for i in 0..n_certs - 1 {
+        var next: *Cert = cert + 1;
+        if (cert.issuer != next.subject) { return false; }
+        # A self-signed cert below the top of the chain is an attacker's
+        # "intermediate": refuse it (only the trust anchor signs itself).
+        if (i > 0 && cert.subject == cert.issuer) { return false; }
+        cert = next;
+    }
+
+    var root: *Cert = trust;
+    for k in 0..n_roots {
+        if (root.subject == cert.subject) { return true; }
+        root += 1;
+    }
+    return false;
+}
+
 # --- Hostname check (separate from chain validation, per BP) ---
-fn cert_matches_hostname(cert, hostname) {
-    return cert_subject(cert) == hostname;
+fn cert_matches_hostname(cert: *Cert, hostname): bool {
+    return cert.subject == hostname;
 }
 
 # --- Demo seal/open (XOR stream + sum-based weak checksum) ---
@@ -126,27 +104,19 @@ fn cert_matches_hostname(cert, hostname) {
 # control flow is the lesson. Real code uses AES-GCM or
 # ChaCha20-Poly1305 from a vetted library and never hand-rolls a tag.
 
-fn xor_stream(out, src, len, key) {
-    var i = 0;
-    while (i < len) {
-        store8(out + i, load8(src + i) ^ key);
-        i = i + 1;
-    }
+fn xor_stream(out: *u8, src: *u8, len, key): i64 {
+    for i in 0..len { out[i] = src[i] ^ key; }
     return 0;
 }
 
-fn weak_checksum(buf, len, key, nonce) {
+fn weak_checksum(buf: *u8, len, key, nonce): i64 {
     var sum = 0;
-    var i = 0;
-    while (i < len) {
-        sum = sum + load8(buf + i);
-        i = i + 1;
-    }
-    return (sum ^ key) ^ nonce;
+    for i in 0..len { sum += buf[i]; }
+    return sum ^ key ^ nonce;
 }
 
 # demo_seal: writes ciphertext to ct_out, returns the weak checksum.
-fn demo_seal(pt, pt_len, key, nonce, ct_out) {
+fn demo_seal(pt: *u8, pt_len, key, nonce, ct_out: *u8): i64 {
     xor_stream(ct_out, pt, pt_len, key);
     return weak_checksum(pt, pt_len, key, nonce);
 }
@@ -154,68 +124,64 @@ fn demo_seal(pt, pt_len, key, nonce, ct_out) {
 # demo_open: returns plaintext length on success, -1 on tag mismatch.
 # "Success" here means the checksum matched, which — see the warning
 # above — is not evidence that the message is genuine.
-fn demo_open(ct, ct_len, key, nonce, claimed_tag, pt_out) {
+fn demo_open(ct: *u8, ct_len, key, nonce, claimed_tag, pt_out: *u8): i64 {
     xor_stream(pt_out, ct, ct_len, key);
-    var actual = weak_checksum(pt_out, ct_len, key, nonce);
-    if (actual != claimed_tag) {
+    if (weak_checksum(pt_out, ct_len, key, nonce) != claimed_tag) {
         memset(pt_out, 0, ct_len);      # never leave unverified plaintext behind
-        return 0 - 1;
+        return -1;
     }
     return ct_len;
 }
 
 # --- Handshake driver (single-thread) ---
 
-fn handshake_init() {
-    hs_state = TLS_INIT;
-    negotiated_cipher = 0;
-    return 0;
+enum HsState {
+    TLS_INIT = 0;
+    TLS_HELLO_SENT;
+    TLS_SERVER_HELLO;
+    TLS_CERT_VERIFIED;
+    TLS_ESTABLISHED;
+    TLS_FAILED;
 }
 
-# advance: drives one transition. server_ciphers + client_ciphers
-# are global lists used in the SERVER_HELLO step.
-fn handshake_advance(server_ciphers, server_n, client_ciphers, client_n,
-                     chain, n_certs, trust, n_roots, hostname) {
-    if (hs_state == TLS_INIT) {
-        hs_state = TLS_HELLO_SENT;
-        return hs_state;
-    }
-    if (hs_state == TLS_HELLO_SENT) {
-        var c = pick_cipher(server_ciphers, server_n, client_ciphers, client_n);
-        if (c == 0) {
-            hs_state = TLS_FAILED;
-            return hs_state;
+# One connection: where it is, and what it has to judge the peer by.
+struct Handshake {
+    state: HsState;
+    cipher;                         # the one agreed on; 0 until then
+    server: *i64; server_n;         # cipher suites, best first
+    client: *i64; client_n;
+    chain: *Cert; chain_n;          # what the server sent, leaf first
+    trust: *Cert; trust_n;
+    hostname;                       # who we meant to reach
+}
+
+impl Handshake {
+    # Makes one transition and returns the new state. ESTABLISHED and FAILED
+    # are final.
+    fn advance(self: *Handshake): i64 {
+        match self.state {
+            TLS_INIT => { self.state = TLS_HELLO_SENT; }
+            TLS_HELLO_SENT => {
+                self.cipher = pick_cipher(self.server, self.server_n, self.client, self.client_n);
+                self.state = if (self.cipher != 0) { TLS_SERVER_HELLO } else { TLS_FAILED };
+            }
+            TLS_SERVER_HELLO => {
+                var ok = verify_chain(self.chain, self.chain_n, self.trust, self.trust_n)
+                && cert_matches_hostname(self.chain, self.hostname);
+                self.state = if (ok) { TLS_CERT_VERIFIED } else { TLS_FAILED };
+            }
+            TLS_CERT_VERIFIED => { self.state = TLS_ESTABLISHED; }
+            _ => { }
         }
-        negotiated_cipher = c;
-        hs_state = TLS_SERVER_HELLO;
-        return hs_state;
+        return self.state;
     }
-    if (hs_state == TLS_SERVER_HELLO) {
-        var chain_ok = verify_chain(chain, n_certs, trust, n_roots);
-        if (chain_ok != 1) {
-            hs_state = TLS_FAILED;
-            return hs_state;
-        }
-        var leaf = load64(chain);
-        if (cert_matches_hostname(leaf, hostname) == 0) {
-            hs_state = TLS_FAILED;
-            return hs_state;
-        }
-        hs_state = TLS_CERT_VERIFIED;
-        return hs_state;
-    }
-    if (hs_state == TLS_CERT_VERIFIED) {
-        hs_state = TLS_ESTABLISHED;
-        return hs_state;
-    }
-    return hs_state;
 }
 
 # --- Test scratch storage ---
 var ct_buf: u8[256];
 var pt_buf: u8[256];
 
-fn main() {
+fn main(): i64 {
     alloc_init();
 
     test_group("tls_and_encryption");
@@ -224,151 +190,110 @@ fn main() {
 
     # Both offer 0x1301; client also offers 0x1303. Pick should be 0x1301
     # (first server-offered TLS 1.3 cipher in the intersection).
-    var srv_ciphers[16];
-    store64(&srv_ciphers + 0, TLS_AES_128_GCM_SHA256);
-    store64(&srv_ciphers + 8, TLS_AES_256_GCM_SHA384);
-    var cli_ciphers[16];
-    store64(&cli_ciphers + 0, TLS_AES_128_GCM_SHA256);
-    store64(&cli_ciphers + 8, TLS_CHACHA20_POLY1305_SHA256);
+    var srv_ciphers: i64[2];
+    srv_ciphers[0] = TLS_AES_128_GCM_SHA256;
+    srv_ciphers[1] = TLS_AES_256_GCM_SHA384;
+    var cli_ciphers: i64[2];
+    cli_ciphers[0] = TLS_AES_128_GCM_SHA256;
+    cli_ciphers[1] = TLS_CHACHA20_POLY1305_SHA256;
     var picked = pick_cipher(&srv_ciphers, 2, &cli_ciphers, 2);
     assert_eq(picked, TLS_AES_128_GCM_SHA256, "pick AES_128_GCM");
 
-    # Server offers ONLY a legacy 1.2 cipher → no shared cipher
-    var srv_legacy[16];
-    store64(&srv_legacy + 0, TLS_RSA_AES_128_CBC_SHA);
-    var picked_legacy = pick_cipher(&srv_legacy, 1, &cli_ciphers, 2);
+    # Both sides have ONLY a legacy 1.2 cipher in common → refused all the same
+    var legacy: i64[1];
+    legacy[0] = TLS_RSA_AES_128_CBC_SHA;
+    var picked_legacy = pick_cipher(&legacy, 1, &legacy, 1);
     assert_eq(picked_legacy, 0, "reject legacy-only server");
 
     # === Cert chain validation ===
 
-    # Construct a 3-cert chain: leaf → intermediate → root.
-    # Names are simple integers: 100=example.com (leaf subject),
-    # 200=DigiCert-CA (intermediate), 300=DigiCert-Root.
-    # NB: `var name[N]` is N BYTES — 2 i64s = 16 bytes.
-    var leaf_cert[16];
-    store64(&leaf_cert + 0, 100);    # subject
-    store64(&leaf_cert + 8, 200);    # issuer
-    var intermediate_cert[16];
-    store64(&intermediate_cert + 0, 200);
-    store64(&intermediate_cert + 8, 300);
-    var root_cert[16];
-    store64(&root_cert + 0, 300);
-    store64(&root_cert + 8, 300);    # self-signed root
-    var chain[24];                   # 3 ptrs * 8 bytes
-    store64(&chain + 0, &leaf_cert);
-    store64(&chain + 8, &intermediate_cert);
-    store64(&chain + 16, &root_cert);
-    var trust[8];                    # 1 ptr
-    store64(&trust + 0, &root_cert);
+    # A 3-cert chain. 100=example.com, 200=DigiCert-CA, 300=DigiCert-Root.
+    var chain: Cert[3];
+    cert_set(&chain, 0, 100, 200);      # leaf
+    cert_set(&chain, 1, 200, 300);      # intermediate
+    cert_set(&chain, 2, 300, 300);      # root, self-signed
+    var trust = Cert { 300, 300 };
 
     var ok = verify_chain(&chain, 3, &trust, 1);
-    assert_eq(ok, 1, "valid chain to trust root");
+    assert(ok, "valid chain to trust root");
 
     # Same chain but trust store doesn't include the root → fail
-    var bad_root[16];
-    store64(&bad_root + 0, 999);
-    store64(&bad_root + 8, 999);
-    var bad_trust[8];
-    store64(&bad_trust + 0, &bad_root);
+    var bad_trust = Cert { 999, 999 };
     var bad = verify_chain(&chain, 3, &bad_trust, 1);
-    assert_eq(bad, 0, "untrusted root rejected");
+    assert(!bad, "untrusted root rejected");
 
-    # Self-signed leaf (the silent-MITM gotcha): leaf.issuer == leaf.subject,
-    # leaf is the only cert. If trust store contains this leaf, it'd pass —
-    # but in practice no public root is a leaf. Verify with trust=[root_cert]
-    # which is unrelated → must fail.
-    var ss_leaf[16];
-    store64(&ss_leaf + 0, 100);
-    store64(&ss_leaf + 8, 100);     # self-signed
-    var ss_chain[8];                # 1 ptr
-    store64(&ss_chain + 0, &ss_leaf);
-    var ss_ok = verify_chain(&ss_chain, 1, &trust, 1);
-    assert_eq(ss_ok, 0, "self-signed leaf rejected (not in trust)");
+    # Self-signed leaf (the silent-MITM gotcha): it is the whole chain, and
+    # its name is no root we trust → must fail.
+    var ss_leaf = Cert { 100, 100 };
+    var ss_ok = verify_chain(&ss_leaf, 1, &trust, 1);
+    assert(!ss_ok, "self-signed leaf rejected (not in trust)");
 
     # Self-signed cert at an INTERMEDIATE slot: every issuer/subject link
     # matches and the top is trusted, so only the self-signed check stops it.
-    var ss_mid[16];
-    store64(&ss_mid + 0, 200);
-    store64(&ss_mid + 8, 200);      # self-signed "intermediate"
-    var mitm_chain: i64[4];
-    mitm_chain[0] = &leaf_cert;     # 100 <- 200
-    mitm_chain[1] = &ss_mid;        # 200 <- 200
-    mitm_chain[2] = &intermediate_cert;  # 200 <- 300
-    mitm_chain[3] = &root_cert;     # 300 (trusted)
-    assert_eq(verify_chain(&mitm_chain, 4, &trust, 1), 0,
-              "self-signed intermediate rejected");
+    var mitm_chain: Cert[4];
+    cert_set(&mitm_chain, 0, 100, 200);
+    cert_set(&mitm_chain, 1, 200, 200);     # the attacker's
+    cert_set(&mitm_chain, 2, 200, 300);
+    cert_set(&mitm_chain, 3, 300, 300);
+    assert(!verify_chain(&mitm_chain, 4, &trust, 1), "self-signed intermediate rejected");
 
     # === Demo seal/open (NOT authenticated encryption) ===
 
     var pt = "secret message";
-    var pt_len = 14;
+    var pt_len = strlen(pt);
     var key = 42;
     var nonce = 7;
     var tag = demo_seal(pt, pt_len, key, nonce, &ct_buf);
     var dec_len = demo_open(&ct_buf, pt_len, key, nonce, tag, &pt_buf);
     assert_eq(dec_len, pt_len, "demo seal/open roundtrip length");
-    var i = 0;
-    var match_count = 0;
-    while (i < pt_len) {
-        if (load8(&pt_buf + i) == load8(pt + i)) { match_count = match_count + 1; }
-        i = i + 1;
-    }
-    assert_eq(match_count, pt_len, "demo seal/open plaintext recovered");
+    assert(memeq(&pt_buf, pt, pt_len), "demo seal/open plaintext recovered");
 
     # Tag mismatch (flipped one byte of ciphertext) → -1.
     # NB: a flip is caught, a byte SWAP is not — see the warning above.
-    var orig_byte = load8(&ct_buf + 5);
-    store8(&ct_buf + 5, orig_byte ^ 1);
+    ct_buf[5] ^= 1;
     var tampered = demo_open(&ct_buf, pt_len, key, nonce, tag, &pt_buf);
-    assert_eq(tampered, 0 - 1, "tampered ciphertext rejected");
+    assert_eq(tampered, -1, "tampered ciphertext rejected");
     var leaked = 0;
-    i = 0;
-    while (i < pt_len) {
-        if (load8(&pt_buf + i) != 0) { leaked = leaked + 1; }
-        i = i + 1;
+    for i in 0..pt_len {
+        if (pt_buf[i] != 0) { leaked += 1; }
     }
     assert_eq(leaked, 0, "rejected open leaves no plaintext in pt_out");
-    store8(&ct_buf + 5, orig_byte);    # restore
+    ct_buf[5] ^= 1;    # restore
 
     # Wrong tag (flipped one bit) → -1
     var wrong_tag = demo_open(&ct_buf, pt_len, key, nonce, tag ^ 1, &pt_buf);
-    assert_eq(wrong_tag, 0 - 1, "wrong tag rejected");
+    assert_eq(wrong_tag, -1, "wrong tag rejected");
 
     # === Handshake driver ===
 
-    handshake_init();
-    assert_eq(hs_state, TLS_INIT, "init state");
+    var hs = Handshake { TLS_INIT, 0, &srv_ciphers, 2, &cli_ciphers, 2, &chain, 3, &trust, 1, 100 };
+    assert_eq(hs.state, TLS_INIT, "init state");
 
     # Drive happy-path handshake
-    handshake_advance(&srv_ciphers, 2, &cli_ciphers, 2,
-                      &chain, 3, &trust, 1, 100);
-    assert_eq(hs_state, TLS_HELLO_SENT, "after init → HELLO_SENT");
+    hs.advance();
+    assert_eq(hs.state, TLS_HELLO_SENT, "after init → HELLO_SENT");
 
-    handshake_advance(&srv_ciphers, 2, &cli_ciphers, 2,
-                      &chain, 3, &trust, 1, 100);
-    assert_eq(hs_state, TLS_SERVER_HELLO, "→ SERVER_HELLO");
-    assert_eq(negotiated_cipher, TLS_AES_128_GCM_SHA256, "negotiated AES");
+    hs.advance();
+    assert_eq(hs.state, TLS_SERVER_HELLO, "→ SERVER_HELLO");
+    assert_eq(hs.cipher, TLS_AES_128_GCM_SHA256, "negotiated AES");
 
-    handshake_advance(&srv_ciphers, 2, &cli_ciphers, 2,
-                      &chain, 3, &trust, 1, 100);
-    assert_eq(hs_state, TLS_CERT_VERIFIED, "→ CERT_VERIFIED");
+    hs.advance();
+    assert_eq(hs.state, TLS_CERT_VERIFIED, "→ CERT_VERIFIED");
 
-    handshake_advance(&srv_ciphers, 2, &cli_ciphers, 2,
-                      &chain, 3, &trust, 1, 100);
-    assert_eq(hs_state, TLS_ESTABLISHED, "→ ESTABLISHED");
+    hs.advance();
+    assert_eq(hs.state, TLS_ESTABLISHED, "→ ESTABLISHED");
 
     # Hostname mismatch → handshake fails at SERVER_HELLO step
-    handshake_init();
-    handshake_advance(&srv_ciphers, 2, &cli_ciphers, 2,
-                      &chain, 3, &trust, 1, 100);
-    handshake_advance(&srv_ciphers, 2, &cli_ciphers, 2,
-                      &chain, 3, &trust, 1, 100);
-    handshake_advance(&srv_ciphers, 2, &cli_ciphers, 2,
-                      &chain, 3, &trust, 1, 999);    # wrong hostname
-    assert_eq(hs_state, TLS_FAILED, "hostname mismatch → FAILED");
+    var wrong = hs;
+    wrong.state = TLS_INIT;
+    wrong.hostname = 999;
+    wrong.advance();
+    wrong.advance();
+    wrong.advance();
+    assert_eq(wrong.state, TLS_FAILED, "hostname mismatch → FAILED");
 
     return assert_summary();
 }
 
-var r = main();
-syscall(SYS_EXIT, r);
+var exit_code = main();
+sys_exit_group(exit_code);

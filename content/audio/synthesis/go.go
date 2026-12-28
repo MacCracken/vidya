@@ -252,7 +252,8 @@ func main() {
 	{
 		var e Adsr
 		e.SetParams(4, 4, 16384, 4)
-		v := Voice{waveform: WaveSine, phaseInc: 8192}
+		// From the sine's peak: at phase 0 the sample is 0 anyway.
+		v := Voice{waveform: WaveSine, phase: 16384, phaseInc: 8192}
 		check(v.Step(&e) == 0, "voice silent when idle")
 	}
 	{

@@ -182,7 +182,8 @@ pub fn main() !void {
     }
     {
         var e = Adsr{}; e.setParams(4, 4, 16384, 4);
-        var v = Voice{ .waveform = .sine, .phase_inc = 8192 };
+        // From the sine's peak: at phase 0 the sample is 0 anyway.
+        var v = Voice{ .waveform = .sine, .phase = 16384, .phase_inc = 8192 };
         check(v.step(&e) == 0, "voice silent when idle");
     }
     {

@@ -267,11 +267,11 @@ _start:
     mov     rsi, TLS_AES_128_GCM_SHA256
     call    assert_eq
 
-    # 2. pick_cipher with legacy-only server → 0
+    # 2. a legacy suite that BOTH sides have → 0 all the same
     lea     rdi, [rip + srv_legacy]
     mov     rsi, 1
-    lea     rdx, [rip + cli_ciphers]
-    mov     rcx, 2
+    lea     rdx, [rip + srv_legacy]
+    mov     rcx, 1
     call    pick_cipher
     mov     rdi, rax
     mov     rsi, 0

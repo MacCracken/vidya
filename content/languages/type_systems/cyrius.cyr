@@ -1,71 +1,146 @@
-# Cyrius Type System — runnable reference
+# Type Systems — Cyrius reference (runnable)
+# i64 is the core type: a name with no type is one 64-bit word. A written type
+# changes what the compiler does with the word: its width, its arithmetic,
+# what may be stored in it. There is no implicit conversion between integers
+# and floats, and an unknown type name is a compile error.
+# Patterns: widths, floats, bool, pointers, slices, structs, sum types, generics
 
 include "lib/string.cyr"
 include "lib/fmt.cyr"
 include "lib/alloc.cyr"
+include "lib/slice.cyr"
 include "lib/assert.cyr"
 
-struct Pt { x; y; }
-enum Color { RED; GREEN; BLUE; }
-enum ErrCode { EOK = 0; ENOTFOUND = 44; }
-fn ident<T>(x: T) { return x; }
-
-fn main() {
-    alloc_init();
-    # i64 is the core type, and an `: i64` annotation changes no code. Other
-    # annotations do: i8..u32 are stored at their width, f64/f32 make `+` a
-    # float add, `*T` steps sizeof(T), a struct type is checked on copies.
+fn test_integers(): i64 {
     var x = 42;
-    var y: i64 = 42;
+    var y: i64 = 42;                # the same thing: i64 is what no type means
     assert_eq(x, 42, "var");
     assert_eq(y, 42, "typed");
-    var narrow: u8 = 300;           # stored at its width: 300 & 0xFF
-    assert_eq(narrow, 44, "u8 wraps to its width");
 
-    # Typed pointers — `var buf: i64[2]` is 2 i64 slots (16 bytes). A bare
-    # fn-local `var buf[8]` would be 8 BYTES, and the +8 store would overflow.
+    # A narrow variable is stored at its width: the value wraps on the way in,
+    # and comes back sign-extended (iN) or zero-extended (uN).
+    var narrow: u8 = 300;           # 300 & 0xFF
+    assert_eq(narrow, 44, "u8 wraps to its width");
+    var signed: i8 = 200;
+    assert_eq(signed, -56, "i8 reads the same bits as negative");
+
+    # u128 carries across all 128 bits.
+    var wide: u128 = 0xFFFFFFFFFFFFFFFF;
+    wide += 1;
+    assert(wide > 0xFFFFFFFFFFFFFFFF, "u128 does not wrap at 64 bits");
+    return 0;
+}
+
+fn test_floats(): i64 {
+    # A float type makes the operators float ones. Converting is written out.
+    var a: f64 = 10.0;
+    var b: f64 = 3.0;
+    assert_eq(f64_to(a / b), 3, "f64 div trunc");
+    assert_eq(f64_to(6.0 * 7.0), 42, "f64 mul");
+    assert(1.0 < 2.0, "f64 lt");
+    assert(a > b, "f64 gt");
+    assert(a == f64_from(10), "f64 eq");
+    # TRAP: write the `: f64`. `var pi = 3.14;` is a plain word that holds the
+    # float's bits, and `pi * 2.0` would multiply those as an integer.
+    var pi: f64 = 3.14;
+    assert_eq(f64_to(pi * 2.0), 6, "float lit");
+
+    var single: f32 = 0.1;          # rounded to 24 bits: no longer the f64 0.1
+    assert(f32_to(single) != 0.1, "f32 keeps fewer digits");
+    return 0;
+}
+
+# A bool takes only a truth value: `var ok: bool = 1;` does not compile.
+fn is_even(n): bool { return n % 2 == 0; }
+
+fn test_bool(): i64 {
+    var ok: bool = is_even(4) && !is_even(3);
+    assert(ok, "bool from comparisons");
+    return 0;
+}
+
+fn test_pointers_and_slices(): i64 {
+    # `*T` knows its element: `p + 1` steps sizeof(T), and p[i] reads at T's width.
     var buf: i64[2];
-    store64(&buf, 10);
-    store64(&buf + 8, 20);
+    buf[0] = 10;
+    buf[1] = 20;
     var p: *i64 = &buf;
     assert_eq(*(p + 0), 10, "ptr[0]");
     assert_eq(*(p + 1), 20, "ptr[1]");
 
-    # Structs are values: a literal builds one, `.field` reads and writes it.
+    # A slice adds the length, and checks every index against it.
+    var s: [i64] = &buf;
+    assert_eq(s[s.len - 1], 20, "last element of a slice");
+    return 0;
+}
+
+struct Pt { x; y; }
+struct Pixel { r: u8; g: u8; b: u8; a: u8; }    # fields are packed at their widths
+
+fn test_structs(): i64 {
+    # Structs are values: a literal builds one, and assignment copies it.
     var q = Pt { 10, 20 };
     assert_eq(q.x + q.y, 30, "struct");
+    var copy: Pt = q;
     q.x = 42;
     assert_eq(q.x, 42, "field set");
-    # A `p: *Pt` parameter reads `p.x` the same way. Each untyped field is
-    # one 8-byte slot, so sizeof(Pt) is 16.
+    assert_eq(copy.x, 10, "a copy is its own value");
     assert_eq(sizeof(Pt), 16, "sizeof(Pt)");
+    assert_eq(sizeof(Pixel), 4, "four u8 fields are four bytes");
+    return 0;
+}
 
-    # Enums
+enum Color { RED; GREEN; BLUE; }
+enum ErrCode { EOK = 0; ENOTFOUND = 44; }
+
+# A sum type: one of several shapes, each with its own payload. The tag and
+# the payload lie side by side, so the value needs no allocation.
+enum Shape: union { Circle(f64); Rect(Pt); Nothing(); }
+
+fn area(s: Shape): f64 {
+    match s {
+        Circle(r) => { return 3.14 * r * r; }
+        Rect(p) => { return f64_from(p.x * p.y); }
+        Nothing() => { return 0.0; }
+    }
+    return 0.0;
+}
+
+fn test_enums(): i64 {
     assert_eq(RED, 0, "enum auto");
     assert_eq(ENOTFOUND, 44, "enum val");
 
-    # Generics — T is inferred from the argument and each instance is typed
-    # by it (an f64 argument gets an f64 instance).
+    var size = Pt { 4, 6 };
+    assert(area(Circle(10.0)) == 314.0, "sum type: a circle holds an f64");
+    assert(area(Rect(size)) == 24.0, "sum type: a rectangle holds a Pt");
+    return 0;
+}
+
+# Generics: T comes from the argument, and each T gets code of its own, so
+# `+` below is an integer add for i64 and a float add for f64.
+fn ident<T>(x: T): T { return x; }
+fn twice<T>(x: T): T { return x + x; }
+struct Pair<T> { a: T; b: T; }
+
+fn test_generics(): i64 {
     assert_eq(ident(42), 42, "generic fn");
+    assert_eq(twice(21), 42, "generic at i64");
+    assert(twice(1.5) == 3.0, "generic at f64");
+    assert_eq(sizeof(Pair<i32>), 8, "Pair<i32> holds two 4-byte fields");
+    return 0;
+}
 
-    # Floating point — an untyped var holds the IEEE 754 bits, so these
-    # calls use the explicit f64_* builtins; a `var a: f64` makes `+` float.
-    var a = f64_from(10);
-    var b = f64_from(3);
-    var c = f64_div(a, b);
-    assert_eq(f64_to(c), 3, "f64 div trunc");
-    var d = f64_mul(f64_from(6), f64_from(7));
-    assert_eq(f64_to(d), 42, "f64 mul");
-    assert_eq(f64_lt(f64_from(1), f64_from(2)), 1, "f64 lt");
-    assert_eq(f64_gt(f64_from(2), f64_from(1)), 1, "f64 gt");
-    assert_eq(f64_eq(f64_from(5), f64_from(5)), 1, "f64 eq");
-
-    # Float literals
-    var pi = 3.14;
-    var two = f64_from(2);
-    assert_eq(f64_to(f64_mul(pi, two)), 6, "float lit");
-
+fn main(): i64 {
+    alloc_init();
+    test_integers();
+    test_floats();
+    test_bool();
+    test_pointers_and_slices();
+    test_structs();
+    test_enums();
+    test_generics();
     return assert_summary();
 }
+
 var exit_code = main();
-syscall(60, exit_code);
+sys_exit_group(exit_code);

@@ -162,7 +162,8 @@ check() { [[ $1 -eq $2 ]] && PASS=$((PASS+1)) || { echo "FAIL: $3 (got $1 want $
 SRV="$TLS_AES_128_GCM_SHA256 $TLS_AES_256_GCM_SHA384"
 CLI="$TLS_AES_128_GCM_SHA256 $TLS_CHACHA20_POLY1305_SHA256"
 pick_cipher "$SRV" "$CLI"; check $PICK $TLS_AES_128_GCM_SHA256 "pick"
-pick_cipher "$TLS_RSA_AES_128_CBC_SHA" "$CLI"; check $PICK 0 "legacy"
+# Both sides have it, and it is refused all the same
+pick_cipher "$TLS_RSA_AES_128_CBC_SHA" "$TLS_RSA_AES_128_CBC_SHA"; check $PICK 0 "legacy"
 
 # Cert chain
 CHAIN="100:200 200:300 300:300"

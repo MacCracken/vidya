@@ -8,12 +8,12 @@ References for language specifications, algorithms, and standards used across vi
 
 | Language | Spec / Reference | Version / Edition |
 |----------|-----------------|-------------------|
-| Cyrius | [Cyrius language guide](https://github.com/MacCracken/cyrius/blob/main/docs/cyrius-guide.md) | Pinned at 6.7.24 (see `cyrius.cyml`) |
-| Rust | [The Rust Reference](https://doc.rust-lang.org/reference/) | Edition 2024 (toolchain: latest stable, 1.99 at 2.9.4) |
+| Cyrius | [Cyrius language guide](https://github.com/MacCracken/cyrius/blob/main/docs/guides/cyrius-guide.md) | Pinned at 6.8.5 (see `cyrius.cyml`) |
+| Rust | [The Rust Reference](https://doc.rust-lang.org/reference/) | Edition 2024 (toolchain: latest stable, 1.101 on 2026-12-28) |
 | Python | [Python Documentation](https://docs.python.org/3.15/) | 3.15 |
 | C | ISO/IEC 9899:2024 (C23) | C23 |
-| Go | [The Go Specification](https://go.dev/ref/spec) | Go 1.27 |
-| TypeScript | [ECMAScript Language Specification](https://tc39.es/ecma262/) / [TypeScript Handbook](https://www.typescriptlang.org/docs/handbook/) | TS 7.0.2 / ES2025 |
+| Go | [The Go Specification](https://go.dev/ref/spec) | Go 1.27 (CI: Arch's `go` package) |
+| TypeScript | [ECMAScript Language Specification](https://tc39.es/ecma262/) / [TypeScript Handbook](https://www.typescriptlang.org/docs/handbook/) | TS 7.1 / ES2025 (CI: npm's latest) |
 | Shell | [POSIX Shell Command Language](https://pubs.opengroup.org/onlinepubs/9699919799/utilities/V3_chap02.html) / [Bash Reference Manual](https://www.gnu.org/software/bash/manual/) | POSIX.1-2017 / Bash 5.3 |
 | Zig | [Zig Language Reference](https://ziglang.org/documentation/0.17.0/) | 0.17 (CI: Arch's `zig` package) |
 | x86_64 ASM | Intel 64 and IA-32 Architectures Software Developer Manuals | Vol 1–4 |

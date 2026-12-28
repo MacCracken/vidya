@@ -1,5 +1,5 @@
 # Input/Output — Cyrius reference (runnable)
-# Patterns: file I/O, read/write, file_exists
+# Patterns: whole-file read and write, a read loop with `?` and defer, flags
 
 include "lib/string.cyr"
 include "lib/fmt.cyr"
@@ -7,39 +7,69 @@ include "lib/alloc.cyr"
 include "lib/io.cyr"
 include "lib/assert.cyr"
 
-fn test_write_read() {
+const MSG_LEN = 12;
+
+fn test_write_read(): i64 {
     var path = "/tmp/cyr_io_test";
     var msg = "hello cyrius";
     # file_write_all returns len, or a negative errno (a short write is an error).
-    assert_eq(file_write_all(path, msg, 12), 12, "wrote 12 bytes");
+    assert_eq(file_write_all(path, msg, MSG_LEN), 12, "wrote 12 bytes");
 
-    # TRAP: file_read_all's third argument must be the CAPACITY OF THE BUFFER:
-    # it reads until EOF or until it has that many bytes, whichever comes
-    # first. Passing a number larger than the buffer is an overflow waiting
-    # for a bigger file: `var rbuf[16]` is 16 bytes (fn-local bare arrays are
-    # byte-sized), so a 128 here smashes 112 bytes of neighbouring frame the
-    # moment the file grows past 16. Always pass the declared size — and a
-    # return equal to it may mean the file was LONGER (truncated read).
-    var rbuf[16];
-    var n = file_read_all(path, &rbuf, 16);
+    # TRAP: the third argument of file_read_all is the CAPACITY OF THE BUFFER.
+    # It reads until EOF or until it has that many bytes, whichever comes
+    # first, so a number larger than the buffer is an overflow waiting for a
+    # bigger file. And a return equal to it may mean the file was LONGER.
+    var buf: u8[16];
+    var n = file_read_all(path, &buf, 16);
     assert_eq(n, 12, "read len");
-    assert(memeq(&rbuf, msg, 12) == 1, "read data");
+    assert(memeq(&buf, msg, MSG_LEN), "read data");
 
-    # cleanup
-    syscall(87, path);
+    assert_eq(sys_unlink(path), 0, "removed");
     return 0;
 }
 
-fn test_file_exists() {
+# The same with the _r fns: each returns a Result, `?` passes an error up, and
+# the defer closes the file on every way out.
+fn count_lines(path): Result {
+    var fd = file_open_r(path, O_RDONLY, 0)?;
+    defer { file_close(fd); }
+    var buf: u8[64];
+    var lines = 0;
+    loop {
+        var n = file_read_r(fd, &buf, 64)?;
+        if (n == 0) { break; }              # 0 bytes is the end of the file
+        for i in 0..n { if (buf[i] == '\n') { lines += 1; } }
+    }
+    return Ok(lines);
+}
+
+fn test_read_loop(): i64 {
+    var path = "/tmp/cyr_io_lines";
+    # 30 lines of 5 bytes: more than one 64-byte read.
+    var text: u8[150];
+    for i in 0..150 { text[i] = if (i % 5 == 4) { '\n' } else { 'a' }; }
+    assert_eq(file_write_all(path, &text, 150), 150, "wrote 30 lines");
+    var t, lines = count_lines(path);
+    assert(is_ok(t), "counted");
+    assert_eq(lines, 30, "every read is counted");
+    sys_unlink(path);
+
+    var t2, e = count_lines(path);
+    assert(is_err_result(t2), "a missing file is an Err");
+    assert_eq(e, IoNotFound, "with its reason");
+    return 0;
+}
+
+fn test_file_exists(): i64 {
     var path2 = "/tmp/cyr_io_exist";
     assert_eq(file_write_all(path2, "x", 1), 1, "wrote marker file");
-    assert(file_exists(path2) == 1, "exists yes");
-    syscall(87, path2);
-    assert(file_exists(path2) == 0, "exists no");
+    assert(file_exists(path2), "exists yes");
+    sys_unlink(path2);
+    assert(!file_exists(path2), "exists no");
     return 0;
 }
 
-fn test_open_flags() {
+fn test_open_flags(): i64 {
     assert_eq(O_RDONLY, 0, "O_RDONLY");
     assert_eq(O_WRONLY, 1, "O_WRONLY");
     assert_eq(O_CREAT, 64, "O_CREAT");
@@ -75,12 +105,14 @@ fn test_open_flags() {
 # var buf = alloc(4096);
 # var ct, n = run_capture("/usr/bin/uname", "-a", 0, buf, 4096);
 
-fn main() {
+fn main(): i64 {
     alloc_init();
     test_write_read();
+    test_read_loop();
     test_file_exists();
     test_open_flags();
     return assert_summary();
 }
+
 var exit_code = main();
-syscall(60, exit_code);
+sys_exit_group(exit_code);

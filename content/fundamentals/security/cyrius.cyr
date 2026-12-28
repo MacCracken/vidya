@@ -1,30 +1,33 @@
 # Security — Cyrius reference (runnable)
-# Patterns: bounds checking, bitmask perms, input validation
+# Patterns: slices and other bounds checks, bitmask perms, input validation,
+# comparing secrets in constant time, wiping them
 
 include "lib/string.cyr"
 include "lib/fmt.cyr"
 include "lib/alloc.cyr"
 include "lib/assert.cyr"
 include "lib/bounds.cyr"
+include "lib/slice.cyr"
+include "lib/ct.cyr"
 
 # Permission bitmasks
-var PERM_READ = 1;
-var PERM_WRITE = 2;
-var PERM_EXEC = 4;
-var PERM_NET = 8;
+const PERM_READ = 1;
+const PERM_WRITE = 2;
+const PERM_EXEC = 4;
+const PERM_NET = 8;
 
-fn has_perm(perms, p) { if ((perms & p) != 0) { return 1; } return 0; }
-fn grant(perms, p) { return perms | p; }
-fn revoke(perms, p) { return perms & (0 - 1 - p); }
+fn has_perm(perms, p): bool { return (perms & p) != 0; }
+fn grant(perms, p): i64 { return perms | p; }
+fn revoke(perms, p): i64 { return perms & ~p; }
 
 # Input validation: clamp length
-fn clamp_len(n, maxn) {
+fn clamp_len(n, maxn): i64 {
     if (n > maxn) { return maxn; }
     if (n < 0) { return 0; }
     return n;
 }
 
-fn test_bounds() {
+fn test_bounds(): i64 {
     # The length handed to the checked_* helpers must be the buffer's REAL
     # capacity. `var buf: i64[4]` holds 4 slots; a bare fn-local `var buf[4]`
     # is 4 BYTES, so a check against 4 slots would wave through a write 24
@@ -37,7 +40,18 @@ fn test_bounds() {
     return 0;
 }
 
-fn test_byte_bounds() {
+# A slice takes its length from the array, so there is no length to get wrong.
+# Every s[i] is checked, and one out of range stops the program (exit 134).
+fn test_slice_bounds(): i64 {
+    var buf: i64[4];
+    var s: [i64] = &buf;
+    assert_eq(s.len, 4, "the slice has the array's length");
+    s[3] = 99;
+    assert_eq(s[3], 99, "the last element is in range");
+    return 0;
+}
+
+fn test_byte_bounds(): i64 {
     var b: u8[16];              # 16 bytes, matching the 16 passed below
     checked_store8(&b, 16, 0, 65);
     checked_store8(&b, 16, 15, 90);
@@ -46,32 +60,58 @@ fn test_byte_bounds() {
     return 0;
 }
 
-fn test_perms() {
+fn test_perms(): i64 {
     var p = 0;
     p = grant(p, PERM_READ);
     p = grant(p, PERM_EXEC);
-    assert(has_perm(p, PERM_READ) == 1, "has read");
-    assert(has_perm(p, PERM_WRITE) == 0, "no write");
-    assert(has_perm(p, PERM_EXEC) == 1, "has exec");
+    assert(has_perm(p, PERM_READ), "has read");
+    assert(!has_perm(p, PERM_WRITE), "no write");
+    assert(has_perm(p, PERM_EXEC), "has exec");
     p = revoke(p, PERM_READ);
-    assert(has_perm(p, PERM_READ) == 0, "revoked");
+    assert(!has_perm(p, PERM_READ), "revoked");
     return 0;
 }
 
-fn test_clamp() {
+# `==` on two strings, or a loop that stops at the first difference, takes
+# longer the more of a guess is right, and that time can be measured.
+# ct_eq_bytes always reads all n bytes. `secret var` is a local that is
+# overwritten with zeros on every way out of the fn.
+fn token_ok(guess: *u8, stored: *u8): bool {
+    secret var key: u8[8];
+    for i in 0..8 { key[i] = guess[i] ^ 0x5A; }     # stands in for a real hash
+    return ct_eq_bytes(&key, stored, 8) == 1;
+}
+
+fn test_constant_time_compare(): i64 {
+    var stored: u8[8];
+    var guess: u8[8];
+    for i in 0..8 {
+        guess[i] = 'a' + i;
+        stored[i] = ('a' + i) ^ 0x5A;
+    }
+    assert(token_ok(&guess, &stored), "the right token passes");
+    guess[7] = 'x';
+    assert(!token_ok(&guess, &stored), "one wrong byte at the end fails");
+    return 0;
+}
+
+fn test_clamp(): i64 {
     assert_eq(clamp_len(100, 4096), 100, "normal");
     assert_eq(clamp_len(9999, 4096), 4096, "clamp hi");
-    assert_eq(clamp_len(0 - 5, 4096), 0, "clamp neg");
+    assert_eq(clamp_len(-5, 4096), 0, "clamp neg");
     return 0;
 }
 
-fn main() {
+fn main(): i64 {
     alloc_init();
     test_bounds();
+    test_slice_bounds();
     test_byte_bounds();
     test_perms();
+    test_constant_time_compare();
     test_clamp();
     return assert_summary();
 }
+
 var exit_code = main();
-syscall(60, exit_code);
+sys_exit_group(exit_code);

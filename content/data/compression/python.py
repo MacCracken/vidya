@@ -100,8 +100,9 @@ def main():
     d3 = decode(t3, 512)
     assert d3 == s3, "Hello roundtrip"
 
-    # 4. Bomb guard
-    bomb = bytes([1, 200])
+    # 4. Bomb guard. A literal comes first, so that the match's offset is
+    # valid and only its length is wrong.
+    bomb = bytes([0, ord("A"), 1, 200])
     assert decode(bomb, 10) is None, "bomb guard rejects oversize"
     # Corrupt back-reference: offset 5 with only 3 bytes of output so far
     assert decode(bytes([0, 65, 0, 66, 0, 67, 5, 2]), 512) is None, \

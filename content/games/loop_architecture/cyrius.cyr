@@ -7,112 +7,113 @@ include "lib/fmt.cyr"
 include "lib/alloc.cyr"
 include "lib/assert.cyr"
 
-# --- Constants (microseconds; i64 — wraps after ~292,000 years; it is i64
-#     NANOseconds that wrap at ~292 years) ---
-var DT_US = 16667;                 # ~1/60 second
-var MAX_ACCUM = 83335;             # 5 * DT_US — spiral-of-death cap
+# --- Constants, in microseconds ---
+# An i64 counts ~292,000 years of microseconds (of nanoseconds, only ~292).
+const DT_US = 16667;                 # ~1/60 second
+const MAX_ACCUM = 5 * DT_US;         # spiral-of-death cap
 
 # --- Loop state ---
-# Fields: accumulator (us), total update count, total render count.
-struct GameLoop { accum; update_count; render_count; }
+struct GameLoop {
+    accum;                           # elapsed time not yet simulated, in us
+    update_count;
+    render_count;
+}
 
-# --- Step the loop given a per-frame elapsed-time delta ---
-# Returns: number of fixed-step updates that fired this frame.
-fn loop_step(lp: *GameLoop, elapsed_us) {
-    var accum = lp.accum + elapsed_us;
+fn loop_new(): GameLoop {
+    var game = GameLoop { accum: 0, update_count: 0, render_count: 0 };
+    return game;
+}
 
-    # Spiral-of-death cap: never let the accumulator exceed MAX_ACCUM.
-    # Without this, a long pause grows accum unboundedly, demanding more
-    # updates per frame, making it worse. Accept slowdown over desync.
-    if (accum > MAX_ACCUM) { accum = MAX_ACCUM; }
+impl GameLoop {
+    # Run one frame, given the time since the last one. Returns the number of
+    # fixed-step updates that fired.
+    fn frame(self, elapsed_us): i64 {
+        self.accum += elapsed_us;
 
-    # Drain accumulator in fixed-size chunks.
-    var updates = 0;
-    while (accum >= DT_US) {
-        accum = accum - DT_US;
-        updates = updates + 1;
+        # Spiral-of-death cap: never let the accumulator exceed MAX_ACCUM.
+        # Without this, a long pause grows accum unboundedly, demanding more
+        # updates per frame, making it worse. Accept slowdown over desync.
+        if (self.accum > MAX_ACCUM) { self.accum = MAX_ACCUM; }
+
+        # Drain the accumulator in fixed-size chunks.
+        var updates = 0;
+        while (self.accum >= DT_US) {
+            self.accum -= DT_US;     # a game simulates one step of DT_US here
+            updates += 1;
+        }
+
+        self.update_count += updates;
+        self.render_count += 1;      # exactly one render per frame
+        return updates;
     }
-
-    lp.accum = accum;
-    lp.update_count = lp.update_count + updates;
-    lp.render_count = lp.render_count + 1;     # exactly one render per frame
-    return updates;
 }
 
 # --- Tests ---
 
-fn test_exact_dt_fires_one_update() {
-    var loop = GameLoop { 0, 0, 0 };
-    var u = loop_step(&loop, DT_US);
+fn test_exact_dt_fires_one_update(): i64 {
+    var game = loop_new();
+    var u = game.frame(DT_US);
     assert_eq(u, 1, "exactly one update per dt");
-    var p: *i64 = &loop;
-    assert_eq(*(p + 1), 1, "update_count = 1");
+    assert_eq(game.update_count, 1, "update_count = 1");
     return 0;
 }
 
-fn test_under_dt_no_update() {
-    var loop = GameLoop { 0, 0, 0 };
-    var u = loop_step(&loop, DT_US / 2);
+fn test_under_dt_no_update(): i64 {
+    var game = loop_new();
+    var u = game.frame(DT_US / 2);
     assert_eq(u, 0, "no update when elapsed < dt");
     return 0;
 }
 
-fn test_catchup_50ms() {
+fn test_catchup_50ms(): i64 {
     # 50000us / 16667us = 2.999 → 2 fixed-step updates
-    var loop = GameLoop { 0, 0, 0 };
-    var u = loop_step(&loop, 50000);
+    var game = loop_new();
+    var u = game.frame(50000);
     assert_eq(u, 2, "50ms produces 2 fixed-step updates");
     return 0;
 }
 
-fn test_spiral_of_death_cap() {
+fn test_spiral_of_death_cap(): i64 {
     # 1000ms (one full second) hang — capped at MAX_ACCUM (5 * dt).
-    var loop = GameLoop { 0, 0, 0 };
-    var u = loop_step(&loop, 1000000);
+    var game = loop_new();
+    var u = game.frame(1000000);
     assert(u <= 5, "spiral cap: at most 5 updates per call");
     assert(u >= 5, "spiral cap: drains all 5 capped updates");
     return 0;
 }
 
-fn test_render_per_frame() {
-    var loop = GameLoop { 0, 0, 0 };
-    loop_step(&loop, DT_US);
-    loop_step(&loop, DT_US);
-    loop_step(&loop, DT_US);
-    var p: *i64 = &loop;
-    assert_eq(*(p + 2), 3, "3 renders for 3 frames");
-    assert_eq(*(p + 1), 3, "3 updates total");
+fn test_render_per_frame(): i64 {
+    var game = loop_new();
+    for i in 0..3 { game.frame(DT_US); }
+    assert_eq(game.render_count, 3, "3 renders for 3 frames");
+    assert_eq(game.update_count, 3, "3 updates total");
     return 0;
 }
 
-fn test_accumulator_remainder() {
+fn test_accumulator_remainder(): i64 {
     # 1.5 * dt → 1 update with ~0.5 * dt left in accumulator
-    var loop = GameLoop { 0, 0, 0 };
-    var one_and_half = DT_US + (DT_US / 2);
-    loop_step(&loop, one_and_half);
-    var p: *i64 = &loop;
-    var remainder = *p;
-    assert(remainder > DT_US / 4, "remainder is positive");
-    assert(remainder < DT_US, "remainder < full dt");
+    var game = loop_new();
+    game.frame(DT_US + DT_US / 2);
+    assert(game.accum > DT_US / 4, "remainder is positive");
+    assert(game.accum < DT_US, "remainder < full dt");
     return 0;
 }
 
-fn test_input_update_render_separation() {
+fn test_input_update_render_separation(): i64 {
     # The classic separation: poll input once, run as many updates as
     # the accumulator dictates, render exactly once. Here we verify
     # that across uneven frames (slow + fast + slow) the update count
     # tracks total elapsed time, not frame count.
-    var loop = GameLoop { 0, 0, 0 };
-    loop_step(&loop, 30000);   # slow frame: 30000 → 1 update (13333 left)
-    loop_step(&loop, 5000);    # fast frame: 18333 → 1 update (1666 left)
-    loop_step(&loop, 30000);   # slow frame: 31666 → 1 update (14999 left)
-    var p: *i64 = &loop;
-    assert_eq(*(p + 1), 3, "3 updates from 65ms total");
-    assert_eq(*(p + 2), 3, "3 renders from 3 frames");
+    var game = loop_new();
+    game.frame(30000);   # slow frame: 30000 → 1 update (13333 left)
+    game.frame(5000);    # fast frame: 18333 → 1 update (1666 left)
+    game.frame(30000);   # slow frame: 31666 → 1 update (14999 left)
+    assert_eq(game.update_count, 3, "3 updates from 65ms total");
+    assert_eq(game.render_count, 3, "3 renders from 3 frames");
     return 0;
 }
 
-fn main() {
+fn main(): i64 {
     alloc_init();
     test_exact_dt_fires_one_update();
     test_under_dt_no_update();
@@ -125,4 +126,4 @@ fn main() {
 }
 
 var exit_code = main();
-syscall(60, exit_code);
+sys_exit_group(exit_code);

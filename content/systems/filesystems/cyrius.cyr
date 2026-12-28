@@ -1,214 +1,194 @@
-# Filesystems -- Cyrius reference
-# Patterns from AGNOS: VFS layer, initrd (RAM disk), device files
+# Vidya — Filesystems — Cyrius reference (runnable)
+#
+# The layouts a small kernel's file layer is made of, from AGNOS: the open-file table,
+# the initrd (a RAM disk the kernel boots with), a pipe, a FAT16 boot sector and a VirtIO
+# block request.
+#
+# Each on-disk or device layout is a struct. Fields are packed with no padding, so a u16
+# at byte 11 of a boot sector is simply the field after 11 bytes of other fields, and the
+# `#assert` lines stop the build if an offset or a size is ever wrong.
 
-include "lib/string.cyr"
-include "lib/fmt.cyr"
-include "lib/alloc.cyr"
 include "lib/assert.cyr"
 
 # === VFS (Virtual Filesystem) ===
-# Global file table: 32 entries x 32 bytes
-# Entry: { type(8), pos(8), size(8), data(8) }
-# Types: 0=unused, 1=device, 2=memfile
+# One table of open files. A file descriptor is an index into it, and the entry's kind
+# says which code serves a read or a write:
+#   open(name)  -> find it in the initrd, make a memfile entry, return its index
+#   read/write  -> dispatch on the kind
+#   close(fd)   -> zero the entry
+# At boot, descriptor 0 is opened on the serial console.
 
-fn VFS_UNUSED() { return 0; }
-fn VFS_DEVICE() { return 1; }
-fn VFS_MEMFILE() { return 2; }
-fn VFS_ENTRY_SIZE() { return 32; }
-fn VFS_MAX_FILES() { return 32; }
+enum VfsType { VFS_UNUSED = 0; VFS_DEVICE = 1; VFS_MEMFILE = 2; VFS_PIPE = 6; }
 
-# VFS operations flow:
-# open(name) -> initrd_find(name) -> vfs_create_memfile(data, size) -> fd
-# read(fd, buf, count) -> dispatch by type (device or memfile)
-# write(fd, buf, count) -> dispatch by type (device only for serial)
-# close(fd) -> zero the entry
+struct VfsEntry { kind: VfsType; pos; size; data; }
 
-# Pre-opened file descriptors (set up at boot):
-# FD 0 = serial console (type=device, data=device_index_0)
-# All processes share the same FD table (per-process FDs are future work)
+# === Initrd (RAM disk) ===
+# A header, `count` entries, then the bytes of the files. An entry gives its file's offset
+# from the start of the initrd.
 
-# === Initrd (RAM Disk) ===
-# Simple flat format:
-#   Header: [magic:4 = 0x52444E49 ("INDR")] [count:4]
-#   Entries: [name:16] [data_offset:8] [data_size:8] = 32 bytes each
-#   Data: raw file bytes, referenced by offset from initrd base
+const INITRD_MAGIC = 0x52444E49;        # "INDR" in memory: the low byte comes first
+const INITRD_NAME_LEN = 16;
 
-fn INITRD_MAGIC() { return 0x52444E49; }
-fn INITRD_ENTRY_SIZE() { return 32; }
-fn INITRD_NAME_LEN() { return 16; }
+struct InitrdHeader { magic: u32; count: u32; }
+struct InitrdEntry { name: u8[INITRD_NAME_LEN]; offset; size; }
 
-# Name matching: byte-by-byte compare, must match length AND have null terminator
-# Kept as its own function so the initrd search loop reads as
-# "for each entry: if name_match(...)" (nested loops with inner `var`s
-# compile fine; this is for readability, not a compiler limit).
-
-fn name_match(ent, name, namelen) {
-    for (var j = 0; j < namelen; j = j + 1) {
-        if (load8(ent + j) != load8(name + j)) { return 0; }
+# Is this the entry for `name`? Comparing only `len` bytes would let "hell" match "hello",
+# so the entry's name must also end there. A name that fills the field has no room for its
+# NUL and matches nothing.
+fn name_match(e: *InitrdEntry, name: *u8, len): bool {
+    if (len >= INITRD_NAME_LEN) { return false; }
+    for i in 0..len {
+        if (e.name[i] != name[i]) { return false; }
     }
-    if (load8(ent + namelen) != 0) { return 0; }
-    return 1;
+    return e.name[len] == 0;
 }
 
-# === Device Driver Interface ===
-# Device table: 16 entries x 32 bytes = { type, read_fn, write_fn, data }
-# read_fn / write_fn hold fn pointers (`&serial_read`), called indirectly
-# with the fncall2 / fncall3 intrinsics; dispatch picks the entry by index.
-# Serial = device 0: read from keyboard ring buffer, write to COM1 port.
+# === FAT16 boot sector ===
+# The first 512 bytes of the volume. Every number is little-endian, as x86 is.
 
-# === FAT16 Boot Sector Parsing ===
-# Boot sector is 512 bytes, fields at fixed offsets
-# All multi-byte values are little-endian
+struct BootSector {
+    jump: u8[3];
+    oem_name: u8[8];
+    bytes_per_sector: u16;
+    sectors_per_cluster: u8;
+    reserved_sectors: u16;              # the boot sector is one of these
+    num_fats: u8;
+    root_entries: u16;
+    total_sectors_16: u16;
+    media: u8;
+    fat_size_16: u16;                   # sectors in one FAT
+}
+#assert offsetof(BootSector, bytes_per_sector) == 11
+#assert offsetof(BootSector, fat_size_16) == 22
 
-fn FAT16_BPS_OFF() { return 11; }       # bytes per sector (2 bytes)
-fn FAT16_SPC_OFF() { return 13; }       # sectors per cluster (1 byte)
-fn FAT16_RSVD_OFF() { return 14; }      # reserved sectors (2 bytes)
-fn FAT16_NFATS_OFF() { return 16; }     # number of FATs (1 byte)
-fn FAT16_ROOT_CNT_OFF() { return 17; }  # root entry count (2 bytes)
-fn FAT16_TOTAL16_OFF() { return 19; }   # total sectors 16 (2 bytes)
-fn FAT16_FATSZ16_OFF() { return 22; }   # FAT size 16 (2 bytes)
-fn FAT16_DIR_ENTRY_SZ() { return 32; }  # directory entry size
+const FAT16_DIR_ENTRY_SIZE = 32;
 
-# Parse bytes-per-sector from boot sector (little-endian 16-bit at offset 11)
-fn fat16_parse_bps(boot_sector) {
-    var lo = load8(boot_sector + 11);
-    var hi = load8(boot_sector + 12);
-    return lo | (hi << 8);
+# The volume is laid out as: reserved sectors, the FATs, the root directory, the data.
+fn fat16_root_start(b: *BootSector): i64 {
+    return b.reserved_sectors + b.num_fats * b.fat_size_16;
 }
 
-# Calculate root directory start sector
-# root_start = reserved_sectors + (num_fats * fat_size_16)
-fn fat16_root_dir_sector(rsvd, nfats, fatsz) {
-    return rsvd + (nfats * fatsz);
+# Sectors the root directory fills, rounded up.
+fn fat16_root_sectors(b: *BootSector): i64 {
+    var bytes = b.root_entries * FAT16_DIR_ENTRY_SIZE;
+    return (bytes + b.bytes_per_sector - 1) / b.bytes_per_sector;
 }
 
-# Calculate root directory size in sectors
-# root_sectors = ((root_entry_count * 32) + (bytes_per_sector - 1)) / bytes_per_sector
-fn fat16_root_dir_sectors(root_cnt, bps) {
-    return ((root_cnt * 32) + (bps - 1)) / bps;
+fn fat16_data_start(b: *BootSector): i64 {
+    return fat16_root_start(b) + fat16_root_sectors(b);
 }
 
-# Calculate data region start sector
-fn fat16_data_start(rsvd, nfats, fatsz, root_cnt, bps) {
-    var root_sec = fat16_root_dir_sectors(root_cnt, bps);
-    return rsvd + (nfats * fatsz) + root_sec;
+# === Pipe ===
+# A ring buffer: writes go in at head, reads come out at tail. head == tail means empty,
+# so one byte is always left unused, or a full pipe would look the same.
+
+const PIPE_CAP = 4096;
+
+struct Pipe { kind: VfsType; head; tail; data: *u8; }       # fits in a VfsEntry
+#assert sizeof(Pipe) == sizeof(VfsEntry)
+
+fn pipe_next(i): i64 { return (i + 1) % PIPE_CAP; }
+
+impl Pipe {
+    fn is_empty(self: *Pipe): bool { return self.head == self.tail; }
+
+    fn is_full(self: *Pipe): bool { return pipe_next(self.head) == self.tail; }
+
+    # False if there is no room.
+    fn write_byte(self: *Pipe, byte): bool {
+        if (self.is_full()) { return false; }
+        self.data[self.head] = byte;
+        self.head = pipe_next(self.head);
+        return true;
+    }
+
+    # The oldest byte, or -1 if the pipe is empty.
+    fn read_byte(self: *Pipe): i64 {
+        if (self.is_empty()) { return -1; }
+        var byte = self.data[self.tail];
+        self.tail = pipe_next(self.tail);
+        return byte;
+    }
 }
 
-# === Pipe (VFS type 6) — Circular Buffer ===
-# Pipe entry in VFS: { type=6, head(8), tail(8), data_ptr(8) }
-# head = write position, tail = read position
-# Buffer full when (head + 1) % capacity == tail
-# Buffer empty when head == tail
+# === VirtIO block request ===
+# A read is a chain of three descriptors: this header (which the device reads), the data
+# buffer and a status byte (which it writes; 0 = OK). Put the chain in the available ring,
+# notify the device, and wait for it in the used ring.
 
-fn VFS_PIPE() { return 6; }
-fn PIPE_BUF_CAP() { return 4096; }
+enum VirtioBlkType { VIRTIO_BLK_T_IN = 0; VIRTIO_BLK_T_OUT = 1; }   # IN reads the disk
 
-fn pipe_is_empty(head, tail) {
-    if (head == tail) { return 1; }
-    return 0;
-}
+const VIRTIO_BLK_SECTOR_SIZE = 512;
 
-fn pipe_is_full(head, tail, cap) {
-    var next = head + 1;
-    if (next >= cap) { next = 0; }
-    if (next == tail) { return 1; }
-    return 0;
-}
-
-fn pipe_write_byte(buf, head, tail, cap, byte) {
-    if (pipe_is_full(head, tail, cap) == 1) { return head; }
-    store8(buf + head, byte);
-    var next = head + 1;
-    if (next >= cap) { next = 0; }
-    return next;
-}
-
-fn pipe_read_byte(buf, head, tail, cap) {
-    # Returns tail (unchanged) if empty, caller checks
-    if (pipe_is_empty(head, tail) == 1) { return tail; }
-    # Byte at buf[tail], caller reads it before calling this
-    var next = tail + 1;
-    if (next >= cap) { next = 0; }
-    return next;
-}
-
-# === VirtIO Block Device Read Pattern ===
-# VirtIO block uses 3-descriptor chains:
-#   desc[0]: request header (type=0 for read, sector number) — device-readable
-#   desc[1]: data buffer (512 * sector_count bytes) — device-writable
-#   desc[2]: status byte — device-writable
-# Queue: add desc chain to available ring, notify device, wait for used ring
-
-fn VIRTIO_BLK_T_IN() { return 0; }   # read
-fn VIRTIO_BLK_T_OUT() { return 1; }  # write
-fn VIRTIO_BLK_S_OK() { return 0; }
-fn VIRTIO_BLK_SECTOR_SIZE() { return 512; }
-
-# Build a VirtIO block read request header (16 bytes)
-# type(4) reserved(4) sector(8)
-fn virtio_blk_req_type_off() { return 0; }
-fn virtio_blk_req_sector_off() { return 8; }
-fn virtio_blk_req_size() { return 16; }
+struct VirtioBlkReq { kind: u32; reserved: u32; sector; }
 
 # === Tests ===
 
-fn test_vfs_types() {
-    assert_eq(VFS_UNUSED(), 0, "unused=0");
-    assert_eq(VFS_DEVICE(), 1, "device=1");
-    assert_eq(VFS_MEMFILE(), 2, "memfile=2");
-    assert_eq(VFS_ENTRY_SIZE(), 32, "entry 32B");
+fn test_vfs_types(): i64 {
+    assert_eq(VFS_UNUSED, 0, "unused=0");
+    assert_eq(VFS_DEVICE, 1, "device=1");
+    assert_eq(VFS_MEMFILE, 2, "memfile=2");
+    assert_eq(sizeof(VfsEntry), 32, "entry 32B");
     return 0;
 }
 
-fn test_initrd_format() {
-    assert_eq(INITRD_MAGIC(), 0x52444E49, "magic");
-    assert_eq(INITRD_ENTRY_SIZE(), 32, "entry 32B");
+fn test_initrd_format(): i64 {
+    assert_eq(INITRD_MAGIC, 0x52444E49, "magic");
+    assert_eq(sizeof(InitrdEntry), 32, "entry 32B");
     return 0;
 }
 
-fn test_name_match() {
-    # Build a test entry name "hello\0"
-    var ent: u8[8];                 # "hello" + NUL = 6 bytes
-    store8(&ent, 104); store8(&ent + 1, 101); store8(&ent + 2, 108);
-    store8(&ent + 3, 108); store8(&ent + 4, 111); store8(&ent + 5, 0);
-    assert_eq(name_match(&ent, "hello", 5), 1, "match hello");
-    assert_eq(name_match(&ent, "hell", 4), 0, "no match hell (extra chars)");
-    assert_eq(name_match(&ent, "hellx", 5), 0, "no match hellx");
+fn test_name_match(): i64 {
+    var e: InitrdEntry;
+    memset(&e, 0, sizeof(InitrdEntry));
+    memcpy(&e + offsetof(InitrdEntry, name), "hello", 5);
+    assert(name_match(&e, "hello", 5), "match hello");
+    assert(!name_match(&e, "hell", 4), "no match hell (extra chars)");
+    assert(!name_match(&e, "hellx", 5), "no match hellx");
     return 0;
 }
 
-fn test_fat16() {
-    assert_eq(FAT16_BPS_OFF(), 11, "bps offset");
-    assert_eq(FAT16_DIR_ENTRY_SZ(), 32, "dir entry 32B");
-    # Typical FAT16: 2 FATs, 512 root entries, 512 bytes/sector, FAT size 128
-    var root_start = fat16_root_dir_sector(1, 2, 128);
-    assert_eq(root_start, 257, "root start sector");
-    var root_secs = fat16_root_dir_sectors(512, 512);
-    assert_eq(root_secs, 32, "root dir sectors");
-    var data_start = fat16_data_start(1, 2, 128, 512, 512);
-    assert_eq(data_start, 289, "data start sector");
+fn test_fat16(): i64 {
+    assert_eq(offsetof(BootSector, bytes_per_sector), 11, "bps offset");
+    assert_eq(FAT16_DIR_ENTRY_SIZE, 32, "dir entry 32B");
+    # A typical FAT16 volume.
+    var b: BootSector;
+    memset(&b, 0, sizeof(BootSector));
+    b.bytes_per_sector = 512;
+    b.reserved_sectors = 1;
+    b.num_fats = 2;
+    b.root_entries = 512;
+    b.fat_size_16 = 128;
+    assert_eq(fat16_root_start(&b), 257, "root start sector");
+    assert_eq(fat16_root_sectors(&b), 32, "root dir sectors");
+    assert_eq(fat16_data_start(&b), 289, "data start sector");
     return 0;
 }
 
-fn test_pipe() {
-    assert_eq(VFS_PIPE(), 6, "pipe type");
-    assert_eq(pipe_is_empty(0, 0), 1, "empty pipe");
-    assert_eq(pipe_is_empty(5, 0), 0, "non-empty pipe");
-    assert_eq(pipe_is_full(4095, 0, 4096), 1, "full pipe");
-    assert_eq(pipe_is_full(0, 0, 4096), 0, "not full pipe");
+var pipe_buf: u8[PIPE_CAP];
+
+fn test_pipe(): i64 {
+    var p = Pipe { VFS_PIPE, 0, 0, &pipe_buf };
+    assert_eq(p.kind, 6, "pipe type");
+    assert(p.is_empty(), "empty pipe");
+    assert(!p.is_full(), "not full pipe");
+    p.write_byte(1);
+    assert(!p.is_empty(), "non-empty pipe");
+    while (p.write_byte(2)) {}
+    assert(p.is_full(), "full pipe");
+    assert_eq(p.read_byte(), 1, "first byte in is the first out");
     return 0;
 }
 
-fn test_virtio_blk() {
-    assert_eq(VIRTIO_BLK_T_IN(), 0, "blk read");
-    assert_eq(VIRTIO_BLK_T_OUT(), 1, "blk write");
-    assert_eq(VIRTIO_BLK_SECTOR_SIZE(), 512, "sector size");
-    assert_eq(virtio_blk_req_size(), 16, "req header size");
+fn test_virtio_blk(): i64 {
+    assert_eq(VIRTIO_BLK_T_IN, 0, "blk read");
+    assert_eq(VIRTIO_BLK_T_OUT, 1, "blk write");
+    assert_eq(VIRTIO_BLK_SECTOR_SIZE, 512, "sector size");
+    assert_eq(sizeof(VirtioBlkReq), 16, "req header size");
     return 0;
 }
 
-fn main() {
-    alloc_init();
+fn main(): i64 {
     test_vfs_types();
     test_initrd_format();
     test_name_match();
@@ -217,5 +197,6 @@ fn main() {
     test_virtio_blk();
     return assert_summary();
 }
+
 var exit_code = main();
-syscall(60, exit_code);
+sys_exit_group(exit_code);

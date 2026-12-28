@@ -1,254 +1,179 @@
-# Sprite Rendering — Cyrius reference (runnable)
-# Software sprite blitting: atlas lookup, transparency, clipping,
-# scaled blit with fixed-point stepping, and depth-sorted draw order
-# (a draw list sorted farthest-first, then painted in order).
+# Vidya — Sprite Rendering — Cyrius reference (runnable)
+#
+# Software sprites on a 320x240 framebuffer of one palette index per pixel. A sprite is a
+# region of pixels: where its data starts, its width, its height. Colour 0 is the key:
+# those pixels are skipped, so what is behind them shows through.
+#
+# Both blits first cut the sprite's rectangle down to the part that is on the screen and
+# then copy pixels with no further checks. The scaled one steps through the source in
+# 16.16 fixed point. The draw list sorts by depth and paints the farthest sprite first,
+# so that nearer ones cover it.
 
-include "lib/string.cyr"
-include "lib/fmt.cyr"
-include "lib/alloc.cyr"
 include "lib/assert.cyr"
 
-# --- Constants ---
-var SCREEN_W = 320;
-var SCREEN_H = 240;
-var FB_SIZE = 76800;         # 320 * 240
-var COLOR_KEY = 0;           # palette index 0 = transparent
-var FX_SHIFT = 16;
+const SCREEN_W = 320;
+const SCREEN_H = 240;
+const FB_SIZE = SCREEN_W * SCREEN_H;
+const COLOR_KEY = 0;           # this palette index is transparent
+const FX_SHIFT = 16;
+
+fn imin(a, b): i64 { return if (a < b) { a } else { b }; }
+
+fn imax(a, b): i64 { return if (a > b) { a } else { b }; }
 
 # --- Framebuffer ---
 
-var _fb = 0;
+var fb: u8[FB_SIZE];
 
-fn fb_init() {
-    _fb = alloc(FB_SIZE);
-}
-
-fn fb_clear(color) {
-    memset(_fb, color, FB_SIZE);
-}
-
-fn fb_get(x, y) {
-    if (x < 0) { return 0; }
-    if (x >= SCREEN_W) { return 0; }
-    if (y < 0) { return 0; }
-    if (y >= SCREEN_H) { return 0; }
-    return load8(_fb + y * SCREEN_W + x);
-}
-
-fn fb_set(x, y, color) {
-    # `return 0;` keeps every path's value defined (a bare `return;`
-    # also compiles; the caller just must not use the value).
-    if (x < 0) { return 0; }
-    if (x >= SCREEN_W) { return 0; }
-    if (y < 0) { return 0; }
-    if (y >= SCREEN_H) { return 0; }
-    store8(_fb + y * SCREEN_W + x, color);
+fn fb_clear(color): i64 {
+    memset(&fb, color, FB_SIZE);
     return 0;
 }
 
-# --- Sprite atlas ---
+fn fb_get(x, y): i64 {
+    if (x < 0 || x >= SCREEN_W || y < 0 || y >= SCREEN_H) { return 0; }
+    return fb[y * SCREEN_W + x];
+}
 
-# Fields: data (pointer to pixel data), width, height.
-struct SpriteRegion { data; width; height; }
+# --- Sprite regions ---
 
-# TRAP: `var s = SpriteRegion { … }; return &s;` compiles clean but is
-# wrong, exactly as in C: `s` lives in sprite_region's stack frame, so the
-# returned address dangles once the function returns, and the next call
-# reuses that frame and overwrites the region. Measured: a helper
-# returning &local read back 4242, then 0 after one unrelated call. Heap
-# the storage so each call owns its own object (or return the struct by
-# value: `var t: SpriteRegion = SpriteRegion { .. }; return t;`).
-fn sprite_region(data, w, h) {
-    var s = alloc(24);              # 3 fields * 8 bytes
+struct SpriteRegion { data: *u8; width; height; }
+
+# A region that outlives the call that makes it, so it needs memory of its own.
+#
+# TRAP: `var s = SpriteRegion { .. }; return &s;` compiles without a warning and is wrong,
+# as it is in C: `s` is in this function's stack frame, and the next call overwrites it.
+# A fn declared `: SpriteRegion` can `return s;` instead, which copies the struct out.
+fn sprite_region(data: *u8, w, h): *SpriteRegion {
+    var s: SpriteRegion = alloc(sizeof(SpriteRegion));
     if (s == 0) { return 0; }
-    store64(s, data);
-    store64(s + 8, w);
-    store64(s + 16, h);
+    s.data = data;
+    s.width = w;
+    s.height = h;
     return s;
 }
 
 # --- Blit (1:1 with transparency and clipping) ---
 
-fn blit(sprite, dst_x, dst_y) {
-    var p: *i64 = sprite;
-    var data = *p;
-    var sw = *(p + 1);
-    var sh = *(p + 2);
+fn blit(s: *SpriteRegion, dst_x, dst_y): i64 {
+    # The visible rectangle, in screen coordinates: x1 and y1 are one past the end.
+    var x0 = imax(dst_x, 0);
+    var y0 = imax(dst_y, 0);
+    var x1 = imin(dst_x + s.width, SCREEN_W);
+    var y1 = imin(dst_y + s.height, SCREEN_H);
 
-    # Compute visible region (clip to screen)
-    var start_x = 0;
-    var start_y = 0;
-    var end_x = sw;
-    var end_y = sh;
-
-    # Clip left
-    if (dst_x < 0) {
-        start_x = 0 - dst_x;
-        dst_x = 0;
-    }
-    # Clip top
-    if (dst_y < 0) {
-        start_y = 0 - dst_y;
-        dst_y = 0;
-    }
-    # Clip right
-    if (dst_x + end_x > SCREEN_W) {
-        end_x = SCREEN_W - dst_x;
-    }
-    # Clip bottom
-    if (dst_y + end_y > SCREEN_H) {
-        end_y = SCREEN_H - dst_y;
-    }
-
-    # Blit visible pixels
-    var sy = start_y;
-    while (sy < end_y) {
-        var sx = start_x;
-        var fb_row = _fb + (dst_y + sy - start_y) * SCREEN_W;
-        var src_row = data + (sy * sw);
-        while (sx < end_x) {
-            var pixel = load8(src_row + sx);
-            if (pixel != COLOR_KEY) {
-                store8(fb_row + dst_x + sx - start_x, pixel);
-            }
-            sx = sx + 1;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            var pixel = s.data[(y - dst_y) * s.width + (x - dst_x)];
+            if (pixel != COLOR_KEY) { fb[y * SCREEN_W + x] = pixel; }
         }
-        sy = sy + 1;
     }
+    return 0;
 }
 
 # --- Scaled blit (fixed-point stepping) ---
 
-fn blit_scaled(sprite, dst_x, dst_y, dst_w, dst_h) {
-    var p: *i64 = sprite;
-    var data = *p;
-    var sw = *(p + 1);
-    var sh = *(p + 2);
+fn blit_scaled(s: *SpriteRegion, dst_x, dst_y, dst_w, dst_h): i64 {
+    if (dst_w <= 0 || dst_h <= 0) { return 0; }
 
-    if (dst_w <= 0) { return 0; }
-    if (dst_h <= 0) { return 0; }
+    # Source pixels per screen pixel, in 16.16. A plain `width / dst_w` would lose the
+    # fraction and skip or repeat columns unevenly.
+    var step_x = (s.width << FX_SHIFT) / dst_w;
+    var step_y = (s.height << FX_SHIFT) / dst_h;
 
-    # Fixed-point step through source pixels
-    var step_x = (sw << FX_SHIFT) / dst_w;
-    var step_y = (sh << FX_SHIFT) / dst_h;
+    var x0 = imax(dst_x, 0);
+    var y0 = imax(dst_y, 0);
+    var x1 = imin(dst_x + dst_w, SCREEN_W);
+    var y1 = imin(dst_y + dst_h, SCREEN_H);
 
-    var src_y = 0;
-    var dy = 0;
-    while (dy < dst_h) {
-        var screen_y = dst_y + dy;
-        if (screen_y >= 0) {
-            if (screen_y < SCREEN_H) {
-                var src_row = data + (src_y >> FX_SHIFT) * sw;
-                var src_x = 0;
-                var dx = 0;
-                while (dx < dst_w) {
-                    var screen_x = dst_x + dx;
-                    if (screen_x >= 0) {
-                        if (screen_x < SCREEN_W) {
-                            var pixel = load8(src_row + (src_x >> FX_SHIFT));
-                            if (pixel != COLOR_KEY) {
-                                store8(_fb + screen_y * SCREEN_W + screen_x, pixel);
-                            }
-                        }
-                    }
-                    src_x = src_x + step_x;
-                    dx = dx + 1;
-                }
-            }
+    # Clipping on the left or the top starts partway into the source.
+    var src_y = (y0 - dst_y) * step_y;
+    for y in y0..y1 {
+        var src_row = (src_y >> FX_SHIFT) * s.width;
+        var src_x = (x0 - dst_x) * step_x;
+        for x in x0..x1 {
+            var pixel = s.data[src_row + (src_x >> FX_SHIFT)];
+            if (pixel != COLOR_KEY) { fb[y * SCREEN_W + x] = pixel; }
+            src_x += step_x;
         }
-        src_y = src_y + step_y;
-        dy = dy + 1;
+        src_y += step_y;
     }
-}
-
-# --- Test sprite data ---
-
-# 4x4 sprite with transparency at corners:
-#   0 1 1 0
-#   1 2 2 1
-#   1 2 2 1
-#   0 1 1 0
-var _test_sprite_data: u8[16];
-
-fn init_test_sprite() {
-    var d = &_test_sprite_data;
-    store8(d + 0, 0);  store8(d + 1, 1);  store8(d + 2, 1);  store8(d + 3, 0);
-    store8(d + 4, 1);  store8(d + 5, 2);  store8(d + 6, 2);  store8(d + 7, 1);
-    store8(d + 8, 1);  store8(d + 9, 2);  store8(d + 10, 2); store8(d + 11, 1);
-    store8(d + 12, 0); store8(d + 13, 1); store8(d + 14, 1); store8(d + 15, 0);
-}
-
-# Solid 4x4 sprite, color 7 everywhere (no transparent pixels).
-var _solid_sprite_data: u8[16];
-
-fn init_solid_sprite() {
-    memset(&_solid_sprite_data, 7, 16);
+    return 0;
 }
 
 # --- Depth-sorted draw list (painter's algorithm) ---
-# Queue sprites with a depth (larger = farther), then draw the farthest
-# first so nearer sprites overwrite it. Sorting an index array leaves the
-# parallel arrays in place.
-var DL_CAP = 8;
-var dl_sprite: i64[8];
-var dl_x: i64[8];
-var dl_y: i64[8];
-var dl_depth: i64[8];
-var dl_order: i64[8];
+
+struct DrawItem { sprite: *SpriteRegion; x; y; depth; }     # larger depth = farther
+
+const DL_CAP = 8;
+var draw_list: DrawItem[DL_CAP];
 var dl_n = 0;
 
-fn dl_add(sprite, x, y, depth) {
-    if (dl_n >= DL_CAP) { return 0; }
-    dl_sprite[dl_n] = sprite;
-    dl_x[dl_n] = x;
-    dl_y[dl_n] = y;
-    dl_depth[dl_n] = depth;
-    dl_order[dl_n] = dl_n;
-    dl_n = dl_n + 1;
-    return 1;
+fn item_at(i): *DrawItem {
+    var first: *DrawItem = &draw_list;
+    return first + i;
 }
 
-fn dl_draw() {
-    # Insertion sort of the draw order by depth, farthest (largest) first.
-    var i = 1;
-    while (i < dl_n) {
-        var k = dl_order[i];
-        var j = i - 1;
-        while (j >= 0 && dl_depth[dl_order[j]] < dl_depth[k]) {
-            dl_order[j + 1] = dl_order[j];
-            j = j - 1;
+fn dl_add(sprite: *SpriteRegion, x, y, depth): bool {
+    if (dl_n >= DL_CAP) { return false; }
+    var it: *DrawItem = item_at(dl_n);
+    it.sprite = sprite;
+    it.x = x;
+    it.y = y;
+    it.depth = depth;
+    dl_n += 1;
+    return true;
+}
+
+# Draw everything queued, farthest first, and empty the list. Returns how many.
+fn dl_draw(): i64 {
+    # Insertion sort of the indices, which moves one word a step instead of a whole item.
+    # It is stable: sprites at the same depth keep the order they were queued in, so they
+    # do not flicker from frame to frame.
+    var order: i64[DL_CAP];
+    for i in 0..dl_n {
+        var j = i;
+        while (j > 0 && item_at(order[j - 1]).depth < item_at(i).depth) {
+            order[j] = order[j - 1];
+            j -= 1;
         }
-        dl_order[j + 1] = k;
-        i = i + 1;
+        order[j] = i;
     }
-    var n = 0;
-    while (n < dl_n) {
-        var e = dl_order[n];
-        blit(dl_sprite[e], dl_x[e], dl_y[e]);
-        n = n + 1;
+    for i in 0..dl_n {
+        var it: *DrawItem = item_at(order[i]);
+        blit(it.sprite, it.x, it.y);
     }
     var drawn = dl_n;
     dl_n = 0;
     return drawn;
 }
 
+# --- Test sprites ---
+
+# 4x4, transparent at the corners:
+#   0 1 1 0
+#   1 2 2 1
+#   1 2 2 1
+#   0 1 1 0
+var test_pixels: u8[16] = { 0, 1, 1, 0, 1, 2, 2, 1, 1, 2, 2, 1, 0, 1, 1, 0 };
+
+# 4x4 of colour 7, with no transparent pixel.
+var solid_pixels: u8[16] = { 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7 };
+
 # --- Tests ---
 
-# Proves the heap fix in sprite_region above: two regions are two objects.
-fn test_sprite_region_distinct() {
-    var r1 = sprite_region(100, 8, 8);
-    var r2 = sprite_region(200, 4, 4);
+fn test_sprite_region_distinct(): i64 {
+    var r1: *SpriteRegion = sprite_region(&test_pixels, 8, 2);
+    var r2: *SpriteRegion = sprite_region(&solid_pixels, 4, 4);
     assert(r1 != 0, "region 1 allocated");
     assert(r2 != 0, "region 2 allocated");
     assert(r1 != r2, "two calls return DISTINCT objects (not aliased)");
-    # load64 with an explicit BYTE offset — `*(p + 1)` would read 8 bytes
-    # starting one byte in, yielding 8<<56 rather than field 1.
-    assert_eq(load64(r1 + 8), 8, "region 1 kept its own width");
-    assert_eq(load64(r2 + 8), 4, "region 2 kept its own width");
+    assert_eq(r1.width, 8, "region 1 kept its own width");
+    assert_eq(r2.width, 4, "region 2 kept its own width");
     return 0;
 }
 
-fn test_clear() {
+fn test_clear(): i64 {
     fb_clear(42);
     assert_eq(fb_get(100, 100), 42, "clear fills framebuffer");
     assert_eq(fb_get(0, 0), 42, "clear fills corner");
@@ -256,11 +181,10 @@ fn test_clear() {
     return 0;
 }
 
-fn test_blit_opaque() {
+fn test_blit_opaque(): i64 {
     fb_clear(0);
-    init_test_sprite();
 
-    var s = SpriteRegion { &_test_sprite_data, 4, 4 };
+    var s = SpriteRegion { &test_pixels, 4, 4 };
     blit(&s, 10, 10);
 
     # Center of sprite (offset 1,1) should be color 2
@@ -269,11 +193,10 @@ fn test_blit_opaque() {
     return 0;
 }
 
-fn test_transparency() {
+fn test_transparency(): i64 {
     fb_clear(99);   # background = 99
-    init_test_sprite();
 
-    var s = SpriteRegion { &_test_sprite_data, 4, 4 };
+    var s = SpriteRegion { &test_pixels, 4, 4 };
     blit(&s, 10, 10);
 
     # Corners are transparent (color 0) — background should show through
@@ -285,12 +208,11 @@ fn test_transparency() {
     return 0;
 }
 
-fn test_clipping_right() {
+fn test_clipping_right(): i64 {
     fb_clear(0);
-    init_test_sprite();
 
     # Place sprite at x=318, only 2 columns visible (318, 319)
-    var s = SpriteRegion { &_test_sprite_data, 4, 4 };
+    var s = SpriteRegion { &test_pixels, 4, 4 };
     blit(&s, 318, 0);
 
     # Pixel at (319, 1) — sprite column 1, row 1 = color 2
@@ -304,12 +226,11 @@ fn test_clipping_right() {
     return 0;
 }
 
-fn test_clipping_left() {
+fn test_clipping_left(): i64 {
     fb_clear(0);
-    init_test_sprite();
 
     # Place sprite at x=-2, only right 2 columns visible (columns 2,3 → screen 0,1)
-    var s = SpriteRegion { &_test_sprite_data, 4, 4 };
+    var s = SpriteRegion { &test_pixels, 4, 4 };
     blit(&s, -2, 0);
 
     # Screen pixel (0, 1) = sprite column 2, row 1 = color 2
@@ -317,12 +238,11 @@ fn test_clipping_left() {
     return 0;
 }
 
-fn test_scaled_blit() {
+fn test_scaled_blit(): i64 {
     fb_clear(0);
-    init_test_sprite();
 
     # Draw 4x4 sprite scaled to 8x8 (2x magnification)
-    var s = SpriteRegion { &_test_sprite_data, 4, 4 };
+    var s = SpriteRegion { &test_pixels, 4, 4 };
     blit_scaled(&s, 20, 20, 8, 8);
 
     # Center of scaled sprite should be color 2
@@ -332,18 +252,15 @@ fn test_scaled_blit() {
     return 0;
 }
 
-fn test_depth_sort() {
+fn test_depth_sort(): i64 {
     fb_clear(0);
-    init_test_sprite();
-
-    init_solid_sprite();
 
     # Queue the NEAR patterned sprite first and the FAR solid one second,
     # at the same spot. Drawn in queue order, the solid one would cover
     # everything; depth-sorted, the solid one goes first and the pattern
     # lands on top, its transparent corners showing the solid color.
-    var near = SpriteRegion { &_test_sprite_data, 4, 4 };
-    var far = SpriteRegion { &_solid_sprite_data, 4, 4 };
+    var near = SpriteRegion { &test_pixels, 4, 4 };
+    var far = SpriteRegion { &solid_pixels, 4, 4 };
     dl_add(&near, 50, 50, 1);
     dl_add(&far, 50, 50, 5);
     assert_eq(dl_draw(), 2, "draw list drew 2 sprites");
@@ -352,30 +269,21 @@ fn test_depth_sort() {
     return 0;
 }
 
-fn test_scaled_shrink() {
+fn test_scaled_shrink(): i64 {
     fb_clear(0);
-    init_test_sprite();
 
     # Draw 4x4 sprite scaled to 2x2 (0.5x)
-    var s = SpriteRegion { &_test_sprite_data, 4, 4 };
+    var s = SpriteRegion { &test_pixels, 4, 4 };
     blit_scaled(&s, 100, 100, 2, 2);
 
     # Should have some non-zero pixels in the 2x2 area
-    var any_drawn = 0;
-    if (fb_get(100, 100) != 0) { any_drawn = 1; }
-    if (fb_get(101, 100) != 0) { any_drawn = 1; }
-    if (fb_get(100, 101) != 0) { any_drawn = 1; }
-    if (fb_get(101, 101) != 0) { any_drawn = 1; }
-    assert_eq(any_drawn, 1, "shrunk sprite has visible pixels");
+    var lit = fb_get(100, 100) + fb_get(101, 100) + fb_get(100, 101) + fb_get(101, 101);
+    assert(lit > 0, "shrunk sprite has visible pixels");
     return 0;
 }
 
-fn main() {
-    alloc_init();
-    fb_init();
-
+fn main(): i64 {
     test_sprite_region_distinct();
-
     test_clear();
     test_blit_opaque();
     test_transparency();
@@ -388,4 +296,4 @@ fn main() {
 }
 
 var exit_code = main();
-syscall(60, exit_code);
+sys_exit_group(exit_code);

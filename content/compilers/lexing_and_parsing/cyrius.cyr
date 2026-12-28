@@ -2,371 +2,274 @@
 #
 # Demonstrates a complete lexer + recursive-descent parser for arithmetic
 # expressions. The pipeline mirrors what every hand-written compiler does:
-#   1. Lexer: chars -> tokens (load8 char scanning with position tracking)
+#   1. Lexer: chars -> tokens (one character of lookahead)
 #   2. Parser: tokens -> AST (recursive descent with binding power)
-#   3. Evaluator: AST -> result (tree-walk over heap-allocated nodes)
+#   3. Evaluator: AST -> result (a match over the node's variant)
 #
 # Supports +, -, *, /, unary minus, and parenthesized sub-expressions.
-# Token types are enum constants. AST nodes use tag + child pointers.
+# Token kinds are an enum, AST nodes an enum whose variants carry their
+# operands, and a parse error is a Result that `?` passes to the caller.
 
 include "lib/string.cyr"
 include "lib/fmt.cyr"
 include "lib/alloc.cyr"
+include "lib/result.cyr"
 include "lib/assert.cyr"
 
-# ── Token kinds ────────────────────────────────────────────────────────
+# ── Lexer ─────────────────────────────────────────────────────────────
 
 enum TokKind {
-    TOK_NUMBER  = 0;
-    TOK_PLUS    = 1;
-    TOK_MINUS   = 2;
-    TOK_STAR    = 3;
-    TOK_SLASH   = 4;
-    TOK_LPAREN  = 5;
-    TOK_RPAREN  = 6;
-    TOK_EOF     = 7;
+    TOK_NUMBER;
+    TOK_PLUS;
+    TOK_MINUS;
+    TOK_STAR;
+    TOK_SLASH;
+    TOK_LPAREN;
+    TOK_RPAREN;
+    TOK_EOF;
+    TOK_BAD;      # a character that starts no token
 }
 
-# ── Lexer state (globals) ─────────────────────────────────────────────
-# Flat globals keep this sketch short (one lexer at a time); a reentrant
-# lexer would bundle them in a struct.
-
-var lex_src = 0;       # pointer to source string
-var lex_pos = 0;       # current position
-var lex_len = 0;       # source length
-
-var tok_kind = 0;      # current token kind
-var tok_value = 0;     # numeric value (when TOK_NUMBER)
-var parse_err = 0;     # set on any lex/parse error; the result is then invalid
-
-fn lex_init(src) {
-    lex_src = src;
-    lex_pos = 0;
-    lex_len = strlen(src);
-    return 0;
+struct Lexer {
+    src: *u8;
+    len;
+    pos;
+    kind: TokKind;    # the current token
+    value;            # its value, for a TOK_NUMBER
 }
 
-fn lex_peek_char() {
-    if (lex_pos < lex_len) {
-        return load8(lex_src + lex_pos);
+fn is_blank(c): bool { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
+fn is_decimal(c): bool { return c >= '0' && c <= '9'; }
+
+# The kind of a one-character token.
+fn punct_kind(c): i64 {
+    switch (c) {
+        case '+': return TOK_PLUS;
+        case '-': return TOK_MINUS;
+        case '*': return TOK_STAR;
+        case '/': return TOK_SLASH;
+        case '(': return TOK_LPAREN;
+        case ')': return TOK_RPAREN;
     }
-    return 0;
+    # An unknown character is an ERROR, not the end of input: treating it as
+    # TOK_EOF would silently parse "1 + 2 $ 3" as "1 + 2".
+    return TOK_BAD;
 }
 
-fn lex_advance_char() {
-    if (lex_pos < lex_len) {
-        var c = load8(lex_src + lex_pos);
-        lex_pos = lex_pos + 1;
-        return c;
-    }
-    return 0;
-}
-
-# NB: these are prefixed to avoid shadowing the stdlib. Defining `is_space`, `is_digit`
-# here would collide with lib/vyakarana.cyr ("last definition wins"), which
-# silently redirects any stdlib code path that calls them into this file's
-# demo versions. That class of shadow segfaulted gpu_memory_pooling once a
-# single stdlib allocation was added.
-fn lex_is_space(c) {
-    if (c == 32) { return 1; }   # space
-    if (c == 9) { return 1; }    # tab
-    if (c == 10) { return 1; }   # newline
-    if (c == 13) { return 1; }   # carriage return
-    return 0;
-}
-
-fn lex_is_digit(c) {
-    if (c >= 48) {
-        if (c <= 57) { return 1; }
-    }
-    return 0;
-}
-
-fn lex_skip_ws() {
-    while (lex_pos < lex_len) {
-        var c = load8(lex_src + lex_pos);
-        if (lex_is_space(c) == 0) { return 0; }
-        lex_pos = lex_pos + 1;
-    }
-    return 0;
-}
-
-fn lex_next() {
-    lex_skip_ws();
-
-    if (lex_pos >= lex_len) {
-        tok_kind = TOK_EOF;
-        tok_value = 0;
-        return 0;
+impl Lexer {
+    # The character at pos, or 0 at the end of the source.
+    fn peek(self: *Lexer): i64 {
+        if (self.pos >= self.len) { return 0; }
+        return self.src[self.pos];
     }
 
-    var c = lex_advance_char();
-
-    if (c == 43) { tok_kind = TOK_PLUS;   tok_value = 0; return 0; }
-    if (c == 45) { tok_kind = TOK_MINUS;  tok_value = 0; return 0; }
-    if (c == 42) { tok_kind = TOK_STAR;   tok_value = 0; return 0; }
-    if (c == 47) { tok_kind = TOK_SLASH;  tok_value = 0; return 0; }
-    if (c == 40) { tok_kind = TOK_LPAREN; tok_value = 0; return 0; }
-    if (c == 41) { tok_kind = TOK_RPAREN; tok_value = 0; return 0; }
-
-    if (lex_is_digit(c) == 1) {
-        var val = c - 48;
-        while (lex_is_digit(lex_peek_char()) == 1) {
-            val = val * 10 + (lex_advance_char() - 48);
+    # Scan the next token into kind and value.
+    fn next(self: *Lexer): i64 {
+        while (is_blank(self.peek())) { self.pos += 1; }
+        if (self.pos >= self.len) {
+            self.kind = TOK_EOF;
+            return 0;
         }
-        tok_kind = TOK_NUMBER;
-        tok_value = val;
+        if (!is_decimal(self.peek())) {
+            self.kind = punct_kind(self.peek());
+            self.pos += 1;
+            return 0;
+        }
+        self.kind = TOK_NUMBER;
+        self.value = 0;
+        while (is_decimal(self.peek())) {
+            self.value = self.value * 10 + (self.peek() - '0');
+            self.pos += 1;
+        }
         return 0;
     }
-
-    # Unknown character — an ERROR, not end of input: treating it as EOF
-    # would silently parse "1 + 2 $ 3" as "1 + 2".
-    parse_err = 1;
-    tok_kind = TOK_EOF;
-    tok_value = 0;
-    return 0;
 }
 
-# ── AST node kinds ────────────────────────────────────────────────────
+# ── AST ───────────────────────────────────────────────────────────────
 
-enum NodeKind {
-    NODE_NUMBER     = 0;
-    NODE_UNARY_NEG  = 1;
-    NODE_BINOP      = 2;
+struct BinOp { op: TokKind; left: *Expr; right: *Expr; }
+
+enum Expr: union {
+    Number(i64);
+    Negate(*Expr);
+    Binary(BinOp);
 }
 
-# AST node layout (heap-allocated, 5 words):
-#   word 0: kind (NODE_NUMBER / NODE_UNARY_NEG / NODE_BINOP)
-#   word 1: value (number) or op char (binop)
-#   word 2: left child pointer (binop) or operand (unary)
-#   word 3: right child pointer (binop)
-#   word 4: (reserved)
-
-var NODE_SIZE = 40;    # 5 * 8 bytes
-
-fn node_new(kind, val, left, right) {
-    var n = alloc(NODE_SIZE);
-    store64(n, kind);
-    store64(n + 8, val);
-    store64(n + 16, left);
-    store64(n + 24, right);
-    return n;
-}
-
-fn node_kind(n)  { return load64(n); }
-fn node_val(n)   { return load64(n + 8); }
-fn node_left(n)  { return load64(n + 16); }
-fn node_right(n) { return load64(n + 24); }
-
-fn make_number(val) {
-    return node_new(NODE_NUMBER, val, 0, 0);
-}
-
-fn make_unary_neg(operand) {
-    return node_new(NODE_UNARY_NEG, 0, operand, 0);
-}
-
-fn make_binop(op, left, right) {
-    return node_new(NODE_BINOP, op, left, right);
+# A node lives on the heap, for the tree outlives the fn that builds it.
+fn expr_new(e: Expr): *Expr {
+    var node: Expr = alloc(sizeof(Expr));
+    var p: *Expr = node;
+    *p = e;
+    return p;
 }
 
 # ── Parser ─────────────────────────────────────────────────────────────
 # Pratt-style with binding power for precedence.
 
-fn infix_lbp(kind) {
-    if (kind == TOK_PLUS)  { return 1; }
-    if (kind == TOK_MINUS) { return 1; }
-    if (kind == TOK_STAR)  { return 3; }
-    if (kind == TOK_SLASH) { return 3; }
-    return 0 - 1;
+enum ParseError {
+    ERR_NO_OPERAND = 1;    # "()", "", "2 +"
+    ERR_UNCLOSED;          # "(2 + 3"
+    ERR_TRAILING;          # "2 + 3)", "1 + 2 $ 3"
 }
 
-fn infix_rbp(kind) {
-    if (kind == TOK_PLUS)  { return 2; }
-    if (kind == TOK_MINUS) { return 2; }
-    if (kind == TOK_STAR)  { return 4; }
-    if (kind == TOK_SLASH) { return 4; }
-    return 0 - 1;
+# How tightly an operator holds its left and right operands. The right side
+# is the tighter one, so "a - b - c" groups to the left.
+fn infix_bp(kind: TokKind): (i64, i64) {
+    match kind {
+        TOK_PLUS => { return (1, 2); }
+        TOK_MINUS => { return (1, 2); }
+        TOK_STAR => { return (3, 4); }
+        TOK_SLASH => { return (3, 4); }
+        _ => { return (-1, -1); }    # not an infix operator
+    }
+    return (-1, -1);
 }
 
-fn prefix_bp(kind) {
-    if (kind == TOK_MINUS) { return 5; }
-    return 0 - 1;
+const PREFIX_BP = 5;    # unary minus binds tighter than any infix operator
+
+# An operand: a number, a group or a negation.
+fn parse_operand(lx: *Lexer): Result {
+    match lx.kind {
+        TOK_NUMBER => {
+            var number = expr_new(Number(lx.value));
+            lx.next();
+            return Ok(number);
+        }
+        TOK_LPAREN => {
+            lx.next();
+            var inner = parse_expr(lx, 0)?;
+            if (lx.kind != TOK_RPAREN) { return Err(ERR_UNCLOSED); }
+            lx.next();
+            return Ok(inner);
+        }
+        TOK_MINUS => {
+            lx.next();
+            var operand = parse_expr(lx, PREFIX_BP)?;
+            return Ok(expr_new(Negate(operand)));
+        }
+        _ => { return Err(ERR_NO_OPERAND); }
+    }
+    return Err(ERR_NO_OPERAND);
 }
 
-fn op_for_kind(kind) {
-    if (kind == TOK_PLUS)  { return 43; }   # '+'
-    if (kind == TOK_MINUS) { return 45; }   # '-'
-    if (kind == TOK_STAR)  { return 42; }   # '*'
-    if (kind == TOK_SLASH) { return 47; }   # '/'
-    return 0;
+# An operand, then every infix operator that binds at least as tightly as min_bp.
+fn parse_expr(lx: *Lexer, min_bp): Result {
+    var lhs = parse_operand(lx)?;
+    loop {
+        var op = lx.kind;
+        var lbp, rbp = infix_bp(op);
+        if (lbp < min_bp) { return Ok(lhs); }
+        lx.next();
+        var rhs = parse_expr(lx, rbp)?;
+        var node = BinOp { op, lhs, rhs };
+        lhs = expr_new(Binary(node));
+    }
 }
 
-fn parse_expr(min_bp) {
-    var lhs = 0;
-
-    # ── Prefix / atoms ────────────────────────────────────────────
-    if (tok_kind == TOK_NUMBER) {
-        lhs = make_number(tok_value);
-        lex_next();
-    }
-    elif (tok_kind == TOK_LPAREN) {
-        lex_next();   # consume '('
-        lhs = parse_expr(0);
-        # expect ')' — anything else is an unclosed group
-        if (tok_kind != TOK_RPAREN) { parse_err = 1; return 0; }
-        lex_next();
-    }
-    elif (prefix_bp(tok_kind) >= 0) {
-        var pbp = prefix_bp(tok_kind);
-        lex_next();   # consume '-'
-        var operand = parse_expr(pbp);
-        if (operand == 0) { return 0; }
-        lhs = make_unary_neg(operand);
-    }
-    else {
-        # No atom where one is required ("()", "", "2 +"): report it rather
-        # than hand a null node to the evaluator.
-        parse_err = 1;
-        return 0;
-    }
-    if (lhs == 0) { return 0; }
-
-    # ── Infix loop ────────────────────────────────────────────────
-    while (1) {
-        var op_kind = tok_kind;
-        if (op_kind == TOK_EOF) { return lhs; }
-        if (op_kind == TOK_RPAREN) { return lhs; }
-
-        var lbp = infix_lbp(op_kind);
-        if (lbp < 0) { return lhs; }
-        if (lbp < min_bp) { return lhs; }
-
-        var op = op_for_kind(op_kind);
-        lex_next();   # consume operator
-        var rbp = infix_rbp(op_kind);
-        var rhs = parse_expr(rbp);
-        if (rhs == 0) { return 0; }
-        lhs = make_binop(op, lhs, rhs);
-    }
-
-    return lhs;
+# The whole of src as one expression.
+fn parse(src: cstring): Result {
+    var lx = Lexer { src, strlen(src), 0, TOK_EOF, 0 };
+    lx.next();
+    var ast = parse_expr(&lx, 0)?;
+    if (lx.kind != TOK_EOF) { return Err(ERR_TRAILING); }
+    return Ok(ast);
 }
 
 # ── Tree-walk evaluator ───────────────────────────────────────────────
 
-fn eval_ast(node) {
-    var kind = node_kind(node);
-
-    if (kind == NODE_NUMBER) {
-        return node_val(node);
+fn eval_expr(e: *Expr): i64 {
+    match e {
+        Number(v) => { return v; }
+        Negate(operand) => { return -eval_expr(operand); }
+        Binary(b) => {
+            var l = eval_expr(b.left);
+            var r = eval_expr(b.right);
+            match b.op {
+                TOK_PLUS => { return l + r; }
+                TOK_MINUS => { return l - r; }
+                TOK_STAR => { return l * r; }
+                TOK_SLASH => { return l / r; }
+                _ => { return 0; }    # the parser builds no other operator
+            }
+        }
     }
-
-    if (kind == NODE_UNARY_NEG) {
-        return 0 - eval_ast(node_left(node));
-    }
-
-    if (kind == NODE_BINOP) {
-        var l = eval_ast(node_left(node));
-        var r = eval_ast(node_right(node));
-        var op = node_val(node);
-        if (op == 43) { return l + r; }   # '+'
-        if (op == 45) { return l - r; }   # '-'
-        if (op == 42) { return l * r; }   # '*'
-        if (op == 47) { return l / r; }   # '/'
-    }
-
     return 0;
 }
 
-# ── Helper: parse and evaluate a string ────────────────────────────────
-
-# parse_ok(src) — 1 if src is one complete, well-formed expression.
-fn parse_ok(src) {
-    parse_err = 0;
-    lex_init(src);
-    lex_next();
-    var ast = parse_expr(0);
-    if (ast == 0) { return 0; }
-    if (tok_kind != TOK_EOF) { return 0; }   # e.g. a stray ')'
-    if (parse_err == 1) { return 0; }
-    return 1;
+# Is src one complete, well-formed expression?
+fn parse_ok(src: cstring): bool {
+    var tag, ast = parse(src);
+    return tag == Ok;
 }
 
-# Callers check parse_ok first; on malformed input this returns 0 rather
-# than walking a null node.
-fn parse_and_eval(src) {
-    parse_err = 0;
-    lex_init(src);
-    lex_next();
-    var ast = parse_expr(0);
-    if (ast == 0) { return 0; }
-    if (parse_err == 1) { return 0; }
-    return eval_ast(ast);
+# The value of src, or 0 if it is malformed: ask parse_ok first.
+fn parse_and_eval(src: cstring): i64 {
+    var tag, ast = parse(src);
+    if (tag == Err) { return 0; }
+    return eval_expr(ast);
 }
 
 # ── Tests ──────────────────────────────────────────────────────────────
 
-fn test_number() {
+fn test_number(): i64 {
     assert_eq(parse_and_eval("42"), 42, "number");
     return 0;
 }
 
-fn test_add() {
+fn test_add(): i64 {
     assert_eq(parse_and_eval("2 + 3"), 5, "add");
     return 0;
 }
 
-fn test_precedence() {
+fn test_precedence(): i64 {
     assert_eq(parse_and_eval("2 + 3 * 4"), 14, "precedence");
     return 0;
 }
 
-fn test_parens() {
-    # Note: Cyrius string literals use the actual characters
+fn test_parens(): i64 {
     var r = parse_and_eval("(2 + 3) * 4");
     assert_eq(r, 20, "parens");
     return 0;
 }
 
-fn test_unary_minus() {
+fn test_unary_minus(): i64 {
     # -5 + 3 = -2
     var r = parse_and_eval("-5 + 3");
-    assert_eq(r, 0 - 2, "unary minus");
+    assert_eq(r, -2, "unary minus");
     return 0;
 }
 
-fn test_left_assoc() {
+fn test_left_assoc(): i64 {
     # 10 - 3 - 2 = (10-3)-2 = 5
     assert_eq(parse_and_eval("10 - 3 - 2"), 5, "left assoc");
     return 0;
 }
 
-fn test_multi_mul() {
+fn test_multi_mul(): i64 {
     # 2*3 + 4*5 = 6 + 20 = 26
     assert_eq(parse_and_eval("2 * 3 + 4 * 5"), 26, "multi mul");
     return 0;
 }
 
-fn test_target() {
+fn test_target(): i64 {
     # 3 + 4 * (2 - 1) = 3 + 4*1 = 7
     assert_eq(parse_and_eval("3 + 4 * (2 - 1)"), 7, "target expr");
     return 0;
 }
 
-fn test_malformed_rejected() {
-    assert_eq(parse_ok("3 + 4 * (2 - 1)"), 1, "well-formed accepted");
-    assert_eq(parse_ok("()"), 0, "empty group rejected");
-    assert_eq(parse_ok(""), 0, "empty input rejected");
-    assert_eq(parse_ok("(2 + 3"), 0, "unclosed paren rejected");
-    assert_eq(parse_ok("1 + 2 $ 3"), 0, "unknown char rejected, not truncated");
-    assert_eq(parse_ok("2 +"), 0, "missing operand rejected");
-    assert_eq(parse_ok("2 + 3)"), 0, "stray ')' rejected");
+fn test_malformed_rejected(): i64 {
+    assert(parse_ok("3 + 4 * (2 - 1)"), "well-formed accepted");
+    assert(!parse_ok("()"), "empty group rejected");
+    assert(!parse_ok(""), "empty input rejected");
+    assert(!parse_ok("(2 + 3"), "unclosed paren rejected");
+    assert(!parse_ok("1 + 2 $ 3"), "unknown char rejected, not truncated");
+    assert(!parse_ok("2 +"), "missing operand rejected");
+    assert(!parse_ok("2 + 3)"), "stray ')' rejected");
     assert_eq(parse_and_eval("()"), 0, "eval of malformed input does not deref null");
     return 0;
 }
 
-fn main() {
+fn main(): i64 {
     alloc_init();
     test_number();
     test_add();
@@ -379,5 +282,6 @@ fn main() {
     test_malformed_rejected();
     return assert_summary();
 }
+
 var exit_code = main();
-syscall(60, exit_code);
+sys_exit_group(exit_code);

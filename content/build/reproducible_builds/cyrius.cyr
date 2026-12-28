@@ -1,92 +1,81 @@
 # Reproducible Builds — Cyrius reference (runnable)
 #
-# A reproducible build is a pure function of its inputs: the same
-# sources produce a byte-identical artifact, on any machine, at any
-# time. Three classic sources of non-determinism, and their fixes:
-#
-#   1. Embedded wall-clock timestamps  → when SOURCE_DATE_EPOCH (a fixed
-#      build time taken from the sources, e.g. the last commit date) is
-#      set, the build time IS that value — not min(now, SDE), which lets
-#      a slow clock leak in. FILE mtimes newer than SDE are clamped down
-#      to it (tar --clamp-mtime); older ones are kept.
-#   2. Filesystem iteration order      → readdir() returns entries in
-#      inode/hash order, which varies; SORT filenames before processing
-#      so the output doesn't depend on directory layout.
-#   3. Non-deterministic artifact names → name artifacts by the HASH of
-#      their content (content-addressing), so identical inputs map to
-#      identical paths — the build becomes idempotent.
-#
-# The verification is simple: build twice and compare digests. This
-# models that pipeline over an in-memory set of files (name key +
-# content signature) and shows a deterministic build staying identical
-# across runs that differ in input order AND wall-clock time, while a
-# naive build drifts.
+# A reproducible build is a pure function of its inputs: the same sources
+# produce a byte-identical artifact, on any machine, at any time. Three
+# classic sources of non-determinism are fixed here:
+#   1. Embedded wall-clock timestamps  → use SOURCE_DATE_EPOCH, a fixed
+#      time taken from the sources (e.g. the last commit date)
+#   2. Filesystem iteration order      → sort filenames before processing
+#   3. Non-deterministic artifact names → name artifacts by content hash
+# The verification is simple: build twice and compare digests. A fixed
+# pipeline stays identical across runs that differ in input order AND
+# clock; a naive one drifts.
 
 include "lib/string.cyr"
 include "lib/fmt.cyr"
 include "lib/alloc.cyr"
 include "lib/assert.cyr"
 
-var HB = 131;
-var HM = 1000003;
-var HSEED = 7;
+const HASH_BASE = 131;
+const HASH_MOD = 1000003;
+const HASH_SEED = 7;
 
-fn fold(h, v) { return (h * HB + v) % HM; }
+fn fold(h, v): i64 { return (h * HASH_BASE + v) % HASH_MOD; }
 
-# --- 1. Deterministic timestamps (sde < 0 means SOURCE_DATE_EPOCH unset) ---
-# The build time: SOURCE_DATE_EPOCH whenever it is set, whatever the clock says.
-fn normalize_ts(now, sde) {
-    if (sde >= 0) { return sde; }
-    return now;
+# --- 1. Deterministic timestamps ---
+const SDE_UNSET = -1;        # no SOURCE_DATE_EPOCH in the environment
+
+# The build time: SOURCE_DATE_EPOCH whenever it is set, whatever the clock
+# says. Not min(now, sde), which lets a slow clock leak in.
+fn normalize_ts(now, sde): i64 {
+    return if (sde == SDE_UNSET) { now } else { sde };
 }
 
-# A file mtime: clamped down to SOURCE_DATE_EPOCH, never raised.
-fn clamp_mtime(mtime, sde) {
-    if (sde < 0) { return mtime; }
-    if (mtime > sde) { return sde; }
-    return mtime;
+# A file mtime: clamped down to SOURCE_DATE_EPOCH, never raised
+# (tar --clamp-mtime).
+fn clamp_mtime(mtime, sde): i64 {
+    if (sde == SDE_UNSET) { return mtime; }
+    return if (mtime > sde) { sde } else { mtime };
 }
 
-# --- 3. Content-addressed artifact path: a pure function of content ---
-fn cas_path(content) { return (content * HB + 7) % HM; }
+# --- 3. Content-addressed artifact path: a pure function of content, so
+#     identical inputs map to identical paths and a rebuild changes nothing ---
+fn cas_path(content): i64 { return fold(HASH_SEED, content); }
 
-# --- File set: parallel arrays (name sort-key, content signature) ---
-var f_name: i64[16];
-var f_content: i64[16];
-var f_n = 0;
+# --- File set, in memory: a sort key for the name, a signature for the content ---
+struct File { name; content; }
 
-fn files_reset(n) { f_n = n; return 0; }
-fn file_set(i, name, content) {
-    store64(&f_name + i * 8, name);
-    store64(&f_content + i * 8, content);
+var files: File[16];
+var n_files = 0;
+
+fn file(i): *File {
+    var first: *File = &files;
+    return first + i;
+}
+
+fn files_reset(n): i64 {
+    n_files = n;
     return 0;
 }
 
-# --- 2. Sorted iteration: insertion-sort files by name key, ascending,
-#     reordering content alongside so the pairing is preserved. ---
-fn files_sort() {
-    var i = 1;
-    while (i < f_n) {
-        var kn = load64(&f_name + i * 8);
-        var kc = load64(&f_content + i * 8);
+fn file_set(i, name, content): i64 {
+    var f: *File = file(i);
+    f.name = name;
+    f.content = content;
+    return 0;
+}
+
+# --- 2. Sorted iteration. readdir() returns entries in inode or hash
+#     order, which varies: insertion-sort the files by name, ascending. ---
+fn files_sort(): i64 {
+    for i in 1..n_files {
+        var moving: File = *file(i);
         var j = i - 1;
-        var done = 0;
-        while (done == 0) {
-            if (j < 0) {
-                done = 1;
-            } else {
-                if (load64(&f_name + j * 8) > kn) {
-                    store64(&f_name + (j + 1) * 8, load64(&f_name + j * 8));
-                    store64(&f_content + (j + 1) * 8, load64(&f_content + j * 8));
-                    j = j - 1;
-                } else {
-                    done = 1;
-                }
-            }
+        while (j >= 0 && file(j).name > moving.name) {
+            *file(j + 1) = *file(j);
+            j -= 1;
         }
-        store64(&f_name + (j + 1) * 8, kn);
-        store64(&f_content + (j + 1) * 8, kc);
-        i = i + 1;
+        *file(j + 1) = moving;
     }
     return 0;
 }
@@ -94,29 +83,26 @@ fn files_sort() {
 # --- The build: fold the (normalized) timestamp and every file's
 #     (name, content) into one artifact digest. Flags toggle the two
 #     determinism fixes so we can contrast a correct vs naive pipeline. ---
-fn build_digest(do_sort, do_norm, now, sde) {
-    if (do_sort == 1) { files_sort(); }
-    var ts = now;
-    if (do_norm == 1) { ts = normalize_ts(now, sde); }
-    var h = fold(HSEED, ts);
-    var i = 0;
-    while (i < f_n) {
-        h = fold(h, load64(&f_name + i * 8));
-        h = fold(h, load64(&f_content + i * 8));
-        i = i + 1;
+fn build_digest(do_sort: bool, do_norm: bool, now, sde): i64 {
+    if (do_sort) { files_sort(); }
+    var ts = if (do_norm) { normalize_ts(now, sde) } else { now };
+    var h = fold(HASH_SEED, ts);
+    for i in 0..n_files {
+        h = fold(h, file(i).name);
+        h = fold(h, file(i).content);
     }
     return h;
 }
 
 # Same SET of three files, presented in two different input orders.
-fn setup_order_a() {
+fn setup_order_a(): i64 {
     files_reset(3);
     file_set(0, 30, 111);
     file_set(1, 10, 222);
     file_set(2, 20, 333);
     return 0;
 }
-fn setup_order_b() {
+fn setup_order_b(): i64 {
     files_reset(3);
     file_set(0, 20, 333);
     file_set(1, 30, 111);
@@ -126,73 +112,73 @@ fn setup_order_b() {
 
 # === Tests ===
 
-fn test_normalize_ts() {
+fn test_normalize_ts(): i64 {
     assert_eq(normalize_ts(9999, 5000), 5000, "build time = SOURCE_DATE_EPOCH (fast clock)");
     assert_eq(normalize_ts(3000, 5000), 5000, "build time = SOURCE_DATE_EPOCH (slow clock does not leak in)");
-    assert_eq(normalize_ts(3000, 0 - 1), 3000, "SDE unset: the clock is all there is");
+    assert_eq(normalize_ts(3000, SDE_UNSET), 3000, "SDE unset: the clock is all there is");
     assert_eq(clamp_mtime(9999, 5000), 5000, "newer file mtime clamped to SDE");
     assert_eq(clamp_mtime(3000, 5000), 3000, "older file mtime kept");
     return 0;
 }
 
-fn test_sorted_iteration() {
+fn test_sorted_iteration(): i64 {
     setup_order_a();
     files_sort();
-    assert_eq(load64(&f_name + 0 * 8), 10, "sorted name[0] = 10");
-    assert_eq(load64(&f_name + 1 * 8), 20, "sorted name[1] = 20");
-    assert_eq(load64(&f_name + 2 * 8), 30, "sorted name[2] = 30");
+    assert_eq(file(0).name, 10, "sorted name[0] = 10");
+    assert_eq(file(1).name, 20, "sorted name[1] = 20");
+    assert_eq(file(2).name, 30, "sorted name[2] = 30");
     # content stayed paired with its name
-    assert_eq(load64(&f_content + 0 * 8), 222, "content followed name 10");
+    assert_eq(file(0).content, 222, "content followed name 10");
     return 0;
 }
 
-fn test_content_addressed() {
+fn test_content_addressed(): i64 {
     assert_eq(cas_path(111), cas_path(111), "same content → same path");
-    assert_eq(cas_path(111) != cas_path(222), 1, "different content → different path");
+    assert(cas_path(111) != cas_path(222), "different content → different path");
     return 0;
 }
 
-fn test_reproducible_build() {
+fn test_reproducible_build(): i64 {
     # Deterministic pipeline (sort + normalize): two builds that differ
     # in BOTH input order and wall-clock "now" must produce equal digests.
     setup_order_a();
-    var d1 = build_digest(1, 1, 9999, 5000);
+    var d1 = build_digest(true, true, 9999, 5000);
     setup_order_b();
-    var d2 = build_digest(1, 1, 8888, 5000);
+    var d2 = build_digest(true, true, 8888, 5000);
     assert_eq(d1, d2, "deterministic build is byte-identical across runs");
     return 0;
 }
 
-fn test_nondeterministic_build_differs() {
+fn test_nondeterministic_build_differs(): i64 {
     # Naive pipeline (no sort, raw now): the same source set yields
     # different digests when order or clock differ — the bug repro
     # builds eliminate.
     setup_order_a();
-    var d1 = build_digest(0, 0, 9999, 5000);
+    var d1 = build_digest(false, false, 9999, 5000);
     setup_order_b();
-    var d2 = build_digest(0, 0, 8888, 5000);
-    assert_eq(d1 != d2, 1, "naive build drifts with order + timestamp");
+    var d2 = build_digest(false, false, 8888, 5000);
+    assert(d1 != d2, "naive build drifts with order + timestamp");
     return 0;
 }
 
-fn test_normalization_alone_kills_clock_drift() {
+fn test_normalization_alone_kills_clock_drift(): i64 {
     # With sorting on but only the clock differing, normalization makes
     # the two runs identical; without it they differ.
     setup_order_a();
-    var norm1 = build_digest(1, 1, 9999, 5000);   # build time = SDE 5000
+    var norm1 = build_digest(true, true, 9999, 5000);   # build time = SDE 5000
     setup_order_a();
-    var norm2 = build_digest(1, 1, 7777, 5000);   # build time = SDE 5000
+    var norm2 = build_digest(true, true, 7777, 5000);   # build time = SDE 5000
     assert_eq(norm1, norm2, "normalized timestamp removes clock dependence");
     # ...and without it the same sorted inputs still drift with the clock.
     setup_order_a();
-    var raw1 = build_digest(1, 0, 9999, 5000);
+    var raw1 = build_digest(true, false, 9999, 5000);
     setup_order_a();
-    var raw2 = build_digest(1, 0, 7777, 5000);
-    assert_eq(raw1 != raw2, 1, "un-normalized timestamp leaks into the digest");
+    var raw2 = build_digest(true, false, 7777, 5000);
+    assert(raw1 != raw2, "un-normalized timestamp leaks into the digest");
     return 0;
 }
 
-fn main() {
+fn main(): i64 {
     alloc_init();
     test_normalize_ts();
     test_sorted_iteration();
@@ -204,4 +190,4 @@ fn main() {
 }
 
 var exit_code = main();
-syscall(60, exit_code);
+sys_exit_group(exit_code);
