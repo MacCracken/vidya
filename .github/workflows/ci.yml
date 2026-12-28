@@ -140,26 +140,12 @@ jobs:
         run: cyrius bench tests/vidya.bcyr
         continue-on-error: true
 
-  content:
-    name: Content Validation
+  content-layout:
+    name: Content Layout
     runs-on: ubuntu-latest
-    # The corpus targets each language's latest release (docs/sources.md), and
-    # the dev host is Arch Linux. ubuntu-24.04's stock toolchains lag far
-    # behind (GCC 13, Python 3.12), and GCC 16 has no apt build for it, so the
-    # content gate runs in an Arch container. pacman gives it the same GCC, Go,
-    # Node, Zig, binutils and QEMU as the dev host. Versions float with Arch, as
-    # they do on the host. The first step prints every one, so a break that a
-    # new upstream release causes can be attributed.
-    container: archlinux:latest
+    outputs:
+      languages: ${{ steps.languages.outputs.json }}
     steps:
-      - name: Install toolchains (pacman)
-        # git first: actions/checkout needs it inside the container.
-        run: |
-          pacman -Syu --noconfirm --needed \
-            git base-devel curl tar xz which \
-            python python-pip uv go nodejs npm zig rustup \
-            aarch64-linux-gnu-binutils qemu-user clang
-
       - uses: actions/checkout@v7
 
       - name: Verify the content layout
@@ -212,8 +198,64 @@ jobs:
           done
           exit $FAIL
 
+      - name: List the languages
+        id: languages
+        # The gate script owns the list, so the jobs below cannot miss one.
+        run: |
+          json="$(bash scripts/validate-content.sh --list | jq -R . | jq -sc .)"
+          echo "$json"
+          echo "json=$json" >> "$GITHUB_OUTPUT"
+
+  content:
+    # One job per language, so a failure names its language, and a broken
+    # toolchain in one does not hide the results of the others. Through
+    # 2026-12-28 a single job ran all of them, for 5 to 7 minutes.
+    name: Content (${{ matrix.lang }})
+    needs: content-layout
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        lang: ${{ fromJSON(needs.content-layout.outputs.languages) }}
+    env:
+      CONTENT_LANG: ${{ matrix.lang }}
+    # The corpus targets each language's latest release (docs/sources.md), and
+    # the dev host is Arch Linux. ubuntu-24.04's stock toolchains lag far
+    # behind (GCC 13, Python 3.12), and GCC 16 has no apt build for it, so the
+    # content gate runs in an Arch container. pacman gives it the same GCC, Go,
+    # Node, Zig, binutils and QEMU as the dev host. Versions float with Arch, as
+    # they do on the host. A step prints each one, so a break that a new
+    # upstream release causes can be attributed.
+    container: archlinux:latest
+    steps:
+      - name: Install packages (pacman)
+        # Only what this language needs, and git first of all:
+        # actions/checkout needs it inside the container. rustc links with gcc,
+        # `go run` uses it for cgo, and the shell examples call diff.
+        run: |
+          case "$CONTENT_LANG" in
+            rust)        pkgs="rustup gcc" ;;
+            python)      pkgs="uv" ;;
+            c)           pkgs="gcc" ;;
+            go)          pkgs="go gcc" ;;
+            typescript)  pkgs="nodejs npm" ;;
+            shell)       pkgs="diffutils" ;;
+            openqasm)    pkgs="python python-pip" ;;
+            zig)         pkgs="zig" ;;
+            asm_x86_64)  pkgs="binutils" ;;
+            asm_aarch64) pkgs="aarch64-linux-gnu-binutils qemu-user" ;;
+            cyrius)      pkgs="tar xz" ;;
+            blood)       pkgs="clang tar" ;;
+            *) echo "no packages listed for '$CONTENT_LANG': add it here"; exit 1 ;;
+          esac
+          # shellcheck disable=SC2086  # a list of packages, split on purpose
+          pacman -Syu --noconfirm --needed git curl $pkgs
+
+      - uses: actions/checkout@v7
+
       # ── Toolchains pacman does not cover ──────────────────────────────
       - name: Install Rust (rustup stable)
+        if: matrix.lang == 'rust'
         # Arch's `rust` package trails stable by a release or two; rustup
         # tracks it.
         run: |
@@ -222,6 +264,7 @@ jobs:
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - name: Install Python 3.15 (uv)
+        if: matrix.lang == 'python'
         # The corpus targets Python 3.15; Arch still packages 3.14. The gate
         # takes the interpreter from VIDYA_PYTHON (set on the validate step)
         # and, under VIDYA_STRICT, refuses an older one.
@@ -230,6 +273,7 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Install tsc + tsx + @types/node
+        if: matrix.lang == 'typescript'
         # tsx RUNS TypeScript; it strips types and never checks them. The
         # content gate type-checks with tsc as well, which needs both the
         # compiler and @types/node. Without them the TypeScript step SKIPS,
@@ -237,6 +281,7 @@ jobs:
         run: npm install -g typescript tsx @types/node
 
       - name: Install qiskit (OpenQASM 3 validator)
+        if: matrix.lang == 'openqasm'
         # scripts/qasm_check.py loads each circuit with qiskit's OpenQASM 3
         # importer (qiskit-qasm3-import) and runs its `// @expect` lines on
         # qiskit-aer. The gate prefers .venv/bin/python3 for OpenQASM.
@@ -245,6 +290,7 @@ jobs:
           .venv/bin/pip install --no-cache-dir qiskit qiskit-qasm3-import qiskit-aer
 
       - name: Install Cyrius toolchain
+        if: matrix.lang == 'cyrius'
         # content validation needs `cyrius run` for cyrius.cyr examples.
         run: |
           CYRIUS_VERSION="${CYRIUS_VERSION:-$(grep '^cyrius = ' cyrius.cyml | head -1 | sed 's/cyrius = "\(.*\)"/\1/')}"
@@ -257,7 +303,16 @@ jobs:
           echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
           echo "CYRIUS_HOME=$HOME/.cyrius" >> "$GITHUB_ENV"
 
+      - name: Rehydrate lib/ for content cyrius.cyr examples
+        if: matrix.lang == 'cyrius'
+        # `cyrius run content/<topic>/cyrius.cyr` walks up to find vidya's
+        # cyrius.cyml and resolves `[deps] stdlib` against `./lib/*.cyr`.
+        run: |
+          cyrius lib sync
+          cyrius deps
+
       - name: Install Blood (pinned)
+        if: matrix.lang == 'blood'
         # Blood is pre-alpha and breaks between releases, so unlike the pacman
         # toolchains it does not float. scripts/blood_check.sh names the one
         # version the corpus targets. The installer is taken at that tag and
@@ -271,37 +326,37 @@ jobs:
           sh "$RUNNER_TEMP/blood-install.sh" --version "$BLOOD_VERSION"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
-      - name: Rehydrate lib/ for content cyrius.cyr examples
-        # `cyrius run content/<topic>/cyrius.cyr` walks up to find vidya's
-        # cyrius.cyml and resolves `[deps] stdlib` against `./lib/*.cyr`.
+      - name: Toolchain version
+        # What this job validated against.
         run: |
-          cyrius lib sync
-          cyrius deps
+          case "$CONTENT_LANG" in
+            rust)        rustc --version ;;
+            python)      python3.15 --version ;;
+            c)           gcc --version | head -1 ;;
+            go)          go version ;;
+            typescript)
+              node --version
+              "$(npm root -g)/typescript/bin/tsc" --version
+              npx tsx --version | head -1 ;;
+            shell)       bash --version | head -1 ;;
+            openqasm)
+              .venv/bin/python3 -c "import qiskit, qiskit_aer, qiskit_qasm3_import as q3; print('qiskit', qiskit.__version__, 'aer', qiskit_aer.__version__, 'qasm3-import', q3.__version__)" ;;
+            zig)         zig version ;;
+            asm_x86_64)  as --version | head -1 ;;
+            asm_aarch64)
+              aarch64-linux-gnu-as --version | head -1
+              qemu-aarch64 --version | head -1 ;;
+            cyrius)      cyrius version ;;
+            blood)
+              blood --version
+              clang --version | head -1 ;;
+          esac
 
-      - name: Toolchain versions
-        # One place that says what this run validated against.
-        run: |
-          rustc --version
-          python3.15 --version
-          gcc --version | head -1
-          go version
-          node --version
-          "$(npm root -g)/typescript/bin/tsc" --version
-          npx tsx --version | head -1
-          bash --version | head -1
-          zig version
-          as --version | head -1
-          aarch64-linux-gnu-as --version | head -1
-          qemu-aarch64 --version | head -1
-          .venv/bin/python3 -c "import qiskit, qiskit_aer, qiskit_qasm3_import as q3; print('qiskit', qiskit.__version__, 'aer', qiskit_aer.__version__, 'qasm3-import', q3.__version__)"
-          cyrius version
-          blood --version
-
-      - name: Validate all examples compile/run
-        # The gate per CLAUDE.md "Content Standards": every concept.toml
-        # example must compile and run in its language.
+      - name: Validate every example in this language
+        # The gate per CLAUDE.md "Content Standards": every example must
+        # compile and run in its language.
         #
-        # VIDYA_STRICT=1: every toolchain IS installed above, so a skip means
+        # VIDYA_STRICT=1: the toolchain IS installed above, so a skip means
         # a probe broke, not a missing tool. Through 2.8.0 the qemu probe
         # looked only for `qemu-aarch64` while qemu-user-static ships
         # `qemu-aarch64-static`, so all 77 AArch64 examples were skipped on
@@ -309,7 +364,23 @@ jobs:
         env:
           VIDYA_STRICT: "1"
           VIDYA_PYTHON: python3.15
-        run: bash scripts/validate-content.sh
+        run: bash scripts/validate-content.sh --lang "$CONTENT_LANG"
+
+  content-gate:
+    # One result for all of them, under the name the single job had, for
+    # anything that waits on "Content Validation".
+    name: Content Validation
+    needs: [content-layout, content]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every language passed
+        env:
+          LAYOUT: ${{ needs.content-layout.result }}
+          LANGUAGES: ${{ needs.content.result }}
+        run: |
+          echo "layout: $LAYOUT, languages: $LANGUAGES"
+          [ "$LAYOUT" = success ] && [ "$LANGUAGES" = success ]
 
   security:
     name: Security Scan

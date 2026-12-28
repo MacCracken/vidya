@@ -81,7 +81,7 @@ Vidya has two distinct surfaces, each with its own toolchain. Do not cross the s
 
 ### Surface 2: content corpus (per-language validators)
 
-`scripts/validate-content.sh` is the gate. It detects available toolchains and skips missing ones; CI runs with the full set installed. **Set `VIDYA_STRICT=1` (CI does) to make any skip a failure** — a skip means a probe broke, not that work was optional.
+`scripts/validate-content.sh` is the gate. It detects available toolchains and skips missing ones. `--lang <name>` runs one language, and CI runs one job per language that way, each with only its own tools. A new language needs an entry in the script's `ALL_LANGS` and its packages in `ci.yml`; without the packages its job fails and says so. **Set `VIDYA_STRICT=1` (CI does) to make any skip a failure** — a skip means a probe broke, not that work was optional.
 
 ⚠ **Whatever you change here, change in `validate_command` in `src/vidya_core.cyr` too.** The two must stay byte-equivalent; both times they drifted, the shipped `vidya validate` CLI silently skipped work the shell gate ran.
 

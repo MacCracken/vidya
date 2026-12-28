@@ -46,7 +46,10 @@ if [[ -n "$symbols" ]]; then
     ffi=", ffi: Ffi { symbols: [$(printf '"%s", ' $symbols)] }"
 fi
 printf 'Package { name: "vidya_example"%s }\n' "$ffi" > package.blood
-entry="$(sed -n 's/^namespace \([A-Za-z0-9_.]*\).*/\1/p' "$name" | head -1)"
+# The first namespace, by sed alone. Piped into `head -1`, sed can still be
+# writing when head exits, and under pipefail that kills the script (exit 141).
+# It did in CI, on the one example that has several namespaces.
+entry="$(sed -n '/^namespace /{s/^namespace \([A-Za-z0-9_.]*\).*/\1/p;q}' "$name")"
 if [[ -z "$entry" ]]; then
     echo "$name has no namespace line"
     exit 1
@@ -72,7 +75,8 @@ blood_q check
 blood_q lint
 if [[ "$last_out" != *"ok: 0 lint findings"* ]]; then
     printf 'blood lint has findings\n%s\n' "$last_out"
-    if printf '%s\n' "$last_out" | grep -v ': advice lint\[' | grep -q '[^[:space:]]'; then
+    not_advice="$(printf '%s\n' "$last_out" | grep -v ': advice lint\[' || true)"
+    if [[ "$not_advice" == *[![:space:]]* ]]; then
         exit 1
     fi
 fi

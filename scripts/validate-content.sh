@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Validate all content examples compile and run correctly.
-# Usage: ./scripts/validate-content.sh [content-dir]
+# Usage: ./scripts/validate-content.sh [--lang <name>]... [content-dir]
+#        ./scripts/validate-content.sh --list
+# Runs every language, or only those given with --lang (CI runs one per job).
+# --list prints the names, which are the file stems: rust, asm_x86_64, ...
 # Skips languages whose toolchain isn't installed (counted separately).
 #
 # Diagnostics contract:
@@ -14,7 +17,38 @@
 #     diagnosis in 2.7.1 CI).
 set -euo pipefail
 
-CONTENT_DIR="${1:-content}"
+# Every language the gate knows. CI makes one job from each, so a language
+# added here gets a job, and one without a setup in ci.yml fails there.
+ALL_LANGS=(rust python c go typescript shell openqasm zig asm_x86_64 asm_aarch64 cyrius blood)
+
+LANGS=()
+CONTENT_DIR=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --list) printf '%s\n' "${ALL_LANGS[@]}"; exit 0 ;;
+        --lang)
+            if [[ " ${ALL_LANGS[*]} " != *" ${2:-?} "* ]]; then
+                echo "unknown language: ${2:-(none)} (one of: ${ALL_LANGS[*]})" >&2
+                exit 2
+            fi
+            LANGS+=("$2"); shift 2 ;;
+        -*) echo "unknown option: $1" >&2; exit 2 ;;
+        *)  CONTENT_DIR="$1"; shift ;;
+    esac
+done
+CONTENT_DIR="${CONTENT_DIR:-content}"
+ONLY=false
+if [[ ${#LANGS[@]} -gt 0 ]]; then ONLY=true; else LANGS=("${ALL_LANGS[@]}"); fi
+
+selected() { [[ " ${LANGS[*]} " == *" $1 "* ]]; }
+
+# has_example <language> <file>: is it selected, and does this topic have it?
+declare -A SEEN=()
+has_example() {
+    selected "$1" && [[ -f "$2" ]] || return 1
+    SEEN[$1]=$(( ${SEEN[$1]:-0} + 1 ))
+}
+
 PASS=0
 FAIL=0
 SKIP=0
@@ -42,7 +76,8 @@ HAS_CYRIUS=false;      has_cmd cyrius && HAS_CYRIUS=true
 # and a plain run says which version it used.
 PY_TARGET="3.15"
 PY_CMD="${VIDYA_PYTHON:-python3}"
-PY_VER="$($PY_CMD -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null || echo none)"
+PY_VER=none
+selected python && PY_VER="$($PY_CMD -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null || echo none)"
 PY_OK=false
 if [[ "$PY_VER" != "none" ]] && [[ "$(printf '%s\n%s\n' "$PY_TARGET" "$PY_VER" | sort -V | head -1)" == "$PY_TARGET" ]]; then
     PY_OK=true
@@ -70,6 +105,8 @@ TSC_CMD=""
 # Resolve an INSTALLED tsc once. The obvious `npx -y -p typescript@latest tsc`
 # works, but it is one npx resolution per file — 77 of them, each able to touch
 # the registry. Prefer a real binary; fall back to npx only if none is found.
+_npm_root=""
+if selected typescript; then
 _npm_root="$(npm root -g 2>/dev/null || true)"
 for c in "${VIDYA_TSC:-}" ./node_modules/.bin/tsc \
          "$_npm_root/typescript/bin/tsc" \
@@ -87,6 +124,7 @@ if [[ -n "$TSC_CMD" ]]; then
     done
     [[ -n "$TSC_TYPEROOTS" ]] && HAS_TSC=true
 fi
+fi
 
 # OpenQASM: qiskit only. The former `cargo run --example test_qasm` probe was
 # Rust-era debt (vidya migrated off Rust at v2.0; the example survives only in
@@ -99,7 +137,7 @@ fi
 QASM_VALIDATOR=""
 QASM_PYTHON="python3"
 [[ -f ".venv/bin/python3" ]] && QASM_PYTHON=".venv/bin/python3"
-if $QASM_PYTHON -c "import qiskit, qiskit_qasm3_import, qiskit_aer" 2>/dev/null; then
+if selected openqasm && $QASM_PYTHON -c "import qiskit, qiskit_qasm3_import, qiskit_aer" 2>/dev/null; then
     QASM_VALIDATOR="qiskit"
 fi
 
@@ -120,16 +158,26 @@ else
 fi
 
 echo "=== Vidya Content Validation ==="
-echo "  Toolchain: zig=$HAS_ZIG aarch64-as=$HAS_AARCH64_AS qemu-aarch64=$HAS_QEMU_AA64${QEMU_AA64:+ ($QEMU_AA64)} qasm=${QASM_VALIDATOR:-none} cyrius=$HAS_CYRIUS tsc=$HAS_TSC c-std=$C_STD python=$PY_VER ($PY_CMD) blood=${BLOOD_VER:-none}"
+TOOLS=()
+selected zig         && TOOLS+=("zig=$HAS_ZIG")
+selected asm_aarch64 && TOOLS+=("aarch64-as=$HAS_AARCH64_AS" "qemu-aarch64=$HAS_QEMU_AA64${QEMU_AA64:+ ($QEMU_AA64)}")
+selected openqasm    && TOOLS+=("qasm=${QASM_VALIDATOR:-none}")
+selected cyrius      && TOOLS+=("cyrius=$HAS_CYRIUS")
+selected typescript  && TOOLS+=("tsc=$HAS_TSC")
+selected c           && TOOLS+=("c-std=$C_STD")
+selected python      && TOOLS+=("python=$PY_VER ($PY_CMD)")
+selected blood       && TOOLS+=("blood=${BLOOD_VER:-none}")
+[[ "$ONLY" == "true" ]] && echo "  Only: ${LANGS[*]}"
+echo "  Toolchain: ${TOOLS[*]:-(not probed)}"
 [[ "${VIDYA_STRICT:-0}" == "1" ]] && echo "  VIDYA_STRICT=1 — any skipped example fails the run"
-if [[ "$PY_OK" != "true" ]]; then
+if selected python && [[ "$PY_OK" != "true" ]]; then
     echo "  ⚠ Python $PY_VER is older than the $PY_TARGET target (set VIDYA_PYTHON)"
     if [[ "${VIDYA_STRICT:-0}" == "1" ]]; then
         echo "  VIDYA_STRICT=1 — refusing to validate against the wrong Python"
         exit 1
     fi
 fi
-if [[ "$HAS_BLOOD" == "true" && "$BLOOD_VER" != "$BLOOD_TARGET" ]]; then
+if selected blood && [[ "$HAS_BLOOD" == "true" && "$BLOOD_VER" != "$BLOOD_TARGET" ]]; then
     echo "  ⚠ Blood $BLOOD_VER is not the $BLOOD_TARGET target (scripts/blood_check.sh)"
     if [[ "${VIDYA_STRICT:-0}" == "1" ]]; then
         echo "  VIDYA_STRICT=1 — refusing to validate against the wrong Blood"
@@ -163,6 +211,9 @@ run_lang() {
         if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
             local tail_text
             tail_text="$(tail -n 15 "$logfile" | tr -d '\r')"
+            # Never empty: a crash can be silent, and GitHub shows nothing for
+            # an annotation without a message.
+            tail_text="${tail_text:-(no output)}"
             tail_text="${tail_text//'%'/%25}"
             echo "::error title=$rel (exit=$rc)::${tail_text//$'\n'/%0A}"
         fi
@@ -182,7 +233,7 @@ for topic_dir in "$CONTENT_DIR"/*/*/; do
     echo "--- $topic ---"
 
     # Rust
-    if [[ -f "$topic_dir/rust.rs" ]]; then
+    if has_example rust "$topic_dir/rust.rs"; then
         bin=/tmp/vidya_test_$$
         # Two passes. The plain build runs main(); the --test build is ADDITIVE
         # and only runs for files that actually carry test blocks. Without it,
@@ -195,7 +246,7 @@ for topic_dir in "$CONTENT_DIR"/*/*/; do
     fi
 
     # Python
-    if [[ -f "$topic_dir/python.py" ]]; then
+    if has_example python "$topic_dir/python.py"; then
         # -X warn_default_encoding + EncodingWarning as an error: an open()
         # with no explicit encoding= is a portability bug the corpus's own
         # concept.toml warns about, and it is invisible to a plain run.
@@ -203,7 +254,7 @@ for topic_dir in "$CONTENT_DIR"/*/*/; do
     fi
 
     # C
-    if [[ -f "$topic_dir/c.c" ]]; then
+    if has_example c "$topic_dir/c.c"; then
         bin=/tmp/vidya_test_$$
         # -fno-stack-protector? No — keep -Wall -Werror semantics. Pipe through tee
         # gives us the captured output even when assert→abort drops buffered stdout.
@@ -212,14 +263,14 @@ for topic_dir in "$CONTENT_DIR"/*/*/; do
     fi
 
     # Go
-    if [[ -f "$topic_dir/go.go" ]]; then
+    if has_example go "$topic_dir/go.go"; then
         # `go run` alone accepts code gofmt would reformat and that vet flags.
         # Seven files shipped a redundant-newline Println straight past the gate.
         run_lang "Go" "$topic/go.go" bash -c "gofmt -l '$topic_dir/go.go' | grep -q . && { echo 'gofmt: file is not formatted'; exit 1; }; go vet '$topic_dir/go.go' && go run '$topic_dir/go.go'"
     fi
 
     # TypeScript
-    if [[ -f "$topic_dir/typescript.ts" ]]; then
+    if has_example typescript "$topic_dir/typescript.ts"; then
         if [[ "$HAS_TSC" == "true" ]]; then
             run_lang "TypeScript" "$topic/typescript.ts" bash -c "$TSC_CMD --noEmit --strict --module nodenext --moduleResolution nodenext --target es2025 --lib es2025 --typeRoots '$TSC_TYPEROOTS' --types node --skipLibCheck '$topic_dir/typescript.ts' && npx tsx '$topic_dir/typescript.ts'"
         else
@@ -229,12 +280,12 @@ for topic_dir in "$CONTENT_DIR"/*/*/; do
     fi
 
     # Shell
-    if [[ -f "$topic_dir/shell.sh" ]]; then
+    if has_example shell "$topic_dir/shell.sh"; then
         run_lang "Shell" "$topic/shell.sh" bash "$topic_dir/shell.sh"
     fi
 
     # OpenQASM
-    if [[ -f "$topic_dir/openqasm.qasm" ]]; then
+    if has_example openqasm "$topic_dir/openqasm.qasm"; then
         if [[ "$QASM_VALIDATOR" == "qiskit" ]]; then
             run_lang "OpenQASM" "$topic/openqasm.qasm" \
                 $QASM_PYTHON scripts/qasm_check.py "$topic_dir/openqasm.qasm"
@@ -245,7 +296,7 @@ for topic_dir in "$CONTENT_DIR"/*/*/; do
     fi
 
     # Zig
-    if [[ -f "$topic_dir/zig.zig" ]]; then
+    if has_example zig "$topic_dir/zig.zig"; then
         if [[ "$HAS_ZIG" == "true" ]]; then
             bin=/tmp/vidya_test_$$
             run_lang "Zig" "$topic/zig.zig" bash -c "zig build-exe '$topic_dir/zig.zig' -femit-bin=$bin && $bin"
@@ -257,7 +308,7 @@ for topic_dir in "$CONTENT_DIR"/*/*/; do
     fi
 
     # x86_64 Assembly
-    if [[ -f "$topic_dir/asm_x86_64.s" ]]; then
+    if has_example asm_x86_64 "$topic_dir/asm_x86_64.s"; then
         bin=/tmp/vidya_test_$$
         obj=/tmp/vidya_test_$$.o
         run_lang "x86_64 Assembly" "$topic/asm_x86_64.s" \
@@ -266,7 +317,7 @@ for topic_dir in "$CONTENT_DIR"/*/*/; do
     fi
 
     # AArch64 Assembly
-    if [[ -f "$topic_dir/asm_aarch64.s" ]]; then
+    if has_example asm_aarch64 "$topic_dir/asm_aarch64.s"; then
         if [[ "$HAS_AARCH64_AS" == "true" && "$HAS_QEMU_AA64" == "true" ]]; then
             bin=/tmp/vidya_test_$$
             obj=/tmp/vidya_test_$$.o
@@ -280,7 +331,7 @@ for topic_dir in "$CONTENT_DIR"/*/*/; do
     fi
 
     # Cyrius
-    if [[ -f "$topic_dir/cyrius.cyr" ]]; then
+    if has_example cyrius "$topic_dir/cyrius.cyr"; then
         if [[ "$HAS_CYRIUS" == "true" ]]; then
             # A `duplicate fn` shadow is not cosmetic: gpu_memory_pooling
             # shadowed the stdlib `alloc` and segfaulted as soon as any stdlib
@@ -294,7 +345,7 @@ for topic_dir in "$CONTENT_DIR"/*/*/; do
 
     # Blood: check + lint + test + run, all in scripts/blood_check.sh, because
     # `blood run` alone passes a file whose unreached code does not type-check.
-    if [[ -f "$topic_dir/blood.blood" ]]; then
+    if has_example blood "$topic_dir/blood.blood"; then
         if [[ "$HAS_BLOOD" == "true" ]]; then
             run_lang "Blood" "$topic/blood.blood" bash scripts/blood_check.sh "$topic_dir/blood.blood"
         else
@@ -318,6 +369,18 @@ if [[ $FAIL -gt 0 ]]; then
         echo "  - $err"
     done
     exit 1
+fi
+
+# Asked for by name, a language must have had something to check: no examples
+# means a wrong directory, and a green run of nothing.
+if [[ "$ONLY" == "true" ]]; then
+    for lang in "${LANGS[@]}"; do
+        if [[ -z "${SEEN[$lang]:-}" ]]; then
+            echo ""
+            echo "no $lang examples found in $CONTENT_DIR"
+            exit 1
+        fi
+    done
 fi
 
 # A skip is a silently-unvalidated example. Locally that is fine (not every

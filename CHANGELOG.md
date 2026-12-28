@@ -34,6 +34,11 @@ targets one exact release, 0.0.25
   223).
 - On GitHub, the content gate also reports each failure as an annotation, with
   the end of its output, so the run's own page says what broke.
+- **CI checks each language in its own job**, with only that language's tools
+  installed, so a failure names its language and hides no other result. The
+  jobs come from `scripts/validate-content.sh --list`, and each runs
+  `--lang <name>`, which works locally too. `Content Validation` is now the
+  combined result.
 
 ### Changed — `complete` counts twelve languages
 

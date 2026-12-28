@@ -134,7 +134,7 @@ vidya validate fundamentals/strings    # one topic
 vidya validate audio                   # one group
 ```
 
-For full CI-grade validation across the 12-language toolchain matrix, run `./scripts/validate-content.sh` — installs are documented in `.github/workflows/ci.yml`.
+For full CI-grade validation across the 12-language toolchain matrix, run `./scripts/validate-content.sh`, or `./scripts/validate-content.sh --lang go` for one language (`--list` prints the names). CI runs one job per language; `.github/workflows/ci.yml` documents the installs.
 
 ### Coverage gaps
 

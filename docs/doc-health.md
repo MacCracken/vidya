@@ -28,7 +28,7 @@ This is a **ledger**, not a one-time audit. Rewrite-in-place as docs change.
 | `CLAUDE.md`, `README.md`, `CONTRIBUTING.md`, `docs/usage.md`, `docs/guides/getting-started.md`, `docs/architecture/overview.md`, `docs/development/content-grouping.md` | 11 → 12 languages, 880 → 911 examples, and which topics have Blood. |
 | `docs/development/content-format.md` | The Blood row, comment marker and authoring notes. |
 | `docs/sources.md` | The Blood row. |
-| `docs/development/roadmap.md` | Blood's other 49 topics, the version-move trigger, the vyakarana grammar. |
+| `docs/development/roadmap.md` | The per-language CI row shipped; Blood's other 49 topics, the version-move trigger, the vyakarana grammar. |
 | `docs/development/state.md` | The unreleased Blood line. |
 
 ## 2026-12-25 (v3.0.1) — the lost group, flat memory, cyrius 6.7.24

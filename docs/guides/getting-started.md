@@ -62,7 +62,7 @@ Vidya validates every code example by compiling and running it in its native too
 ./scripts/validate-content.sh
 ```
 
-The script skips languages whose toolchain isn't installed; `VIDYA_STRICT=1` makes any skip a failure. CI (`.github/workflows/ci.yml`) runs it strict in an Arch Linux container with the full set: Zig, the aarch64 binutils and qemu-user, rustup stable, Python 3.15 (uv), tsc + tsx + `@types/node`, qiskit in `.venv`, cyrius, and the pinned Blood release with clang.
+The script skips languages whose toolchain isn't installed; `VIDYA_STRICT=1` makes any skip a failure. CI (`.github/workflows/ci.yml`) runs it strict in Arch Linux containers, one job per language (`--lang <name>`), each with its own tools: Zig, the aarch64 binutils and qemu-user, rustup stable, Python 3.15 (uv), tsc + tsx + `@types/node`, qiskit in `.venv`, cyrius, and the pinned Blood release with clang.
 
 ## Adding Content
 
