@@ -1,0 +1,219 @@
+// Vidya — Serialization in Blood
+//
+// Most wire formats rest on two small ideas: a varint, which spends one byte
+// on small numbers, and a length in front of each message, so that a reader
+// can find the next one without understanding this one. This file writes
+// both by hand and builds a tagged record from them, the way protobuf does.
+// The decoder treats every byte as hostile. In daily work, @derive(bind.Pack)
+// and @derive(std.Json) write this code for a type.
+namespace serialization
+
+@derive(Copy, Eq, Show)
+priv enum WireError { Truncated, VarintTooLong, TooLarge, BadVersion, UnknownKind, BadText }
+
+// ── Varint (LEB128) ───────────────────────────────────────────────────
+
+// Seven bits per byte, lowest first. The top bit says that more follow.
+priv fn put_varint(mut out: Vec<u8>, value: u64) {
+    let rest = value
+    while rest >= 0x80 {
+        out.push((rest & 0x7F | 0x80).to_u8())
+        rest >>= 7
+    }
+    out.push(rest.to_u8())
+}
+
+// Ten bytes hold 70 bits and a u64 has 64, so the tenth may only be 0 or 1.
+// Without that limit, a stream of 0xFF bytes would never end.
+priv fn get_varint(bytes: [u8], mut at: u64) -> u64 fails { WireError } {
+    let value: u64 = 0
+    for i in 0..10 {
+        if at >= bytes.len() { fail WireError.Truncated }
+        let b = bytes[at].to_u64()
+        at += 1
+        if i == 9 && b > 1 { fail WireError.VarintTooLong }
+        value |= (b & 0x7F) << (7 * i)
+        if b < 0x80 { return value }
+    }
+    fail WireError.VarintTooLong
+}
+
+// ── Zigzag for signed numbers ─────────────────────────────────────────
+
+// -1 is all ones, the longest varint there is. Zigzag puts the sign in the
+// lowest bit, so numbers near zero stay short: 0, -1, 1, -2 are 0, 1, 2, 3.
+priv fn zigzag(n: i64) -> u64 { ((n << 1) ^ (n >> 63)).to_u64() }
+
+priv fn unzigzag(z: u64) -> i64 { (z >> 1).to_i64() ^ -(z & 1).to_i64() }
+
+// ── Frames: a length, then that many bytes ────────────────────────────
+
+const MAX_MESSAGE: u64 = 1024
+
+priv fn put_frame(mut out: Vec<u8>, payload: [u8]) {
+    put_varint(mut out, payload.len())
+    out.push_bytes(payload)
+}
+
+// Test the length against the limit before believing it, and against what is
+// there before using it. The subtraction cannot wrap; at + length could.
+priv fn get_frame(bytes: [u8], mut at: u64) -> Vec<u8> fails { WireError } {
+    let length = get_varint(bytes, mut at)?
+    if length > MAX_MESSAGE { fail WireError.TooLarge }
+    if length > bytes.len() - at { fail WireError.Truncated }
+    let payload = bytes[at..at + length].to_vec()
+    at += length
+    payload
+}
+
+// ── A record with tagged fields ───────────────────────────────────────
+
+const VERSION: u64 = 1
+
+// The low bits of a tag say how the value is stored, so a reader can step
+// over a field it has never heard of.
+const KIND_VARINT: u64 = 0
+const KIND_BYTES: u64 = 2
+
+@derive(Eq, Show)
+priv struct Person {
+    id: u64 = 0
+    name: str = ""
+    balance: i64 = 0
+}
+
+priv fn Person.encode(p: Person) -> Vec<u8> {
+    let out: Vec<u8> = []
+    put_varint(mut out, VERSION)
+    put_varint(mut out, 1 << 3 | KIND_VARINT)
+    put_varint(mut out, p.id)
+    put_varint(mut out, 2 << 3 | KIND_BYTES)
+    put_frame(mut out, p.name)
+    put_varint(mut out, 3 << 3 | KIND_VARINT)
+    put_varint(mut out, zigzag(p.balance))
+    out
+}
+
+priv fn Person.decode(bytes: [u8]) -> Person fails { WireError } {
+    let at: u64 = 0
+    if get_varint(bytes, mut at)? != VERSION { fail WireError.BadVersion }
+    let p = Person {}
+    while at < bytes.len() {
+        let tag = get_varint(bytes, mut at)?
+        match (tag >> 3, tag & 7) {
+            (1, KIND_VARINT) => p.id = get_varint(bytes, mut at)?
+            (2, KIND_BYTES) => {
+                let raw = get_frame(bytes, mut at)?
+                p.name = std.text.from_utf8(raw) catch { Malformed { .. } => fail WireError.BadText }
+            }
+            (3, KIND_VARINT) => p.balance = unzigzag(get_varint(bytes, mut at)?)
+            // From a newer writer: skip it by its kind.
+            (_, KIND_VARINT) => { let _ = get_varint(bytes, mut at)? }
+            (_, KIND_BYTES) => { let _ = get_frame(bytes, mut at)? }
+            // Without knowing the kind, there is no way to find the next field.
+            _ => fail WireError.UnknownKind
+        }
+    }
+    p
+}
+
+priv fn varint(value: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    put_varint(mut out, value)
+    out
+}
+
+priv fn read_varint(bytes: [u8]) -> u64 fails { WireError } {
+    let at: u64 = 0
+    get_varint(bytes, mut at)?
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // ── Varint ────────────────────────────────────────────────────────
+    assert varint(0) == [0]
+    assert varint(127) == [0x7F]
+    assert varint(128) == [0x80, 0x01]
+    // The example in the protobuf documentation
+    assert varint(150) == [0x96, 0x01]
+    assert varint(16383).len() == 2 && varint(16384).len() == 3
+    assert varint(std.u64.MAX).len() == 10
+    let samples: Vec<u64> = [0, 1, 127, 128, 300, 16384, 1 << 35, 1 << 63, std.u64.MAX]
+    for n in samples {
+        assert (read_varint(varint(n)) ?? 12345) == n
+        assert varint(n).len() == bind.varint_len(n)
+    }
+
+    // ── Hostile varints ───────────────────────────────────────────────
+    let endless: Vec<u8> = Vec.filled(100, 0xFF)
+    assert (try read_varint(endless)) == .Err(.VarintTooLong)
+    let overflow: Vec<u8> = Vec.filled(9, 0xFF)
+    overflow.push(0x02)
+    assert (try read_varint(overflow)) == .Err(.VarintTooLong)
+    assert (try read_varint([0x80])) == .Err(.Truncated)
+    assert (try read_varint([])) == .Err(.Truncated)
+
+    // ── Zigzag ────────────────────────────────────────────────────────
+    let signed: Vec<i64> = [0, -1, 1, -2, 2]
+    assert signed.map { n => zigzag(n) } == [0, 1, 2, 3, 4]
+    assert zigzag(std.i64.MIN) == std.u64.MAX
+    let edges: Vec<i64> = [std.i64.MIN, -300, 0, 300, std.i64.MAX]
+    for n in edges { assert unzigzag(zigzag(n)) == n }
+    assert varint(zigzag(-1)).len() == 1 && varint((-1i64).to_u64()).len() == 10
+
+    // ── Frames ────────────────────────────────────────────────────────
+    let stream: Vec<u8> = []
+    for word in "one three  five".split(" ") { put_frame(mut stream, word) }
+    let words: Vec<str> = []
+    let at: u64 = 0
+    while at < stream.len() {
+        let frame = get_frame(stream, mut at) ?? []
+        words.push(std.text.from_utf8(frame) ?? "?")
+    }
+    // An empty message is a message.
+    assert words == ["one", "three", "", "five"]
+
+    // ── Hostile lengths ───────────────────────────────────────────────
+    let start: u64 = 0
+    // Claims 4 GiB. Nothing is allocated for it.
+    assert (try get_frame(varint(1 << 32), mut start)) == .Err(.TooLarge)
+    start = 0
+    assert (try get_frame([5, 1, 2], mut start)) == .Err(.Truncated)
+
+    // ── Records ───────────────────────────────────────────────────────
+    let ada = Person { id: 150, name: "Ada", balance: -5 }
+    let wire = ada.encode()
+    assert wire == [1, 0x08, 0x96, 0x01, 0x12, 3, 65, 100, 97, 0x18, 9]
+    assert (try Person.decode(wire)) == .Ok(ada.clone())
+
+    // A newer program added fields 9 and 10. This one reads the rest.
+    let newer = wire.clone()
+    put_varint(mut newer, 9 << 3 | KIND_BYTES)
+    put_frame(mut newer, "something new")
+    put_varint(mut newer, 10 << 3 | KIND_VARINT)
+    put_varint(mut newer, 1 << 40)
+    assert (try Person.decode(newer)) == .Ok(ada.clone())
+
+    let odd = wire.clone()
+    put_varint(mut odd, 9 << 3 | 5)
+    assert (try Person.decode(odd)) == .Err(.UnknownKind)
+
+    // Version 2 is refused, not misread.
+    let v2 = wire.clone()
+    v2[0] = 2
+    assert (try Person.decode(v2)) == .Err(.BadVersion)
+    // Cut off at every byte: an error or a shorter record, and never a trap.
+    for cut in 0..wire.len() { assert (try Person.decode(wire[..cut])) != .Ok(ada.clone()) }
+
+    std.sys.Stdio.write_out("All serialization examples passed.\n")?
+}
+
+test "random bytes never trap the decoder" (seed: u64, mut random: std.Tape) {
+    let noise = random.bytes(40)
+    let decoded = try Person.decode(noise)
+    // What does decode can be written again and read back the same.
+    let again = match decoded {
+        .Ok(p) => (try Person.decode(p.encode())) == .Ok(p.clone())
+        .Err(_) => true
+    }
+    assert again
+}

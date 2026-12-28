@@ -4,7 +4,7 @@
 > The current version, pins, sizes and gate counts are in [state.md](state.md).
 > Process, toolchains and gates are in [CLAUDE.md](../../CLAUDE.md).
 >
-> **Last updated**: 2026-12-25, for 3.0.1 (cyrius 6.7.24, vyakarana 2.10.2).
+> **Last updated**: 2026-12-28, for 3.0.2 (cyrius 6.7.24, vyakarana 2.10.2).
 
 ## Sequence
 
@@ -56,12 +56,12 @@ topic: Cyrius reference first, then the others.
 
 ### Blood coverage
 
-49 topics have no `blood.blood`: every group but `fundamentals`, `languages`
-and `systems`. Blood has C calls, C struct layout and raw bytes
+40 topics have no `blood.blood`: every group but `fundamentals`, `languages`,
+`systems` and `data`. Blood has C calls, C struct layout and raw bytes
 (`systems/syscalls_and_abi`). What it lacks is inline assembly, which none of
-the 49 uses in C, Rust or Zig, so no group is blocked. One group at a time,
+the 40 uses in C, Rust or Zig, so no group is blocked. One group at a time,
 and read each finished example against its sources: a clean gate said nothing
-about four mistakes in `systems`. Log each attempt with `scripts/blood_attempt.py`
+about eight mistakes in `systems` and `data`. Log each attempt with `scripts/blood_attempt.py`
 ([ADR 0004](../adr/0004-blood-as-a-pinned-twelfth-language.md)).
 
 ---
@@ -84,6 +84,6 @@ about four mistakes in `systems`. Log each attempt with `scripts/blood_attempt.p
   none, so `vidya code` prints Blood uncoloured. A test in `tests/vidya.tcyr`
   fails when one arrives, as a reminder to update the docs.
 - **zugot**: `marketplace/vidya.cyml` pins 3.0.0, whose tarball lacks the
-  `build` group. It needs 3.0.1 and its sha256 (see [state.md](state.md)).
+  `build` group. It needs 3.0.2 and its sha256 (see [state.md](state.md)).
 - **Sibling repos' CI action majors**: see
   [ecosystem-action-pins.md](ecosystem-action-pins.md).

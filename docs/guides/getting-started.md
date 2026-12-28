@@ -32,8 +32,8 @@ Expected output:
 === Vidya Corpus Stats ===
   Groups:     14
   Topics:     80
-  Complete:   31 (all 12 languages)
-  Examples:   911
+  Complete:   40 (all 12 languages)
+  Examples:   920
   Languages:  12
 ```
 

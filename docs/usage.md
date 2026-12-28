@@ -142,7 +142,7 @@ For full CI-grade validation across the 12-language toolchain matrix, run `./scr
 vidya gaps
 ```
 
-Reports missing language implementations per topic. All 80 topics have the first 11 languages. Blood covers 31 of them (`fundamentals`, `languages` and `systems`), so the other 49 are listed as missing it.
+Reports missing language implementations per topic. All 80 topics have the first 11 languages. Blood covers 40 of them (`fundamentals`, `languages`, `systems` and `data`), so the other 40 are listed as missing it.
 
 ### Languages
 
@@ -164,8 +164,8 @@ Corpus summary:
 === Vidya Corpus Stats ===
   Groups:     14
   Topics:     80
-  Complete:   31 (all 12 languages)
-  Examples:   911
+  Complete:   40 (all 12 languages)
+  Examples:   920
   Languages:  12
 ```
 

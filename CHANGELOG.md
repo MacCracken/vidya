@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.0.2] — 2026-12-28
+
+Blood joins the corpus as its twelfth language, in half of the topics, CI checks
+each language in a job of its own, and the Cyrius reference follows cyrius
+6.8.5. vidya itself is still built with cyrius 6.7.24.
+
 ### Added — Blood, the twelfth language
 
 [Blood](https://github.com/anomalyco/blood) is a new language with
@@ -14,8 +20,8 @@ compile-time ownership and typed services. It is pre-alpha, so the corpus
 targets one exact release, 0.0.25
 ([ADR 0004](docs/adr/0004-blood-as-a-pinned-twelfth-language.md)).
 
-- **31 examples**, `blood.blood` in every `fundamentals`, `languages` and
-  `systems` topic: 911 examples in all. The other 49 topics have none yet.
+- **40 examples**, `blood.blood` in every `fundamentals`, `languages`, `systems`
+  and `data` topic: 920 examples in all. The other 40 topics have none yet.
 - **`blood` works wherever a language does**: `code`, `compare`, `info`,
   `gaps`, `stats`, `languages`, `validate` and the HTTP routes. vyakarana has
   no Blood grammar, so `code` prints it uncoloured and `/code` sends an empty
@@ -27,11 +33,14 @@ targets one exact release, 0.0.25
 - **CI** installs the pinned release and clang. Under `VIDYA_STRICT=1` the gate
   refuses any other Blood version.
 - **A log of every compile** made while the examples were written, with the
-  exact errors: 19 of 31 first drafts compiled
+  exact errors: 24 of 40 first drafts compiled
   ([`docs/development/blood-authoring/`](docs/development/blood-authoring/README.md)).
   `scripts/blood_attempt.py` records it.
 - `cyrius test` checks that every language is in every table (230 tests, from
   223).
+
+### Added — CI
+
 - On GitHub, the content gate also reports each failure as an annotation, with
   the end of its output, so the run's own page says what broke.
 - **CI checks each language in its own job**, with only that language's tools
@@ -42,10 +51,27 @@ targets one exact release, 0.0.25
 
 ### Changed — `complete` counts twelve languages
 
-`vidya stats` and `GET /stats` now answer `complete: 31` and `languages: 12`,
-from 80 and 11, and `GET /gaps` lists the 49 topics that have no Blood file. A
+`vidya stats` and `GET /stats` now answer `complete: 40` and `languages: 12`,
+from 80 and 11, and `GET /gaps` lists the 40 topics that have no Blood file. A
 consumer that reads `complete` as "the corpus is finished" will see it drop.
 No topic lost an example.
+
+### Changed — the Cyrius reference
+
+- `content/cyrius/`: the language, stdlib, tooling, field-note, types,
+  dependencies and ecosystem entries follow cyrius 6.8.4 and 6.8.5. That covers
+  riscv64 as a platform, coroutines and dead-code elimination on aarch64 and
+  riscv64, slices that are given a length or refused, and struct names inside
+  closures, among others.
+
+### Performance
+
+- Level with 3.0.1. Medians of 7 alternating runs of `tests/vidya.bcyr` moved
+  by −1.9 % to +3.7 % (`load_all` 3.73 → 3.75 ms, `json_list_response` 45.0 →
+  46.7 μs), but for `reg_get_miss`, 39 → 47 ns, which moves that much between
+  runs of one binary.
+- The binary grew by 4,208 B to 2,160,960 B, and by 112 B to 2,660,656 B on
+  aarch64.
 
 ## [3.0.1] — 2026-12-24
 

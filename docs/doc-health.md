@@ -6,7 +6,7 @@ type: state
 
 # Documentation Health — vidya
 
-> **Last refresh**: 2026-12-25 (v3.0.1). Before that, 2026-10-28 (the v3.0.0 reorganization, then the v2.9.6, v2.9.5, v2.9.4, v2.9.3 and v2.9.2 ships; the 2026-10-27 roadmap cleanup and v2.9.1 ship below them). Before that, 2026-10-23 (v2.9.0, plus the 2.8.7 and 2.8.6 blocks from the same day). 2.8.5 shipped without a sweep, so its state was back-filled in the 2.8.6 block.
+> **Last refresh**: 2026-12-28 (v3.0.2). Before that, 2026-12-25 (v3.0.1), and 2026-10-28 (the v3.0.0 reorganization, then the v2.9.6, v2.9.5, v2.9.4, v2.9.3 and v2.9.2 ships; the 2026-10-27 roadmap cleanup and v2.9.1 ship below them). Before that, 2026-10-23 (v2.9.0, plus the 2.8.7 and 2.8.6 blocks from the same day). 2.8.5 shipped without a sweep, so its state was back-filled in the 2.8.6 block.
 >
 > **Previous refresh**: 2026-05-16 (v2.7.1 ship — first scaffold + first sweep + standards-conformance pass). **Sweep fixes**: `BENCHMARKS.md` (v2.1.0 / 35 topics → v2.7.1 / 74 topics), `docs/usage.md` (added `code` + `serve`, 36 → 74 topics), `docs/sources.md` (Cyrius row added), `docs/development/learning-paths.md` (5 → 12 paths, 65 verified topic IDs). **Standards-conformance additions**: `CODE_OF_CONDUCT.md` (required), `docs/adr/` tier (template + README + 2 ADRs covering Rust→Cyrius port and vyakarana streaming migration — the latter retires `content-expansion-2026-04-08.md` into ADR 0001), `docs/architecture/README.md` (index), `docs/guides/getting-started.md` (zero-to-CLI), `docs/examples/README.md` (placeholder for consumer-integration examples), `docs/development/state.md` (volatile-state ledger — cyrius pin moved out of CLAUDE.md per first-party-documentation §"CLAUDE.md"). | **Refresh cadence**: when docs are touched, update the affected row.
 >
@@ -18,18 +18,19 @@ This is a **ledger**, not a one-time audit. Rewrite-in-place as docs change.
 
 ---
 
-## 2026-12-28 (unreleased) — Blood
+## 2026-12-28 (v3.0.2) — Blood
 
 | Doc | Change |
 |---|---|
 | `docs/adr/0004-blood-as-a-pinned-twelfth-language.md` | New, and in the ADR index. |
 | `docs/development/blood-authoring/` | New: the attempt log for Blood 0.0.25 and its README. |
-| `CHANGELOG.md` | Unreleased entry. |
-| `CLAUDE.md`, `README.md`, `CONTRIBUTING.md`, `docs/usage.md`, `docs/guides/getting-started.md`, `docs/architecture/overview.md`, `docs/development/content-grouping.md` | 11 → 12 languages, 880 → 911 examples, and which topics have Blood. |
+| `CHANGELOG.md` | 3.0.2 entry. |
+| `BENCHMARKS.md` | 3.0.1 against 3.0.2. |
+| `CLAUDE.md`, `README.md`, `CONTRIBUTING.md`, `docs/usage.md`, `docs/guides/getting-started.md`, `docs/architecture/overview.md`, `docs/development/content-grouping.md` | 11 → 12 languages, 880 → 920 examples, and which topics have Blood. |
 | `docs/development/content-format.md` | The Blood row, comment marker and authoring notes. |
 | `docs/sources.md` | The Blood row. |
-| `docs/development/roadmap.md` | The per-language CI row shipped; Blood's other 49 topics, the version-move trigger, the vyakarana grammar. |
-| `docs/development/state.md` | The unreleased Blood line. |
+| `docs/development/roadmap.md` | The per-language CI row shipped; Blood's other 40 topics, the version-move trigger, the vyakarana grammar. |
+| `docs/development/state.md` | Version, corpus, gates, sizes, the 3.0.2 line, the zugot row. |
 
 ## 2026-12-25 (v3.0.1) — the lost group, flat memory, cyrius 6.7.24
 

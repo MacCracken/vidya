@@ -1,0 +1,186 @@
+// Vidya — Compression in Blood
+//
+// Two ideas do most of the work. A dictionary coder replaces a repeat with
+// "go back this far, copy this much", and an entropy coder gives frequent
+// symbols fewer bits. DEFLATE joins them. This file writes the first by
+// hand, reads the start of a real DEFLATE stream bit by bit, and uses Blood's
+// std.compress for the rest, checked against bytes that zlib produced. Every
+// decoder takes an output limit: a tiny input can ask for a huge output.
+namespace compression
+
+// ── LZ77 ──────────────────────────────────────────────────────────────
+
+const MIN_MATCH: u64 = 3
+const WINDOW: u64 = 4096
+
+@derive(Copy, Eq, Show)
+priv enum Token {
+    Literal { byte: u8 }
+    Copy { distance: u64, length: u64 }
+}
+
+@derive(Copy, Eq, Show)
+priv enum LzError { BadDistance, TooLarge }
+
+// The longest earlier match, found by trying every start in the window. Real
+// coders keep a hash table of the last places each 3-byte prefix was seen.
+priv fn longest_match(input: [u8], at: u64) -> (u64, u64) {
+    let best_distance: u64 = 0
+    let best_length: u64 = 0
+    let first = at.saturating_sub(WINDOW)
+    for start in first..at {
+        let length: u64 = 0
+        // The match may run past `at`, into the bytes it is about to describe.
+        while at + length < input.len() && input[start + length] == input[at + length] {
+            length += 1
+        }
+        if length > best_length {
+            best_length = length
+            best_distance = at - start
+        }
+    }
+    (best_distance, best_length)
+}
+
+priv fn lz_compress(input: [u8]) -> Vec<Token> {
+    let tokens: Vec<Token> = []
+    let at: u64 = 0
+    while at < input.len() {
+        let (distance, length) = longest_match(input, at)
+        if length >= MIN_MATCH {
+            tokens.push(.Copy { distance, length })
+            at += length
+        } else {
+            tokens.push(.Literal(input[at]))
+            at += 1
+        }
+    }
+    tokens
+}
+
+priv fn lz_expand(tokens: [Token], limit: u64) -> Vec<u8> fails { LzError } {
+    let out: Vec<u8> = []
+    for t in tokens {
+        match t {
+            .Literal(byte) => {
+                if out.len() == limit { fail LzError.TooLarge }
+                out.push(byte)
+            }
+            .Copy { distance, length } => {
+                if distance == 0 || distance > out.len() { fail LzError.BadDistance }
+                // Test before copying, not after: that is the point of a limit.
+                if length > limit - out.len() { fail LzError.TooLarge }
+                // One byte at a time. The source may include bytes that this
+                // very copy has written, which is how a run is encoded.
+                for _ in 0..length { out.push(out[out.len() - distance]) }
+            }
+        }
+    }
+    out
+}
+
+// ── Reading bits the way DEFLATE packs them ───────────────────────────
+
+priv struct Bits {
+    bytes: Vec<u8>
+    at: u64 = 0
+}
+
+// The first bit is the lowest one of the first byte.
+priv fn Bits.next(mut b: Bits) -> u64 {
+    let bit = b.bytes[b.at / 8].to_u64() >> (b.at % 8) & 1
+    b.at += 1
+    bit
+}
+
+// Numbers come with their low bit first.
+priv fn Bits.number(mut b: Bits, count: u64) -> u64 {
+    let value: u64 = 0
+    for i in 0..count { value |= b.next() << i }
+    value
+}
+
+// Huffman codes come with their high bit first, in the same stream.
+priv fn Bits.code(mut b: Bits, count: u64) -> u64 {
+    let value: u64 = 0
+    for _ in 0..count { value = value << 1 | b.next() }
+    value
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // ── LZ77 ──────────────────────────────────────────────────────────
+    let tokens = lz_compress("ABCABCABCABC")
+    assert tokens == [
+        .Literal(65),
+        .Literal(66),
+        .Literal(67),
+        // Nine bytes from three back: the copy reads its own output.
+        .Copy { distance: 3, length: 9 },
+    ]
+    assert std.bytes.eq(lz_expand(tokens, 100) ?? [], "ABCABCABCABC")
+    assert lz_compress("") == []
+    // Too short to be worth a token
+    assert lz_compress("ABAB").len() == 4
+
+    // ── Hostile input ─────────────────────────────────────────────────
+    let bomb: Vec<Token> = [.Literal(0), .Copy { distance: 1, length: 1 << 40 }]
+    assert (try lz_expand(bomb, 1 << 20)) == .Err(.TooLarge)
+    assert (try lz_expand([.Copy { distance: 1, length: 3 }], 100)) == .Err(.BadDistance)
+    assert (try lz_expand([.Literal(1), .Copy { distance: 2, length: 3 }], 100)) == .Err(.BadDistance)
+    assert (try lz_expand(tokens, 11)) == .Err(.TooLarge)
+    assert (try lz_expand(tokens, 12)).is_ok()
+
+    // ── The first bits of zlib's output for "abc" ─────────────────────
+    let zlib_abc: Vec<u8> = [0x78, 0x9C, 0x4B, 0x4C, 0x4A, 0x06, 0x00, 0x02, 0x4D, 0x01, 0x27]
+    let bits = Bits { bytes: zlib_abc[2..7].to_vec() }
+    assert bits.number(1) == 1
+    // Block type 1: the Huffman codes fixed by the standard
+    assert bits.number(2) == 1
+    // There, the literals 0 to 143 are the 8-bit codes from 0x30.
+    assert bits.code(8) == 0x30 + 97
+    assert bits.code(8) == 0x30 + 98
+    assert bits.code(8) == 0x30 + 99
+    // End of block: seven zero bits
+    assert bits.code(7) == 0
+
+    // ── The library, against known answers ────────────────────────────
+    let options = std.compress.deflate.Options {}
+    let abc = std.compress.deflate.inflate_zlib(zlib_abc, options) ?? []
+    assert std.bytes.eq(abc, "abc")
+
+    let text = "the quick brown fox ".repeat(50)
+    let packed = std.compress.deflate.deflate(text)
+    assert packed.len() < text.len() / 10
+    assert std.bytes.eq(std.compress.deflate.inflate_raw(packed, 1000) ?? [], text)
+    // One byte less room than the output needs
+    let cramped = try std.compress.deflate.inflate_raw(packed, 999)
+    assert cramped is .Err(e) && e is .OutputTooLarge
+
+    // ── Checksums: zlib uses Adler-32, gzip CRC-32 ────────────────────
+    assert std.compress.deflate.adler32("abc") == 0x024D0127
+    assert std.hash.crc32("123456789") == 0xCBF43926
+    zlib_abc[10] ^= 1
+    let damaged = try std.compress.deflate.inflate_zlib(zlib_abc, options)
+    assert damaged is .Err(e) && e is .ChecksumMismatch
+
+    // ── Random bytes do not compress ──────────────────────────────────
+    let noise: Vec<u8> = []
+    let x: u64 = 88172645463325252
+    for _ in 0..1000 {
+        // xorshift64
+        x ^= x << 13
+        x ^= x >> 7
+        x ^= x << 17
+        noise.push((x >> 32).to_u8())
+    }
+    assert std.compress.deflate.deflate(noise).len() >= 1000
+
+    std.sys.Stdio.write_out("All compression examples passed.\n")?
+}
+
+test "whatever is compressed comes back" (seed: u64, mut random: std.Tape) {
+    // Three letters, so that there are plenty of matches.
+    let input: Vec<u8> = []
+    for _ in 0..random.pick(200) { input.push(97 + random.pick(3).to_u8()) }
+    assert lz_expand(lz_compress(input), input.len())? == input
+}

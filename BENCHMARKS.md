@@ -1,8 +1,29 @@
 # Vidya Benchmarks
 
-> **Last run**: 2026-12-24 | **Version**: 3.0.1 | **Platform**: x86_64 Linux | **Cyrius**: 6.7.24
+> **Last run**: 2026-12-28 | **Version**: 3.0.2 | **Platform**: x86_64 Linux | **Cyrius**: 6.7.24
 >
-> Vidya binary: 2,156,752 B static ELF (80 topics × 11 languages = 880 examples in the corpus)
+> Vidya binary: 2,160,960 B static ELF (80 topics, 920 examples in the corpus)
+
+## 3.0.1 against 3.0.2
+
+Both at cyrius 6.7.24. Each figure is the median of the per-run averages of 7
+runs of `tests/vidya.bcyr`; the two binaries took turns on one core of a quiet
+machine. 3.0.2 has 40 more examples to load.
+
+| Benchmark | 3.0.1 | 3.0.2 | Change |
+|---|---|---|---|
+| `reg_get_miss` | 39 ns | 47 ns | not stable: 39 to 161 ns between runs |
+| `reg_get_hit` | 58 ns | 58 ns | 0 % |
+| `field_raw_splice` | 211 ns | 211 ns | 0 % |
+| `field_escaped` | 1.04 μs | 1.02 μs | −1.7 % |
+| `toml_sections` | 1.00 μs | 1.02 μs | +2.1 % |
+| `search_text` | 4.66 μs | 4.66 μs | 0 % |
+| `search_text_exact` | 9.57 μs | 9.78 μs | +2.2 % |
+| `json_info_response` | 3.56 μs | 3.60 μs | +1.2 % |
+| `load_concept` | 28.3 μs | 27.7 μs | −1.9 % |
+| `json_list_response` | 45.0 μs | 46.7 μs | +3.7 % |
+| `json_search_response` | 160 μs | 162 μs | +1.5 % |
+| `load_all` | 3.73 ms | 3.75 ms | +0.5 % |
 
 ## 3.0.0 against 3.0.1
 

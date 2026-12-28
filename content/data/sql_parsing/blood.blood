@@ -1,0 +1,309 @@
+// Vidya — SQL Parsing in Blood
+//
+// Two passes. The tokenizer turns text into tokens that point back into the
+// source by offset, so nothing is copied. The parser then reads tokens with
+// one function per grammar rule, and calls between the rules give operators
+// their precedence: OR is above AND, which is above a comparison. The tree is
+// an enum that owns its branches. Every failure carries the offset where it
+// happened, because "syntax error" alone helps nobody.
+namespace sql_parsing
+
+@derive(Copy, Eq, Show)
+priv enum Kind { Word, Number, Text, Symbol, End }
+
+@derive(Copy, Eq, Show)
+priv struct Token {
+    kind: Kind
+    start: u64
+    end: u64
+}
+
+@derive(Eq, Show)
+priv struct SqlError {
+    at: u64
+    expected: str
+}
+
+// ── Tokenizer ─────────────────────────────────────────────────────────
+
+priv fn is_word_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' }
+
+priv fn tokenize(sql: str) -> Vec<Token> fails { SqlError } {
+    let tokens: Vec<Token> = []
+    let at: u64 = 0
+    while at < sql.len() {
+        let start = at
+        let b = sql.byte(at)
+        let kind: Kind = .Symbol
+        if std.text.is_ascii_space(b) {
+            at += 1
+            continue
+        } else if std.text.is_ascii_digit(b) {
+            kind = .Number
+            while at < sql.len() && std.text.is_ascii_digit(sql.byte(at)) { at += 1 }
+        } else if is_word_byte(b) {
+            kind = .Word
+            while at < sql.len() && is_word_byte(sql.byte(at)) { at += 1 }
+        } else if b == '\'' {
+            kind = .Text
+            at = text_end(sql, start)?
+        } else if at + 1 < sql.len() && is_pair(b, sql.byte(at + 1)) {
+            // Longest first, or <= would be read as < and then =.
+            at += 2
+        } else if is_symbol(b) {
+            at += 1
+        } else {
+            fail SqlError { at, expected: "a token" }
+        }
+        tokens.push(Token { kind, start, end: at })
+    }
+    tokens.push(Token { kind: .End, start: sql.len(), end: sql.len() })
+    tokens
+}
+
+priv fn is_pair(a: u8, b: u8) -> bool {
+    match (a, b) {
+        ('<', '=') | ('>', '=') | ('<', '>') | ('!', '=') => true
+        _ => false
+    }
+}
+
+priv fn is_symbol(b: u8) -> bool {
+    match b {
+        '=' | '<' | '>' | '(' | ')' | ',' | '*' | ';' => true
+        _ => false
+    }
+}
+
+// Returns the offset after the closing quote. Two quotes in a row are one
+// quote inside the text.
+priv fn text_end(sql: str, start: u64) -> u64 fails { SqlError } {
+    let at = start + 1
+    while at < sql.len() {
+        if sql.byte(at) == '\'' {
+            if at + 1 < sql.len() && sql.byte(at + 1) == '\'' {
+                at += 2
+                continue
+            }
+            return at + 1
+        }
+        at += 1
+    }
+    fail SqlError { at: start, expected: "a closing quote" }
+}
+
+// ── Tree ──────────────────────────────────────────────────────────────
+
+@derive(Eq, Show)
+priv enum Value {
+    Number { n: u64 }
+    Text { s: str }
+}
+
+@derive(Eq, Show)
+priv enum Expr {
+    Compare { column: str, op: str, value: Value }
+    And { left: Expr, right: Expr }
+    Or { left: Expr, right: Expr }
+}
+
+@derive(Eq, Show)
+priv struct Select {
+    // Empty means *
+    columns: Vec<str> = []
+    table: str = ""
+    filter: Option<Expr> = .None
+    order_by: Option<str> = .None
+    descending: bool = false
+    limit: Option<u64> = .None
+}
+
+// ── Parser ────────────────────────────────────────────────────────────
+
+priv struct Parser {
+    sql: str
+    tokens: Vec<Token>
+    at: u64 = 0
+}
+
+priv fn Parser.peek(p: Parser) -> Token { p.tokens[p.at] }
+
+priv fn Parser.text(p: Parser) -> str {
+    let t = p.peek()
+    p.sql[t.start..t.end].clone()
+}
+
+// Keywords match in any case. Only a whole word can match, so a column
+// called "selected" is safe.
+priv fn Parser.accept(mut p: Parser, wanted: str) -> bool {
+    let t = p.peek()
+    let right_kind = t.kind == .Word || t.kind == .Symbol
+    if !right_kind || !std.text.eq_ignore_ascii_case(p.text(), wanted) { return false }
+    p.at += 1
+    true
+}
+
+priv fn Parser.expect(mut p: Parser, wanted: str) fails { SqlError } {
+    if !p.accept(wanted) { fail SqlError { at: p.peek().start, expected: wanted.clone() } }
+}
+
+const RESERVED: [str; 9] = ["select", "from", "where", "and", "or", "order", "by", "limit", "desc"]
+
+priv fn Parser.name(mut p: Parser) -> str fails { SqlError } {
+    let word = p.text()
+    let reserved = false
+    for r in RESERVED { if std.text.eq_ignore_ascii_case(word, r) { reserved = true } }
+    if p.peek().kind != .Word || reserved {
+        fail SqlError { at: p.peek().start, expected: "a name" }
+    }
+    p.at += 1
+    word
+}
+
+priv fn Parser.number(mut p: Parser) -> u64 fails { SqlError } {
+    let start = p.peek().start
+    if p.peek().kind != .Number { fail SqlError { at: start, expected: "a number" } }
+    let n = std.num.parse_u64(p.text()) catch {
+        Malformed { .. } => fail SqlError { at: start, expected: "a number" }
+        std.Overflow {} => fail SqlError { at: start, expected: "a smaller number" }
+    }
+    p.at += 1
+    n
+}
+
+priv fn Parser.value(mut p: Parser) -> Value fails { SqlError } {
+    if p.peek().kind != .Text { return .Number(p.number()?) }
+    let t = p.peek()
+    p.at += 1
+    let quoted: str = p.sql[t.start + 1..t.end - 1].clone()
+    let text = quoted.replace("''", "'")
+    .Text(text)
+}
+
+// expr := and_expr (OR and_expr)*
+priv fn Parser.expr(mut p: Parser) -> Expr fails { SqlError } {
+    let left = p.and_expr()?
+    while p.accept("or") {
+        let right = p.and_expr()?
+        left = .Or { left, right }
+    }
+    left
+}
+
+// and_expr := factor (AND factor)*
+priv fn Parser.and_expr(mut p: Parser) -> Expr fails { SqlError } {
+    let left = p.factor()?
+    while p.accept("and") {
+        let right = p.factor()?
+        left = .And { left, right }
+    }
+    left
+}
+
+// factor := ( expr ) | name op value
+priv fn Parser.factor(mut p: Parser) -> Expr fails { SqlError } {
+    if p.accept("(") {
+        let inner = p.expr()?
+        p.expect(")")?
+        return inner
+    }
+    let column = p.name()?
+    let at = p.peek().start
+    let op = p.text()
+    match op {
+        "=" | "<" | ">" | "<=" | ">=" | "<>" | "!=" => p.at += 1
+        _ => fail SqlError { at, expected: "a comparison" }
+    }
+    .Compare { column, op, value: p.value()? }
+}
+
+priv fn parse_select(sql: str) -> Select fails { SqlError } {
+    let p = Parser { sql: sql.clone(), tokens: tokenize(sql)? }
+    let s = Select {}
+    p.expect("select")?
+    if !p.accept("*") {
+        s.columns.push(p.name()?)
+        while p.accept(",") { s.columns.push(p.name()?) }
+    }
+    p.expect("from")?
+    s.table = p.name()?
+    if p.accept("where") { s.filter = .Some(p.expr()?) }
+    if p.accept("order") {
+        p.expect("by")?
+        s.order_by = .Some(p.name()?)
+        s.descending = p.accept("desc")
+    }
+    if p.accept("limit") { s.limit = .Some(p.number()?) }
+    let _ = p.accept(";")
+    // Without this, anything after a valid statement would be ignored.
+    if p.peek().kind != .End { fail SqlError { at: p.peek().start, expected: "the end" } }
+    s
+}
+
+// Fully parenthesized, to show how a filter was understood.
+priv fn Expr.render(e: Expr) -> str {
+    match e {
+        .Compare { column, op, value } => match value {
+            .Number(n) => "$column$op$n"
+            .Text(s) => "$column$op'$s'"
+        }
+        .And { left, right } => "(${left.render()} AND ${right.render()})"
+        .Or { left, right } => "(${left.render()} OR ${right.render()})"
+    }
+}
+
+priv fn filter_of(sql: str) -> str {
+    let s = parse_select(sql) ?? Select {}
+    match s.filter {
+        .Some(e) => e.render()
+        .None => "none"
+    }
+}
+
+priv fn error_of(sql: str) -> SqlError {
+    let parsed = try parse_select(sql)
+    match parsed {
+        .Ok(_) => SqlError { at: 999, expected: "nothing" }
+        .Err(e) => e.clone()
+    }
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // ── Tokens point into the source ──────────────────────────────────
+    let sql = "a <= 'it''s'"
+    let tokens = tokenize(sql) ?? []
+    assert tokens.map { t => sql[t.start..t.end].clone() } == ["a", "<=", "'it''s'", ""]
+
+    // ── A whole statement ─────────────────────────────────────────────
+    let full = try parse_select("SELECT id, name FROM users WHERE age >= 18 ORDER BY name DESC LIMIT 10;")
+    assert full == .Ok(Select {
+        columns: ["id", "name"],
+        table: "users",
+        filter: .Some(.Compare { column: "age", op: ">=", value: .Number(18) }),
+        order_by: .Some("name"),
+        descending: true,
+        limit: .Some(10),
+    })
+    assert (try parse_select("select * from t")) == .Ok(Select { table: "t" })
+    // Not the keyword SELECT, but a column that starts with it
+    assert (try parse_select("select selected from t")) == .Ok(Select { columns: ["selected"], table: "t" })
+
+    // ── Precedence and grouping ───────────────────────────────────────
+    assert filter_of("select * from t where a=1 or b=2 and c=3") == "(a=1 OR (b=2 AND c=3))"
+    assert filter_of("select * from t where (a=1 or b=2) and c=3") == "((a=1 OR b=2) AND c=3)"
+    assert filter_of("select * from t where a=1 and b=2 and c=3") == "((a=1 AND b=2) AND c=3)"
+    // Two quotes are one, and a keyword in quotes is only text.
+    assert filter_of("select * from t where s = 'it''s; DROP'") == "s='it's; DROP'"
+
+    // ── Errors say where, and what was wanted ─────────────────────────
+    assert error_of("select from t") == SqlError { at: 7, expected: "a name" }
+    assert error_of("select * t") == SqlError { at: 9, expected: "from" }
+    assert error_of("select * from t where a ! 1") == SqlError { at: 24, expected: "a token" }
+    assert error_of("select * from t where a 1") == SqlError { at: 24, expected: "a comparison" }
+    assert error_of("select * from t where (a=1") == SqlError { at: 26, expected: ")" }
+    assert error_of("select * from t where s='oops") == SqlError { at: 24, expected: "a closing quote" }
+    assert error_of("select * from t; select 1") == SqlError { at: 17, expected: "the end" }
+    assert error_of("select * from t limit 99999999999999999999").expected == "a smaller number"
+
+    std.sys.Stdio.write_out("All SQL parsing examples passed.\n")?
+}

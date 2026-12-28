@@ -1,0 +1,209 @@
+// Vidya — Write-Ahead Logging in Blood
+//
+// Write what will change to a log, and only then change it. After a crash
+// the log is read from the start, and transactions that reached their commit
+// record are applied again. The end of a log can be torn, so each record
+// carries its length and a checksum, and reading stops at the first one that
+// does not hold up. The proof is at the end: a log cut at every byte, and
+// damaged at every byte, always recovers to a state that was committed.
+namespace write_ahead_logging
+
+@derive(Copy, Eq, Show)
+priv enum Record {
+    Set { tx: u64, key: u64, value: u64 }
+    Delete { tx: u64, key: u64 }
+    Commit { tx: u64 }
+}
+
+const PAYLOAD: u64 = 25
+const FRAME: u64 = 33
+
+// ── The format of a record ────────────────────────────────────────────
+
+// length u32, crc32c u32, then kind u8, tx u64, key u64, value u64.
+priv fn append(mut log: Vec<u8>, r: Record) {
+    let (kind, tx, key, value) = match r {
+        .Set { tx, key, value } => (1u8, tx, key, value)
+        .Delete { tx, key } => (2u8, tx, key, 0u64)
+        .Commit(tx) => (3u8, tx, 0u64, 0u64)
+    }
+    let payload: Vec<u8> = [kind]
+    payload.push_u64_le(tx)
+    payload.push_u64_le(key)
+    payload.push_u64_le(value)
+    log.push_u32_le(payload.len().to_u32())
+    log.push_u32_le(std.hash.crc32c(payload))
+    log.push_bytes(payload)
+}
+
+// .None for anything that is not a whole, undamaged record: too short, a
+// wrong length, a wrong checksum, or a kind that does not exist.
+priv fn read_record(log: [u8], at: u64) -> Option<Record> {
+    if log.len() - at < FRAME { return .None }
+    if std.bytes.load_u32_le(log, at) != PAYLOAD { return .None }
+    let payload = log[at + 8..at + FRAME]
+    if std.bytes.load_u32_le(log, at + 4) != std.hash.crc32c(payload) { return .None }
+    let tx = std.bytes.load_u64_le(payload, 1)
+    let key = std.bytes.load_u64_le(payload, 9)
+    let value = std.bytes.load_u64_le(payload, 17)
+    match payload[0] {
+        1 => .Some(.Set { tx, key, value })
+        2 => .Some(.Delete { tx, key })
+        3 => .Some(.Commit(tx))
+        _ => .None
+    }
+}
+
+// Everything up to the first bad record. What lies after it cannot be
+// trusted, even if some of it looks right.
+priv fn read_log(log: [u8]) -> Vec<Record> {
+    let records: Vec<Record> = []
+    let at: u64 = 0
+    while read_record(log, at) is .Some(r) {
+        records.push(r)
+        at += FRAME
+    }
+    records
+}
+
+// ── Recovery ──────────────────────────────────────────────────────────
+
+// Two passes: find what committed, then redo that and nothing else. Setting
+// a value twice is the same as once, so a crash during recovery is harmless.
+priv fn recover(checkpoint: std.BTreeMap<u64, u64>, log: [u8]) -> std.BTreeMap<u64, u64> {
+    let records = read_log(log)
+    let committed: Set<u64> = Set.new()
+    for r in records {
+        if r is .Commit(tx) { let _ = committed.insert(tx) }
+    }
+    let data = checkpoint.clone()
+    for r in records {
+        match r {
+            .Set { tx, key, value } => if committed.contains(tx) { data.insert(key, value) }
+            .Delete { tx, key } => if committed.contains(tx) { let _ = data.remove(key) }
+            .Commit(_) => {}
+        }
+    }
+    data
+}
+
+// ── A small database ──────────────────────────────────────────────────
+
+priv struct Db {
+    checkpoint: std.BTreeMap<u64, u64>
+    log: Vec<u8> = []
+    // What has reached the disk. The rest is lost in a crash.
+    synced: u64 = 0
+    next_tx: u64 = 1
+}
+
+priv fn Db.new() -> Db { Db { checkpoint: std.BTreeMap.new() } }
+
+// Returns the transaction's number. `value` of .None deletes the key.
+priv fn Db.commit(mut db: Db, changes: [(u64, Option<u64>)]) -> u64 {
+    let tx = db.next_tx
+    db.next_tx += 1
+    for c in changes {
+        let (key, value) = c
+        append(mut db.log, match value {
+            .Some(v) => Record.Set { tx, key, value: v }
+            .None => Record.Delete { tx, key }
+        })
+    }
+    append(mut db.log, .Commit(tx))
+    // One sync, at the end. It covers the changes and the commit record.
+    db.synced = db.log.len()
+    tx
+}
+
+// Saves the data so that the log can start over. The new checkpoint has to
+// be safe on disk before the log is cut: the other order loses everything
+// if the power fails in between.
+priv fn Db.take_checkpoint(mut db: Db) {
+    db.checkpoint = recover(db.checkpoint, db.log)
+    db.log.clear()
+    db.synced = 0
+}
+
+priv fn Db.data(db: Db) -> std.BTreeMap<u64, u64> { recover(db.checkpoint, db.log) }
+
+priv fn render(data: std.BTreeMap<u64, u64>) -> str {
+    let copy = data.clone()
+    let out: str = ""
+    while copy.pop_first() is .Some(entry) { out.push("${entry.0}=${entry.1} ") }
+    out
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // ── Records ───────────────────────────────────────────────────────
+    let log: Vec<u8> = []
+    let set = Record.Set { tx: 1, key: 5, value: 42 }
+    append(mut log, set)
+    assert log.len() == FRAME
+    assert read_record(log, 0) == .Some(set)
+
+    // ── Only what committed comes back ────────────────────────────────
+    append(mut log, .Commit(1))
+    append(mut log, .Set { tx: 2, key: 5, value: 99 })
+    let empty = std.BTreeMap.new<u64, u64>()
+    assert read_log(log).len() == 3
+    assert render(recover(empty, log)) == "5=42 "
+    // Transactions may interleave in the log.
+    append(mut log, .Set { tx: 3, key: 6, value: 7 })
+    append(mut log, .Commit(3))
+    assert render(recover(empty, log)) == "5=42 6=7 "
+    // A delete needs its commit record as much as a set does.
+    append(mut log, .Delete { tx: 4, key: 5 })
+    assert render(recover(empty, log)) == "5=42 6=7 "
+    append(mut log, .Commit(4))
+    assert render(recover(empty, log)) == "6=7 "
+
+    // ── A database, and the states it was in ──────────────────────────
+    let db = Db.new()
+    let states: Vec<str> = [""]
+    assert db.commit([(1, .Some(10)), (2, .Some(20))]) == 1
+    states.push(render(db.data()))
+    let _ = db.commit([(1, .Some(11)), (3, .Some(30))])
+    states.push(render(db.data()))
+    let _ = db.commit([(2, .None)])
+    states.push(render(db.data()))
+    assert states == ["", "1=10 2=20 ", "1=11 2=20 3=30 ", "1=11 3=30 "]
+
+    // ── Cut at every byte ─────────────────────────────────────────────
+    let last: u64 = 0
+    for cut in 0..=db.log.len() {
+        let state = render(recover(db.checkpoint, db.log[..cut]))
+        let which = states.find_index({ s => s == state }) ?? 99
+        // One of the committed states, and never an older one for more log
+        assert which < 4 && which >= last
+        last = which
+    }
+    assert last == 3
+
+    // ── Damaged at every byte ─────────────────────────────────────────
+    for i in 0..db.log.len() {
+        let damaged = db.log.clone()
+        damaged[i] ^= 0x10
+        assert states.contains(render(recover(db.checkpoint, damaged)))
+        assert read_log(damaged).len() == i / FRAME
+    }
+
+    // ── Written but not synced ────────────────────────────────────────
+    append(mut db.log, .Set { tx: 9, key: 1, value: 0 })
+    append(mut db.log, .Commit(9))
+    db.log.truncate(db.synced)
+    assert render(db.data()) == states[3]
+
+    // ── Checkpoint ────────────────────────────────────────────────────
+    let old_log = db.log.clone()
+    db.take_checkpoint()
+    assert db.log.is_empty() && render(db.data()) == states[3]
+    // A crash after the checkpoint and before the cut: the old log is
+    // replayed over the new data, and nothing changes.
+    assert render(recover(db.checkpoint, old_log)) == states[3]
+    let _ = db.commit([(4, .Some(40))])
+    assert render(db.data()) == "1=11 3=30 4=40 "
+    assert db.log.len() == 2 * FRAME
+
+    std.sys.Stdio.write_out("All write-ahead logging examples passed.\n")?
+}

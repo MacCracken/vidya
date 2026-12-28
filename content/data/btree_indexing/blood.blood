@@ -1,0 +1,257 @@
+// Vidya — B-tree Indexing in Blood
+//
+// A B+ tree keeps all data in its leaves and links them in key order. Inner
+// pages only route. A page is named by its number in a list, as it would be
+// by its place in a file, which also suits the borrow checker: no page holds
+// a reference to another. An insert remembers its path from the root, so a
+// split can walk back up without parent pointers that go stale. Page 0 is
+// reserved, and means "no page".
+namespace btree_indexing
+
+const NO_PAGE: u64 = 0
+
+// Four keys make splits easy to watch. A 4 KiB page of 8-byte keys and
+// 8-byte page numbers would hold about 250.
+const MAX_KEYS: u64 = 4
+
+// Marks a deleted entry, so it cannot be stored as a value.
+const DELETED: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+// In a leaf, slots[i] is the value of keys[i]. In an inner page there is one
+// slot more than keys, and slots[i] is a child. No key above keys[i] is to
+// its left, and no key below it to its right. Equal ones can be on both.
+priv struct Page {
+    leaf: bool
+    keys: Vec<u64> = []
+    slots: Vec<u64> = []
+    next: u64 = NO_PAGE
+}
+
+priv struct Tree {
+    pages: Vec<Page>
+    root: u64
+}
+
+priv fn Tree.new() -> Tree {
+    Tree { pages: [Page { leaf: true }, Page { leaf: true }], root: 1 }
+}
+
+// How many keys are below `key`, or with `or_equal`, not above it.
+priv fn count_below(keys: [u64], key: u64, or_equal: bool) -> u64 {
+    let low: u64 = 0
+    let high = keys.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if keys[mid] < key || (or_equal && keys[mid] == key) { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+priv fn insert_at(mut v: Vec<u64>, at: u64, x: u64) {
+    v.push(x)
+    let i = v.len() - 1
+    while i > at {
+        v.swap(i, i - 1)
+        i -= 1
+    }
+}
+
+// ── Insert and split ──────────────────────────────────────────────────
+
+// Moves the upper half of a page to a new one. Returns the key that divides
+// them and the new page's number.
+priv fn Tree.split(mut t: Tree, page: u64) -> (u64, u64) {
+    let fresh = t.pages.len()
+    let mid = t.pages[page].keys.len() / 2
+    let separator = t.pages[page].keys[mid]
+    // A leaf keeps a copy of the separator, since the data is there. An inner
+    // page gives it up: it moves to the parent.
+    let from = if t.pages[page].leaf { mid } else { mid + 1 }
+    let right = Page {
+        leaf: t.pages[page].leaf,
+        keys: t.pages[page].keys[from..].to_vec(),
+        slots: t.pages[page].slots[from..].to_vec(),
+        next: t.pages[page].next,
+    }
+    t.pages.push(right)
+    t.pages[page].keys.truncate(mid)
+    t.pages[page].slots.truncate(from)
+    if t.pages[page].leaf { t.pages[page].next = fresh }
+    (separator, fresh)
+}
+
+priv fn Tree.insert(mut t: Tree, key: u64, value: u64)
+    requires value != DELETED
+{
+    let path: Vec<u64> = []
+    let page = t.root
+    while !t.pages[page].leaf {
+        path.push(page)
+        page = t.pages[page].slots[count_below(t.pages[page].keys, key, true)]
+    }
+    let at = count_below(t.pages[page].keys, key, true)
+    insert_at(mut t.pages[page].keys, at, key)
+    insert_at(mut t.pages[page].slots, at, value)
+
+    while t.pages[page].keys.len() > MAX_KEYS {
+        let (separator, right) = t.split(page)
+        let .Some(parent) = path.try_pop() else {
+            // The root split, which is the only way the tree gets taller.
+            t.pages.push(Page { leaf: false, keys: [separator], slots: [page, right] })
+            t.root = t.pages.len() - 1
+            return
+        }
+        let i = t.pages[parent].slots.find_index({ s => s == page }) ?? 0
+        insert_at(mut t.pages[parent].keys, i, separator)
+        insert_at(mut t.pages[parent].slots, i + 1, right)
+        page = parent
+    }
+}
+
+// ── Search ────────────────────────────────────────────────────────────
+
+// Equal keys can lie on both sides of an equal separator, so this goes to
+// the left of it, with a strict comparison. The links do the rest.
+priv fn Tree.first_leaf(t: Tree, key: u64) -> u64 {
+    let page = t.root
+    while !t.pages[page].leaf {
+        page = t.pages[page].slots[count_below(t.pages[page].keys, key, false)]
+    }
+    page
+}
+
+// All values with low <= key <= high, in key order.
+priv fn Tree.range(t: Tree, low: u64, high: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let page = t.first_leaf(low)
+    while page != NO_PAGE {
+        for i in 0..t.pages[page].keys.len() {
+            let key = t.pages[page].keys[i]
+            if key > high { return out }
+            if key >= low && t.pages[page].slots[i] != DELETED { out.push(t.pages[page].slots[i]) }
+        }
+        page = t.pages[page].next
+    }
+    out
+}
+
+priv fn Tree.get(t: Tree, key: u64) -> Option<u64> { t.range(key, key).get_cloned(0) }
+
+// ── Delete lazily ─────────────────────────────────────────────────────
+
+// Marks the entries and leaves the pages alone. Merging half-empty pages
+// is the most intricate part of a B-tree, and many databases put it off.
+priv fn Tree.remove(mut t: Tree, key: u64) -> u64 {
+    let removed: u64 = 0
+    let page = t.first_leaf(key)
+    while page != NO_PAGE {
+        for i in 0..t.pages[page].keys.len() {
+            if t.pages[page].keys[i] > key { return removed }
+            if t.pages[page].keys[i] == key && t.pages[page].slots[i] != DELETED {
+                t.pages[page].slots[i] = DELETED
+                removed += 1
+            }
+        }
+        page = t.pages[page].next
+    }
+    removed
+}
+
+// ── What must always hold ─────────────────────────────────────────────
+
+// Pages read by one lookup.
+priv fn Tree.height(t: Tree) -> u64 {
+    let levels: u64 = 1
+    let page = t.root
+    while !t.pages[page].leaf {
+        page = t.pages[page].slots[0]
+        levels += 1
+    }
+    levels
+}
+
+// Keys sorted, pages neither too full nor too empty, and every leaf at the
+// same depth.
+priv fn Tree.is_valid(t: Tree, page: u64, depth: u64) -> bool {
+    let p = t.pages[page]
+    for i in 1..p.keys.len() { if p.keys[i - 1] > p.keys[i] { return false } }
+    if p.keys.len() > MAX_KEYS { return false }
+    if page != t.root && p.keys.len() < MAX_KEYS / 2 { return false }
+    if p.leaf { return depth == t.height() && p.slots.len() == p.keys.len() }
+    if p.slots.len() != p.keys.len() + 1 { return false }
+    for child in p.slots { if !t.is_valid(child, depth + 1) { return false } }
+    true
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // ── One leaf ──────────────────────────────────────────────────────
+    let t = Tree.new()
+    assert t.get(1) == .None
+    for k in [30u64, 10, 20, 40] { t.insert(k, k * 10) }
+    assert t.pages[t.root].leaf
+    assert t.pages[t.root].keys == [10, 20, 30, 40]
+
+    // ── The fifth key splits it, and the tree grows upwards ───────────
+    t.insert(25, 250)
+    assert t.height() == 2
+    assert t.pages[t.root].keys == [25]
+    assert t.get(25) == .Some(250) && t.get(20) == .Some(200) && t.get(40) == .Some(400)
+    assert t.get(26) == .None
+
+    // ── Range scan along the leaf links ───────────────────────────────
+    let big = Tree.new()
+    for k in 1..=1000 { big.insert(k, k * 2) }
+    assert big.is_valid(big.root, 1)
+    assert big.range(499, 503) == [998, 1000, 1002, 1004, 1006]
+    assert big.range(1, 1000).len() == 1000
+    assert big.range(1001, 2000).is_empty()
+    // A thousand keys, and a lookup reads 7 pages. A scan reads every leaf.
+    assert big.height() == 7
+    let leaves: u64 = 0
+    let page = big.first_leaf(1)
+    while page != NO_PAGE {
+        leaves += 1
+        page = big.pages[page].next
+    }
+    // Rising keys always split the last leaf and never return to the left
+    // half, so the leaves stay half full: 2 keys each where 4 would fit.
+    assert leaves == 499
+
+    // ── Duplicates that span several leaves ───────────────────────────
+    let dup = Tree.new()
+    dup.insert(1, 1)
+    dup.insert(9, 9)
+    for v in 100..120 { dup.insert(5, v) }
+    assert dup.is_valid(dup.root, 1)
+    assert dup.range(5, 5).len() == 20
+    assert dup.range(1, 9).len() == 22
+
+    // ── Lazy deletion ─────────────────────────────────────────────────
+    let pages = big.pages.len()
+    assert big.remove(500) == 1
+    assert big.remove(500) == 0
+    assert big.get(500) == .None
+    assert big.range(499, 501) == [998, 1002]
+    assert big.pages.len() == pages
+    assert dup.remove(5) == 20
+    assert dup.range(1, 9) == [1, 9]
+
+    std.sys.Stdio.write_out("All B-tree indexing examples passed.\n")?
+}
+
+test "a tree answers like a sorted list" (seed: u64, mut random: std.Tape) {
+    let t = Tree.new()
+    let model: Vec<(u64, u64)> = []
+    for v in 0..random.pick(80) {
+        let key = random.pick(25)
+        t.insert(key, v)
+        model.push((key, v))
+    }
+    assert t.is_valid(t.root, 1)
+    model.sort_by { a, b => a.0.cmp(b.0) }
+    let low = random.pick(25)
+    let high = low + random.pick(10)
+    // The sort is stable, and so are the inserts: equal keys keep their order.
+    let want: Vec<u64> = [m.1 for m in model if m.0 >= low && m.0 <= high]
+    assert t.range(low, high) == want
+}

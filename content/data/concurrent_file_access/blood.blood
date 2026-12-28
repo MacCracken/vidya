@@ -1,0 +1,153 @@
+// Vidya — Concurrent File Access in Blood
+//
+// Two writers that read, change and write back the same file lose updates
+// unless something makes them take turns. flock does: many shared locks, or
+// one exclusive lock, per file. It belongs to the open file, so two opens in
+// one program exclude each other as two processes would, which is how these
+// examples work on a real file. Closing releases it, and in Blood an open
+// file is a linear value: a path that forgets to close it does not compile.
+namespace concurrent_file_access
+
+// ── A counter kept in a file ──────────────────────────────────────────
+
+priv fn read_counter(fd: std.os.Fd) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    if std.sys.Fs.read_at(fd, 0, 8, mut buf)? < 8 { return 0 }
+    std.bytes.load_u64_le(buf.view_of(), 0)
+}
+
+priv fn write_counter(fd: std.os.Fd, value: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes: Vec<u8> = []
+    bytes.push_u64_le(value)
+    let _ = std.sys.Fs.write_at(fd, 0, bytes)?
+}
+
+// Lock, then read. A value read before the lock may already be old.
+priv fn increment(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .Exclusive)?
+    write_counter(fd, read_counter(fd)? + 1)?
+}
+
+priv fn counter(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .Shared)?
+    read_counter(fd)?
+}
+
+// ── What the lock prevents ────────────────────────────────────────────
+
+// Two writers with no lock, interleaved by hand: both read 0, both write 1.
+priv fn lose_an_update(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let a = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move a)
+    let b = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move b)
+    let seen_by_a = read_counter(a)?
+    let seen_by_b = read_counter(b)?
+    write_counter(a, seen_by_a + 1)?
+    write_counter(b, seen_by_b + 1)?
+}
+
+// ── Who may hold it together ──────────────────────────────────────────
+
+// Asks for the lock and gives up at once if another open file has it.
+priv fn can_lock(path: str, mode: std.os.FlockMode) -> bool
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        std.sys.Fs.lock(fd, mode)?
+        true
+    } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => false
+        _ => ?
+    }
+}
+
+priv fn check_sharing(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let reader = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move reader)
+    std.sys.Fs.lock(reader, .Shared)?
+    // Readers share, and keep a writer out.
+    assert can_lock(path, .SharedNonBlocking)?
+    assert !can_lock(path, .ExclusiveNonBlocking)?
+}
+
+priv fn check_exclusion(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let writer = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move writer)
+    std.sys.Fs.lock(writer, .Exclusive)?
+    assert !can_lock(path, .SharedNonBlocking)?
+    assert !can_lock(path, .ExclusiveNonBlocking)?
+
+    // The lock is advisory: it stops those who ask. A program that never
+    // calls flock writes straight past it.
+    let rude = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move rude)
+    write_counter(rude, 777)?
+    assert read_counter(writer)? == 777
+}
+
+// ── Appending ─────────────────────────────────────────────────────────
+
+// In append mode the kernel moves to the end and writes in one step, so
+// lines from several writers do not overwrite each other. That holds on a
+// local file system, and not on NFS. Build the whole line first: between
+// two writes there could be somebody else's line.
+priv fn append_line(path: str, worker: u64, n: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, "worker $worker line $n\n")?
+}
+
+pub fn main()
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env }
+    fails { std.sys.IoError, Malformed }
+{
+    let dir = std.test.TempDir.with_prefix("vidya_flock")?
+    defer std.test.TempDir.close_quiet(move dir)
+    let path = dir.join("counter")?
+    std.sys.Fs.write(path, [])?
+
+    // ── Without a lock ────────────────────────────────────────────────
+    lose_an_update(path)?
+    assert counter(path)? == 1
+
+    // ── With one: four workers, 25 increments each ────────────────────
+    std.sys.Fs.write(path, [])?
+    let log = dir.join("log")?
+    std.sys.Fs.write(log, [])?
+    let failures = std.sync.Atomic.new(0u64)
+    let workers: Vec<u64> = [0, 1, 2, 3]
+    provide { std.tasks.PoolTasks } {
+        std.tasks.par_for(workers) { w =>
+            for n in 0..25 {
+                let ok = (try increment(path)).is_ok() && (try append_line(log, w, n)).is_ok()
+                if !ok { let _ = failures.fetch_add(1, .Relaxed) }
+            }
+        }
+    }
+    assert failures.load(.Relaxed) == 0
+    assert counter(path)? == 100
+
+    // ── Every appended line is whole, and there once ──────────────────
+    let lines = std.sys.Fs.read_text(log)?.lines()
+    lines.sort()
+    let expected: Vec<str> = []
+    for w in workers { for n in 0..25 { expected.push("worker $w line $n") } }
+    expected.sort()
+    assert lines == expected
+
+    // ── Sharing and exclusion ─────────────────────────────────────────
+    check_sharing(path)?
+    check_exclusion(path)?
+    // Both closed their files, which released the locks.
+    assert can_lock(path, .ExclusiveNonBlocking)?
+
+    std.sys.Stdio.write_out("All concurrent file access examples passed.\n")?
+}

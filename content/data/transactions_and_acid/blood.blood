@@ -1,0 +1,198 @@
+// Vidya — Transactions and ACID in Blood
+//
+// This store uses optimistic concurrency control. A transaction works on its
+// own copy of what it writes and remembers the version of all it reads. At
+// commit, if any of those versions has changed, it fails and has to be run
+// again. Nobody waits for a lock. A transaction is a linear value, so one
+// that is neither committed nor rolled back does not compile. The log at the
+// end shows why "committed" may only be said after a sync.
+namespace transactions_and_acid
+
+@derive(Copy)
+priv struct Cell {
+    value: i64
+    version: u64
+}
+
+priv struct Store { cells: Vec<Cell> }
+
+@derive(Copy, Eq, Show)
+priv struct Conflict { account: u64 }
+
+priv linear struct Tx {
+    read_versions: Map<u64, u64>
+    writes: Map<u64, i64>
+}
+
+priv fn Store.new(balances: [i64]) -> Store {
+    Store { cells: [Cell { value: b, version: 0 } for b in balances] }
+}
+
+priv fn Store.total(s: Store) -> i64 {
+    let sum: i64 = 0
+    for c in s.cells { sum += c.value }
+    sum
+}
+
+priv fn begin() -> Tx { Tx { read_versions: Map.new(), writes: Map.new() } }
+
+// Its own writes first: a transaction sees what it has done so far.
+priv fn Tx.read(mut tx: Tx, s: Store, account: u64) -> i64 {
+    if tx.writes.get_cloned(account) is .Some(mine) { return mine }
+    let cell = s.cells[account]
+    // The version of the first read counts. A later one could hide a change
+    // that happened between the two.
+    if !tx.read_versions.contains(account) { tx.read_versions.insert(account, cell.version) }
+    cell.value
+}
+
+// Goes to the transaction's own copy. No one else can see it, so there are
+// no dirty reads.
+priv fn Tx.write(mut tx: Tx, account: u64, value: i64) { tx.writes.insert(account, value) }
+
+priv fn Tx.rollback(move tx: Tx) {
+    let Tx { read_versions: _reads, writes: _writes } = move tx
+}
+
+// Checks everything, then changes everything. In between nothing can fail,
+// which makes it all or nothing.
+priv fn Tx.commit(move tx: Tx, mut s: Store) fails { Conflict } {
+    let Tx { read_versions, writes } = move tx
+    for account in read_versions.keys_view() {
+        let seen = read_versions.get_cloned(account) ?? 0
+        if s.cells[account].version != seen { fail Conflict { account } }
+    }
+    for account in writes.keys_view() {
+        s.cells[account].value = writes.get_cloned(account) ?? 0
+        s.cells[account].version += 1
+    }
+}
+
+// ── A rule of the application ─────────────────────────────────────────
+
+@derive(Copy, Eq, Show)
+priv struct Insufficient { missing: i64 }
+
+// Consistency is up to this function: money moves, and none is made.
+priv fn transfer(mut s: Store, from: u64, to: u64, amount: i64) fails { Insufficient, Conflict } {
+    let tx = begin()
+    let balance = tx.read(s, from)
+    tx.write(from, balance - amount)
+    let other = tx.read(s, to)
+    tx.write(to, other + amount)
+    // Half done and already wrong: throw it away.
+    if tx.read(s, from) < 0 {
+        tx.rollback()
+        fail Insufficient { missing: amount - balance }
+    }
+    tx.commit(mut s)?
+}
+
+priv fn try_transfer(mut s: Store, from: u64, to: u64, amount: i64) -> str {
+    try {
+        transfer(mut s, from, to, amount)?
+        "done"
+    } catch {
+        Insufficient { missing } => "short by $missing"
+        Conflict { account } => "conflict on $account"
+    }
+}
+
+// ── Durability ────────────────────────────────────────────────────────
+
+// Written bytes sit in the page cache. Only synced ones survive a crash.
+priv struct Log {
+    records: Vec<str> = []
+    synced: u64 = 0
+    syncs: u64 = 0
+}
+
+priv fn Log.append(mut l: Log, record: str) { l.records.push(record.clone()) }
+
+priv fn Log.sync(mut l: Log) {
+    l.synced = l.records.len()
+    l.syncs += 1
+}
+
+priv fn Log.crash(mut l: Log) { l.records.truncate(l.synced) }
+
+// One sync covers every record before it, so a group of commits can share
+// the slow part. Each is acknowledged only after it.
+priv fn Log.commit_group(mut l: Log, records: [str]) -> u64 {
+    for r in records { l.append(r) }
+    l.sync()
+    records.len()
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // ── Atomicity and consistency ─────────────────────────────────────
+    let s = Store.new([100, 50])
+    assert try_transfer(mut s, 0, 1, 30) == "done"
+    assert s.cells[0].value == 70 && s.cells[1].value == 80
+    assert try_transfer(mut s, 0, 1, 100) == "short by 30"
+    // The failed one left nothing behind, not even a version.
+    assert s.cells[0].value == 70 && s.cells[0].version == 1
+    assert s.total() == 150
+
+    // ── Isolation: no dirty reads, and its own writes visible ─────────
+    let writer = begin()
+    let reader = begin()
+    writer.write(0, 999)
+    assert writer.read(s, 0) == 999
+    assert reader.read(s, 0) == 70
+    writer.rollback()
+    assert (try reader.commit(mut s)).is_ok()
+    assert s.cells[0].value == 70
+
+    // ── Isolation: no lost update ─────────────────────────────────────
+    let a = begin()
+    let b = begin()
+    let seen_by_a = a.read(s, 0)
+    let seen_by_b = b.read(s, 0)
+    a.write(0, seen_by_a + 50)
+    b.write(0, seen_by_b + 50)
+    assert (try a.commit(mut s)).is_ok()
+    assert (try b.commit(mut s)) == .Err(Conflict { account: 0 })
+    assert s.cells[0].value == 120
+    // Running it again reads the new value.
+    let retry = begin()
+    let fresh = retry.read(s, 0)
+    retry.write(0, fresh + 50)
+    assert (try retry.commit(mut s)).is_ok()
+    assert s.cells[0].value == 170
+
+    // ── Isolation: no write skew ──────────────────────────────────────
+    // Two doctors on call, and at least one has to stay. Each sees two and
+    // leaves. They write different cells, so only the reads collide.
+    let on_call = Store.new([1, 1])
+    let first = begin()
+    let second = begin()
+    if first.read(on_call, 0) + first.read(on_call, 1) == 2 { first.write(0, 0) }
+    if second.read(on_call, 0) + second.read(on_call, 1) == 2 { second.write(1, 0) }
+    assert (try first.commit(mut on_call)).is_ok()
+    assert (try second.commit(mut on_call)) == .Err(Conflict { account: 0 })
+    assert on_call.total() == 1
+
+    // ── A change between two reads is noticed ─────────────────────────
+    let slow = begin()
+    let _ = slow.read(s, 1)
+    assert try_transfer(mut s, 0, 1, 1) == "done"
+    let _ = slow.read(s, 1)
+    assert (try slow.commit(mut s)) == .Err(Conflict { account: 1 })
+
+    // ── Durability ────────────────────────────────────────────────────
+    let log = Log {}
+    log.append("t1")
+    log.sync()
+    log.append("t2")
+    // Telling the client "t2 is committed" here would be a lie.
+    log.crash()
+    assert log.records == ["t1"]
+
+    let grouped = Log {}
+    assert grouped.commit_group(["a", "b", "c", "d"]) == 4
+    grouped.crash()
+    assert grouped.records.len() == 4 && grouped.syncs == 1
+
+    std.sys.Stdio.write_out("All transaction examples passed.\n")?
+}

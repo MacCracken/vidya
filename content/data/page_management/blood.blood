@@ -1,0 +1,270 @@
+// Vidya — Page Management in Blood
+//
+// A database file is an array of fixed-size pages. Page 0 is the header, and
+// because it is never handed out, 0 can mean "no page" everywhere else.
+// Freed pages form a list that is stored inside the free pages themselves.
+// Each page ends in a checksum, so damage is found when a page is read, and
+// not three operations later. The pager owns its open file, which makes it
+// a linear value: every path has to close it.
+namespace page_management
+
+const PAGE_SIZE: u64 = 4096
+const BODY: u64 = 4092
+const NO_PAGE: u64 = 0
+const MAGIC: u64 = 0x5659_4450_4147_4531
+const FREE_TAG: u64 = 0x4652_4545_4652_4545
+
+@derive(Eq, Show)
+priv enum PageError {
+    Io { path: str }
+    NotADatabase
+    Corrupt { page: u64 }
+    NoSuchPage { page: u64 }
+    DoubleFree { page: u64 }
+}
+
+@derive(Copy, Eq, Show)
+priv struct Header {
+    page_count: u64 = 1
+    free_head: u64 = NO_PAGE
+}
+
+priv linear struct Pager {
+    fd: std.os.Fd
+    header: Header
+}
+
+// ── Whole pages, with a checksum ──────────────────────────────────────
+
+priv fn write_page(fd: std.os.Fd, page: u64, body: [u8])
+    needs { std.sys.Fs }
+    fails { PageError }
+    requires body.len() <= BODY
+{
+    let image = Vec.zeroed_u8(PAGE_SIZE)
+    image.copy_from_slice(0, body, 0, body.len())
+    image.put_u32_le(BODY, std.hash.crc32c(image[..BODY]))
+    let _ = std.sys.Fs.write_at(fd, page * PAGE_SIZE, image) catch {
+        std.sys.IoError { path, .. } => fail PageError.Io(path)
+    }
+}
+
+priv fn read_page(fd: std.os.Fd, page: u64) -> Vec<u8>
+    needs { std.sys.Fs }
+    fails { PageError }
+{
+    let buf = std.bytes.Bytes.new()
+    let got = std.sys.Fs.read_at(fd, page * PAGE_SIZE, PAGE_SIZE, mut buf) catch {
+        std.sys.IoError { path, .. } => fail PageError.Io(path)
+    }
+    // Shorter than a page: the file was cut off.
+    if got < PAGE_SIZE { fail PageError.Corrupt(page) }
+    let image = std.bytes.Bytes.into_vec(move buf)
+    let stored = std.bytes.load_u32_le(image, BODY)
+    if stored != std.hash.crc32c(image[..BODY]) { fail PageError.Corrupt(page) }
+    image
+}
+
+// ── The header ────────────────────────────────────────────────────────
+
+priv fn Pager.save_header(p: Pager) needs { std.sys.Fs } fails { PageError } {
+    let body: Vec<u8> = []
+    body.push_u64_le(MAGIC)
+    body.push_u64_le(p.header.page_count)
+    body.push_u64_le(p.header.free_head)
+    write_page(p.fd, 0, body)?
+}
+
+priv fn open_fd(path: str, how: std.sys.OpenHow) -> std.os.Fd
+    needs { std.sys.Fs }
+    fails { PageError }
+{
+    std.sys.Fs.open(path, how) catch {
+        std.sys.IoError { path: at, .. } => fail PageError.Io(at)
+    }
+}
+
+priv fn Pager.create(path: str) -> Pager needs { std.sys.Fs } fails { PageError } {
+    let p = Pager { fd: open_fd(path, .ReadWriteCreate)?, header: Header {} }
+    errdefer p.close()
+    p.save_header()?
+    p
+}
+
+priv fn Pager.open(path: str) -> Pager needs { std.sys.Fs } fails { PageError } {
+    let p = Pager { fd: open_fd(path, .ReadWrite)?, header: Header {} }
+    errdefer p.close()
+    let image = read_page(p.fd, 0)?
+    if std.bytes.load_u64_le(image, 0) != MAGIC { fail PageError.NotADatabase }
+    p.header = Header {
+        page_count: std.bytes.load_u64_le(image, 8),
+        free_head: std.bytes.load_u64_le(image, 16),
+    }
+    p
+}
+
+priv fn Pager.close(move p: Pager) needs { std.sys.Fs } {
+    let Pager { fd, header: _ } = move p
+    std.sys.Fs.close_quiet(move fd)
+}
+
+// ── Allocate and free ─────────────────────────────────────────────────
+
+priv fn Pager.check(p: Pager, page: u64) fails { PageError } {
+    if page == NO_PAGE || page >= p.header.page_count { fail PageError.NoSuchPage(page) }
+}
+
+priv fn Pager.alloc(mut p: Pager) -> u64 needs { std.sys.Fs } fails { PageError } {
+    let page = p.header.free_head
+    if page == NO_PAGE {
+        // Grow the file by one page, and only then count it.
+        page = p.header.page_count
+        write_page(p.fd, page, [])?
+        p.header.page_count += 1
+    } else {
+        // The next free page is written in this one. If this read is wrong,
+        // so is every allocation after it.
+        let image = read_page(p.fd, page)?
+        if std.bytes.load_u64_le(image, 0) != FREE_TAG { fail PageError.Corrupt(page) }
+        // The header first, then the page loses its tag. A crash in between
+        // leaks one page. The other way round, the free list would begin with
+        // a page that is not free, and no allocation would work again.
+        p.header.free_head = std.bytes.load_u64_le(image, 8)
+        p.save_header()?
+        write_page(p.fd, page, [])?
+        return page
+    }
+    p.save_header()?
+    page
+}
+
+priv fn Pager.free(mut p: Pager, page: u64) needs { std.sys.Fs } fails { PageError } {
+    p.check(page)?
+    let image = read_page(p.fd, page)?
+    if std.bytes.load_u64_le(image, 0) == FREE_TAG { fail PageError.DoubleFree(page) }
+    let body: Vec<u8> = []
+    body.push_u64_le(FREE_TAG)
+    body.push_u64_le(p.header.free_head)
+    write_page(p.fd, page, body)?
+    p.header.free_head = page
+    p.save_header()?
+}
+
+priv fn Pager.write(p: Pager, page: u64, body: [u8]) needs { std.sys.Fs } fails { PageError } {
+    p.check(page)?
+    write_page(p.fd, page, body)?
+}
+
+priv fn Pager.read(p: Pager, page: u64) -> Vec<u8> needs { std.sys.Fs } fails { PageError } {
+    p.check(page)?
+    read_page(p.fd, page)?
+}
+
+// ── Using it ──────────────────────────────────────────────────────────
+
+priv fn first_session() needs { std.sys.Fs } fails { PageError } {
+    let p = Pager.create("/db")?
+    defer p.close()
+    // Page 0 is the header, so the first page handed out is 1.
+    assert p.alloc()? == 1
+    assert p.alloc()? == 2
+    assert p.alloc()? == 3
+    p.write(2, "hello page two")?
+    assert std.bytes.eq(p.read(2)?[..14], "hello page two")
+
+    // Last freed, first reused, and the file does not grow.
+    p.free(1)?
+    p.free(3)?
+    assert p.header == Header { page_count: 4, free_head: 3 }
+    assert (try p.free(3)) == .Err(.DoubleFree(3))
+    assert p.alloc()? == 3
+    assert p.header.page_count == 4
+
+    assert (try p.read(0)) == .Err(.NoSuchPage(0))
+    assert (try p.read(4)) == .Err(.NoSuchPage(4))
+}
+
+priv fn second_session() needs { std.sys.Fs } fails { PageError } {
+    let p = Pager.open("/db")?
+    defer p.close()
+    // Everything was in the file, the free list included.
+    assert std.bytes.eq(p.read(2)?[..14], "hello page two")
+    assert p.alloc()? == 1
+    assert p.alloc()? == 4
+    // A reused page does not show what was there before.
+    assert p.read(1)?[..BODY].to_vec().all { b => b == 0 }
+}
+
+// Stops where a crash between the two writes of a reuse would: the header
+// has moved on, and the page still has its tag.
+priv fn crashed_session() needs { std.sys.Fs } fails { PageError } {
+    let p = Pager.open("/db")?
+    defer p.close()
+    p.free(4)?
+    p.header.free_head = NO_PAGE
+    p.save_header()?
+}
+
+priv fn after_the_crash() needs { std.sys.Fs } fails { PageError } {
+    let p = Pager.open("/db")?
+    defer p.close()
+    // Page 4 is lost, and everything else goes on.
+    assert p.alloc()? == 5
+}
+
+// One flipped bit in the middle of a page
+priv fn damage(page: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read("/db")?
+    bytes[page * PAGE_SIZE + 100] ^= 4
+    std.sys.Fs.write("/db", bytes)?
+}
+
+priv fn third_session() needs { std.sys.Fs } fails { PageError } {
+    let p = Pager.open("/db")?
+    defer p.close()
+    assert (try p.read(2)) == .Err(.Corrupt(2))
+    // The others are fine.
+    assert p.read(3)?.len() == PAGE_SIZE
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let passed = try {
+        provide { std.sys.MemFs } {
+            first_session()?
+            assert std.sys.Fs.read("/db")?.len() == 4 * PAGE_SIZE
+            second_session()?
+            assert std.sys.Fs.read("/db")?.len() == 5 * PAGE_SIZE
+            crashed_session()?
+            after_the_crash()?
+            damage(2)?
+            third_session()?
+
+            // Not a database at all, though its checksum is right
+            let zeros = Vec.zeroed_u8(PAGE_SIZE)
+            zeros.put_u32_le(BODY, std.hash.crc32c(zeros[..BODY]))
+            std.sys.Fs.write("/other", zeros)?
+            let other = try {
+                let p = Pager.open("/other")?
+                p.close()
+                false
+            } catch {
+                PageError.NotADatabase => true
+                _ => ?
+            }
+            assert other
+        }
+        true
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("I/O failed on $path")
+            false
+        }
+        e => {
+            std.sys.Stdio.eprintln("unexpected: $e")
+            false
+        }
+    }
+    assert passed
+
+    std.sys.Stdio.write_out("All page management examples passed.\n")?
+}
