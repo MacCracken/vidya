@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Compare C, Rust, Blood and Cyrius: the table "C, Rust, Blood and Cyrius" in BENCHMARKS.md.
+"""Compare C, Rust, Zig, Go, Blood and Cyrius: the section "Cyrius beside other languages" in BENCHMARKS.md.
 
     scripts/compare_languages.py speed  [--rounds 11] [--core 2]   the four programs in tests/languages/
     scripts/compare_languages.py topics [--limit N]   [--core 2]   size, build, memory and start of the
                                                                    content examples that exist in Blood
+    --before <another checkout of vidya>: time its Cyrius code, built with its pin, in the same rounds
 
 Give it a quiet machine and a fast core: on a busy one the sieve took up to three times as long. It says so when other
 programs are running. `blood` must be on PATH, at the version scripts/blood_check.sh names. Run no other cyrius command
@@ -12,7 +13,11 @@ in this tree meanwhile (CLAUDE.md, Aggregate scripts).
 import argparse, collections, glob, os, re, shutil, statistics as st, subprocess, sys, tempfile, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-FILES = {"C": "c.c", "Rust": "rust.rs", "Blood": "blood.blood", "Cyrius": "cyrius.cyr"}
+FILES = {"C": "c.c", "Rust": "rust.rs", "Zig": "zig.zig", "Go": "go.go", "Blood": "blood.blood", "Cyrius": "cyrius.cyr"}
+BEFORE = "Before"
+
+
+ROOTS = {"Cyrius": ROOT}  # and BEFORE, with --before
 
 
 def run(cmd, **kw):
@@ -25,15 +30,22 @@ def running():
 
 
 def build(lang, src, exe, tmp, pin):
-    """Build src into exe and return the seconds it took. Blood starts with only its standard library cached."""
+    """Build src into exe and return the seconds it took. Zig, Go and Blood start with only their standard library cached."""
     env, cwd, junk = dict(os.environ), ROOT, []
     if lang == "C":
         cmd = ["gcc", "-std=c23", "-O2", src, "-o", exe, "-lm", "-lpthread"]
     elif lang == "Rust":
         cmd = ["rustc", "--edition", "2024", "-C", "opt-level=3", src, "-o", exe]
-    elif lang == "Cyrius":
+    elif lang == "Zig":  # without -mcpu it compiles for this machine's CPU alone
+        env["ZIG_GLOBAL_CACHE_DIR"] = env["ZIG_LOCAL_CACHE_DIR"] = f"{tmp}/zig"
+        cmd = ["zig", "build-exe", src, "-OReleaseFast", "-mcpu=baseline", f"-femit-bin={exe}"]
+    elif lang == "Go":
+        env["GOCACHE"] = f"{tmp}/go"
+        cmd = ["go", "build", "-o", exe, src]
+    elif lang in ("Cyrius", BEFORE):
         env["CYRIUS_DCE"] = "1"
-        cmd = ["cyrius", "build", os.path.relpath(src, ROOT), exe]
+        cwd = ROOTS[lang]
+        cmd = ["cyrius", "build", os.path.relpath(src, cwd), exe]
     else:
         box = tempfile.mkdtemp(dir=tmp)
         cwd = f"{box}/package"  # Blood refuses a cache inside the package
@@ -80,8 +92,9 @@ def speed(langs, tmp, pin, rounds):
     for n in names:
         for l in langs:
             exes[n, l] = f"{tmp}/{l}_{n}"
-            build(l, f"{ROOT}/tests/languages/{n}/{FILES[l]}", exes[n, l], tmp, pin)
-        said = {run([exes[n, l]]).stdout.strip() for l in langs}
+            build(l, f"{ROOTS.get(l, ROOT)}/tests/languages/{n}/{FILES[l]}", exes[n, l], tmp, pin)
+        ran = [run([exes[n, l]]) for l in langs]
+        said = {(p.stdout or p.stderr).strip() for p in ran}  # Zig's print writes to stderr
         if len(said) != 1:
             sys.exit(f"{n}: the languages disagree: {said}")
     times, order = collections.defaultdict(list), list(exes)
@@ -97,7 +110,8 @@ def topics(langs, tmp, pin, limit):
     for d in dirs:
         for l in langs:
             exe = f"{tmp}/x"
-            got["Build time, s", l].append(build(l, f"{d}/{FILES[l]}", exe, tmp, pin))
+            src = f"{ROOTS.get(l, ROOT)}/{os.path.relpath(d, ROOT)}/{FILES[l]}"
+            got["Build time, s", l].append(build(l, src, exe, tmp, pin))
             runs = [launch(tmp, exe, pin) for _ in range(5)]
             got["Start to finish, ms", l].append(min(r[0] for r in runs))
             got["Peak memory, MB", l].append(max(r[1] for r in runs) / 1024)
@@ -118,14 +132,18 @@ def main():
     a.add_argument("--rounds", type=int, default=11)
     a.add_argument("--limit", type=int, default=None)
     a.add_argument("--core", default="2")
+    a.add_argument("--before", default=None, help="another checkout of vidya")
     a = a.parse_args()
+    if a.before:
+        ROOTS[BEFORE], FILES[BEFORE] = os.path.abspath(a.before), FILES["Cyrius"]
     want = re.search(r'^BLOOD_TARGET="(.*)"$', open(f"{ROOT}/scripts/blood_check.sh", encoding="utf-8").read(), re.M)[1]
     if not shutil.which("blood") or want not in run(["blood", "--version"]).stdout:
         sys.exit(f"blood {want} is not on PATH")
     pin, before = ["taskset", "-c", a.core], running()
     with tempfile.TemporaryDirectory() as tmp:
         subprocess.run(["gcc", "-O2", "-static", f"{ROOT}/tests/languages/launch.c", "-o", f"{tmp}/launch"], check=True)
-        build("Blood", f"{ROOT}/tests/languages/fib/blood.blood", f"{tmp}/warm", tmp, pin)  # fills the library cache
+        for lang in ("Zig", "Go", "Blood"):  # fills the library caches
+            build(lang, f"{ROOT}/tests/languages/fib/{FILES[lang]}", f"{tmp}/warm", tmp, pin)
         speed(list(FILES), tmp, pin, a.rounds) if a.what == "speed" else topics(list(FILES), tmp, pin, a.limit)
     if max(before, running()) > 2:
         print(f"\n⚠ other programs were running ({max(before, running())}): do not record these figures", file=sys.stderr)
