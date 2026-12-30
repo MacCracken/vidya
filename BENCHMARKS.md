@@ -34,6 +34,58 @@ bytes changes nothing, but a program that includes the same modules in another o
 takes 1,488 M cycles with 6.8.5's compiler and library, and 1,505 M with 6.7.24's.
 The order of the modules is the manifest's, so a later pin may well move it back.
 
+## C, Rust, Blood and Cyrius
+
+Measured 2026-12-28 on an otherwise idle Ryzen AI 9 HX PRO 370, each program on one fast
+core. GCC 16.2 `-O2`, rustc 1.100 `opt-level=3`, Blood 0.0.25, Cyrius 6.8.5 with
+`CYRIUS_DCE=1`. "Before" is 3.0.2's Cyrius code built with 6.7.24, timed in the same
+rounds. The chart of these figures is kept with the Cyrius reference:
+[`language_comparison.html`](content/cyrius/language/language_comparison.html).
+
+**The same program in each language**, median of 11 alternating rounds
+(`tests/languages/`):
+
+| Program | C | Rust | Blood | Cyrius | Before |
+|---|--:|--:|--:|--:|--:|
+| Prime sieve to 20 million | 31.1 ms | 32.1 ms | 30.4 ms | 81.6 ms | 91.9 ms |
+| Collatz below 1 million | 71.9 ms | 82.3 ms | 132.1 ms | 463.5 ms | 452.8 ms |
+| Recursive Fibonacci of 38 | 28.6 ms | 64.0 ms | 112.0 ms | 121.4 ms | not measured |
+| 400 × 400 `f64` matrix product | 9.3 ms | 9.3 ms | 6.4 ms | 90.8 ms | not measured |
+
+**The 40 topics that have a Blood example**, median per program:
+
+| | C | Rust | Blood | Cyrius | Before |
+|---|--:|--:|--:|--:|--:|
+| Program size, stripped | 14.2 KB | 341.4 KB | 246.3 KB | 37.1 KB | 32.9 KB |
+| Build time | 0.05 s | 0.13 s | 0.98 s | 0.46 s | 0.49 s |
+| Peak memory | 2.0 MB | 1.9 MB | 1.9 MB | ≤ 0.6 MB | ≤ 0.6 MB |
+| Start to finish | 0.22 ms | 0.28 ms | 0.25 ms | ≤ 0.1 ms | ≤ 0.1 ms |
+
+- **The rewrite of 3.0.3 is about how the code reads, not its speed.** The sieve is 11 %
+  faster (1,342 M instructions, from 1,555 M with either compiler); Collatz is 2 % slower.
+- **Cyrius takes 2.6 to 10 times as long as C in these loops.** Part of Collatz is one
+  instruction: `x / 2` and `x % 2` compile to an `idiv`. Written as shifts, the program
+  takes 164.9 ms. `CYRIUS_IR=3` moves the sieve and Collatz by about 3 %
+  and leaves the instruction counts of the other two as they are. Filed at cyrius:
+  `2026-12-28-ir3-is-correct-but-leaves-the-hot-loops-as-they-are.md`.
+- **The Cyrius programs grew by the toolchain, not the rewrite.** The old examples built
+  with 6.8.5 have a median of 36.8 KB.
+- **Blood compiles for CPUs with AVX2 unless told otherwise,** C and Rust for any x86-64.
+  Built for the same CPUs, they use about as many cycles as Blood on the matrix product.
+- **Blood checks arithmetic for overflow in optimized builds,** which costs it time on
+  Collatz. Rust and Blood check array bounds here; C and Cyrius, on plain pointers, do not.
+- Cyrius's memory and start-up are at the limit of what the launcher can see. Blood's
+  builds start with only its standard library cached.
+- An earlier card, made at 3.0.2 and never recorded here, had every language 1.4 to 1.7
+  times slower: the machine was. Compare columns, not dates.
+
+Repeat it on a quiet machine with `blood` on `PATH`:
+
+```bash
+scripts/compare_languages.py speed     # the first table
+scripts/compare_languages.py topics    # the second
+```
+
 ## 3.0.1 against 3.0.2
 
 Both at cyrius 6.7.24. Each figure is the median of the per-run averages of 7

@@ -161,8 +161,20 @@
 # Future without memory: D5), generic_using_t_as_a_struct… (what an object exports), a_slice_is_a_fn_local… (a pointer),
 # a_process_lifetime_memo… (a mark in the heap), closure_captures… (the bare name is refused: D4),
 # a_test_that_reads_the_allocators_layout… and freed_memory_comes_back_used… (poison mode gives no address a second
-# owner: D1), generics_since_6_8_0 (what waits for an i64; two shapes that still lose a struct in silence). 91 entries
-# (DERIVED at 6.8.5).
+# owner: D1), generics_since_6_8_0 (what waits for an i64; two shapes that lost a struct in silence there and are refused
+# since 6.8.6). 91 entries (DERIVED at 6.8.5).
+# 6.8.6: +2 entries — a_pointer_to_one_struct_is_no_pointer_to_another_v686 (D1, a5 – a8) and
+# what_a_default_build_leaves_out_can_show_v686 (dead code is left out by default: the user, 2026-12-27). Updated:
+# generics_since_6_8_0 (a struct behind two generic calls is refused: D3, a4; the step of a pointer parameter; a `Str`
+# behind a written list), an_error_in_a_generic_can_be_caused_by_a_call_elsewhere_v685 (what else waits),
+# generic_using_t_as_a_struct… (two readers more), struct_handles_and_struct_pointer_slots… and
+# struct_values_and_receives_since_6_7_13 (D1), struct_values_and_inline_str_since_6_7_16 and receives_since_6_7_16 (three
+# lines that were false since 6.7.17). 93 entries (DERIVED at 6.8.6).
+# 6.8.7: +1 entry — a_fn_that_ends_without_a_return_gives_0_v687 (D2; a8: a test that exits 0 whatever fails). Updated:
+# fn_main_is_not_the_entry_point (what `main` hands back), a_pointer_to_one_struct_is_no_pointer_to_another_v686 (an
+# array's address, a handle, `&z` and `o = &o2;`: D3, D4), struct_values_in_word_slots… and generics_since_6_8_0
+# (`idv<i64>(t)` is refused; what `T` is bound by), what_stays_in_registers_in_a_hot_loop_v680 (what 6.8.7 changed in a
+# loop's code, a constant divisor, `for i in 0..N`). 94 entries (DERIVED at 6.8.7).
 
 [[entries]]
 name = "heap_allocation_patterns"
@@ -397,7 +409,9 @@ at 6.6.14 a draft TLS test in the same shape hid 42 failed assertions.
 THREE SHAPES ARE CORRECT:
   (a) no `fn main` at all — top level ends on the value to exit with (`var r = assert_summary();`
       then `syscall(SYS_EXIT, r);`);
-  (b) `fn main` that RETURNS the value and is NOT called at top level — the auto-call runs it once;
+  (b) `fn main` that RETURNS the value and is NOT called at top level — the auto-call runs it once. ⛔ It has to say
+      `return r;`: since 6.8.7 a `main` that ends in `var r = assert_summary(); }` hands back 0 whatever fails
+      (a_fn_that_ends_without_a_return_gives_0_v687);
   (c) `fn main` called at top level FOLLOWED BY an explicit `syscall(SYS_EXIT, r);`, which exits
       before the auto-call is reached. This is what the `tests/tcyr/crossos/` syscall tests use.
 
@@ -413,6 +427,41 @@ ran. Two wrong conclusions, both from reading the doc instead of running the com
 global's value), so a cx test that kept its asserts in `main` passed vacuously — and a cx program that defines `main`
 AND calls it at top level without an explicit exit now runs it twice, like everywhere else. The three correct shapes
 above are unchanged.
+
+[[entries]]
+name = "a_fn_that_ends_without_a_return_gives_0_v687"
+description = "Since cyrius 6.8.7 (the user's D2) a fn that reaches its closing brace without a `return` gives 0 on every target; it gave whatever the result register held, which was often the last call's value. The first thing to look for: a test whose `main` ends in `var r = assert_summary(); }` prints its failures and exits 0. `cyrius lint` names each one."
+category = "cyrius"
+tags = ["v6.8.7", "return", "fall off", "implicit return", "0", "assert_summary", "main", "exit code", "test", "cyrius fuzz", "cyrius lint", "cyrlint", "wrapper", "asm", "closure", "multi-value", "D2", "a8"]
+---
+    include "lib/assert.cyr"
+    fn main(): i64 {
+        assert_eq(1, 2, "one is two");
+        var r = assert_summary();         # prints "0 passed, 1 failed"
+    }                                     # exit 1 through 6.8.6, by luck; 0 since 6.8.7. Write `return r;`
+
+    fn inner(x): i64 { return x + 1; }
+    fn wrap(x) { inner(x); }              # wrap(41) was 42, now 0. Write `return inner(x);`
+    fn f(a): i64 { if (a > 2) { g = 1; } }     # f(1) was 1 on x86_64 and riscv64 and 0 on aarch64: 0 everywhere now
+
+- WHO SEES THE TEST FAIL AND WHO DOES NOT. `cyrius test` still fails it, for it reads the line *1 failed*. Whatever reads the
+  exit code alone takes it for green: `cyrius fuzz`, a script, a CI step, a program started by hand. A test with no `main`,
+  whose top level ends in `var r = assert_summary();`, exits with r as before.
+- FIND THEM: `cyrius lint <file>` says *the result of assert_summary() is lost: the fn hands back 0 at its `}`, so a test that
+  fails exits 0*. It is a warning, so read the text or count it: the linter's exit code stays 0. Two of cyrius's own tests
+  could not fail on any compiler, `var r = assert_summary(); return 0;`, and were found so.
+- THE OTHER PLACE TO LOOK: a fn that hands on another's value and does not say so, a callback whose answer somebody tests, a
+  closure with a `{ .. }` body. Put a number that is not 0 in place of the leftover to find them: compile, run, and what
+  changes had lived on it. `return inner(x);` is right on every pin.
+- 0 IN THE FORM THE RESULT HAS: 0.0, `false`, every byte of a struct, each lane of a vector, each of several values
+  (`fn w(x) { two(x); }` gives (0, 0)). A `Result` that is all 0 is `Ok(0)`: a fn that forgets its `return Err(e);` reports
+  success.
+- A FN THAT HOLDS AN `asm` BLOCK KEEPS WHAT THE BLOCK LEAVES: `fn rd(): i64 { asm { .. } }` needs no change. The block has to
+  stand in that fn itself; one in a closure inside it is the closure's. A `: bool` fn and one declared `: (T1, T2)` are
+  cleared even so. A `#naked` fn has no end of its own.
+- NOTHING IS SAID at compile time: a fn without a `return` is no error.
+The rule in full: language/features.cyml ret2_rethi (SINCE 6.8.7). How a test ends: language/agents.cyml
+tcyr_test_conventions. CHANGELOG [6.8.7] D2, a8; ecosystem-migration § 6.8.7.
 
 [[entries]]
 name = "var_buf_in_library_functions"
@@ -667,6 +716,36 @@ calculations, page perms, bit-packed enum compositions,
 refactors that reorder top-level declarations, the common
 "define module constants near the top of the file for grep-
 ability" pattern.
+
+[[entries]]
+name = "what_a_default_build_leaves_out_can_show_v686"
+description = "Since 6.8.6 `cyrius build`, `run`, `test` and the other verbs leave out every function, global and literal that nothing names. A program that rests on one all the same changes with no message: a walk from one global into the next, a boot request that only the loader reads, a `#naked` body that runs on, an exit code that is an address."
+category = "cyrius"
+tags = ["v6.8.6", "dce", "CYRIUS_DCE", "--no-dce", "dead code", "global", "adjacent globals", "boot loader", "magic", "#naked", "exit code", "address", "sys_exit_group", "[embed]", "checksum"]
+---
+    fn sum(p, n): i64 { var s = 0; var i = 0; while (i < n) { s = s + load64(p + i * 8); i = i + 1; } return s; }
+    var t0 = 10; var t1 = 20; var t2 = 30;
+    var r = sum(&t0, 3);
+    syscall(60, r);                       # 60 through 6.8.5 and with --no-dce; 10 in a default build of 6.8.6
+
+- THE SIGN: `cyrius build --no-dce` (or `CYRIUS_DCE=0 cyrius test`) mends it. Then look for one of these. None is a fault
+  of the pass: each rests on something that the source does not name.
+- A WALK OVER NEIGHBOURING GLOBALS. `t1` and `t2` above are named by nothing, so they are not in the program. Write an
+  array.
+- A GLOBAL FOR A READER OUTSIDE: `var req: i64[2] = {0x1122334455667788, 7};`, found by a loader through its first word, or
+  a version text for `strings`. Name it once in top-level code: `var seen = 0; seen = load64(&req);`. A test that has
+  nothing else in it may not show it: the last global in front of the first statement is kept, for the exit value.
+- A `#naked` BODY WITH NO END. It falls into the function below it, which nothing calls and which is gone: 42 became 1, or
+  a crash, by what stands there now. End it in its `asm`.
+- AN EXIT CODE THAT IS AN ADDRESS. A top level without an exit call ends with the value it stored last; after `var s =
+  "text";` that is the low byte of the string's address (24 with the dead code, 0 without, in the case that was tried).
+  End with `sys_exit_group(0);`.
+- A distance in raw `asm` bytes, and code on an address that was counted: platform_abi.cyml
+  `raw_asm_jumps_do_not_follow_moved_code_v684`.
+- NOTHING IS SAID, and when only globals or literals went there is no note at all: the note counts functions.
+- AN ADDRESS IS EVIDENCE OF ONE BUILD. A crash address, a symbol map and a checksum are of the build that made them;
+  compare two releases with `--no-dce` on both.
+language/tooling.cyml `compiler_env_vars` § DCE; the guide's *Dead code* and *Where globals land*. CHANGELOG [6.8.6].
 
 [[entries]]
 name = "bump_allocator_exhaustion_in_tests"
@@ -1868,6 +1947,10 @@ and `dlsym` finds nothing. The object's symbol table lists it as `g<T>`, weak. T
 one an error waits on (an_error_in_a_generic_can_be_caused_by_a_call_elsewhere_v685), and one that hands its `T` to such
 a generic. Export a plain fn that calls it at the type you mean. CHANGELOG [6.8.5].
 
+6.8.6 — TWO READERS MORE: the types a generic call is given count in the scan, written out or not (`return
+idv<Bx<TT>>(b);`, `return two<T, TT>(x, t);`, `return idv(b).v;`, `return idp(&b).v;`), and so does a store right behind a
+`case` or a `default`. CHANGELOG [6.8.6] D3, a4.
+
 [[entries]]
 name = "closure_returns_belong_to_the_closure_since_6_6_16"
 description = "Since cycc 6.6.16 a `return f(..)` inside a closure body (`|x| { .. }`, `|| { .. }`) is the closure's own: a fn that builds such a closure is no longer treated as returning a `: stack` pair, refused 'bind both' at its callers, or warned for its own plain return — and a closure that mixes a pair return with a plain one is warned as its own fn"
@@ -2675,7 +2758,8 @@ since 6.7.14 it is refused by name at every size, for a handle, a `*T` or an unt
 offsetof(T, f)`; on a handle `h + offsetof(T, f)`; through a `p: *T`, an untyped copy, `var a = p; a + offsetof(T, f)`
 — never `p + n` (n whole records) or `&p + n` (the pointer's own slot): the old advice, read for a pointer, overwrote
 the wrong record (sharira's repro wrote bone 40's id). 6.7.21 warns on `&p + n`, and on `p + n` stored into a `*U` of
-another struct; every other wrong offset is silent: `store32(p + 40, ..)`, and `load64(p + offsetof(T, f))` through a
+another struct (an error since 6.8.6 where U is a struct, in a field and a `return` as well; a warning for a `*u8`);
+every other wrong offset is silent: `store32(p + 40, ..)`, and `load64(p + offsetof(T, f))` through a
 `p: *T`, which reads f's offset in RECORDS. Or reach the field itself through a `*T` (`var p: *S = &x; p.f`). (D3 (b),
 ST-8.)
 
@@ -2752,7 +2836,8 @@ D53). (D18 (a), RC-11.) SINCE 6.7.16: `(0)` / `((0))` is the null pointer too (F
 (FE-18, FF-22, SS-12: each holds a header's address); and two sites newly warn — an assignment into a `*T` local or
 parameter whose value is another struct's call or a word (`p = str_from(..)` into a `*P` bound a `Str` header to a `*P`
 silently; FF-21), and a classic-for step `p = 7` into a `*T` (FF-24). A handle (`var a: P3`) takes any struct call
-quietly — that is a rebind. Warnings only: no binary changes.
+quietly — that is a rebind. Warnings only: no binary changes. Since 6.8.6 a `Str`, and a handle of any other struct, into
+a pointer to a struct is refused (a6).
 
 CLOSURES: a captured NARROW local is its value (a captured `i8` -3 reads -3, not 253); `var a = a + n;` in a closure
 reads the ENCLOSING `a` (and needs lib/alloc.cyr, as any capture); a nested literal's parameters are its own; the
@@ -2884,7 +2969,9 @@ parameter type — and a pointer field's `*G<..>` (6.7.15's D8, GN-7).
 element's own list is read as that struct's annotation reads it: `Vec<Box<nosuch>>` is refused, and a struct FIELD
 `Vec<Box<Later>>` needs `Later` declared ABOVE the struct, as a field `Box<Later>` always did (a local's or a parameter's
 does not). A non-generic element's list (`Vec<Pt<..>>`) was skipped through 6.7.14 and is refused at the name since
-6.7.15 (6.7.15's D6, GN-3); a Vec element's generic struct is held to its bounds since 6.7.15 too (D10, GN-13).
+6.7.15 (6.7.15's D6, GN-3); a Vec element's generic struct is held to its bounds since 6.7.15 too (D10, GN-13). As a type
+argument the `Vec<..>` itself is an i64's word since 6.8.6; through 6.8.5 the argument beside it was read as an i64
+(features.cyml nested_generic_type_arguments_v6617).
 
 `p.m<T>(x)` IS THE METHOD SPELLING OF `P_m<T>(&p, x)` (D7 (a), GN-16): `p.id<f64>(h)` calls `P_id$f64`, and `var a =
 p.id<f64>(h);` is an f64 — on a chain, a `*P` receiver, a statement, a struct receive / return, a bounded member, and
@@ -3435,8 +3522,8 @@ struct_values_and_inline_str_since_6_7_16). Spell the alias `var t: *S = *pp;`.
 
 A DEREFERENCE ARGUMENT IS JUDGED BY THE PARAMETER (ST-7). Into a `Str` parameter (`str_len`, `str_eq`, a `Str` method's
 operand, your own fn) `*p` of a `*Str` passes the header p points at — p itself; into an untyped parameter it is the
-word `*p` reads. ⚠ `var p: *Str = &h;` with h a `Str` HANDLE types the handle's SLOT as a `*Str` (`&h` is the slot), so
-`str_len(*p)` now reads the slot as a header (0; it gave h's length): write `var p: *Str = h;`.
+word `*p` reads. ⚠ `var p: *Str = &h;` with h a `Str` HANDLE typed the handle's SLOT as a `*Str` (`&h` is the slot), so
+`str_len(*p)` read the slot as a header (0; it had given h's length). Refused since 6.7.17: write `var p: *Str = h;`.
 
 AN INLINE `Str` COPIES FROM EVERY TYPED `Str` SOURCE, AND KEEPS ONE WORD FROM AN UNTYPED ONE (D14 – D17; ST-5, ST-6,
 ST-8, ST-9).
@@ -3816,10 +3903,11 @@ TOP-LEVEL STRUCT COPIES (D17 (a), D18 (a), D87 (a); ZN-11, ZN-12, SS-38, SS-39, 
 
 A POINTER TO ANOTHER STRUCT INTO A `*S` / `**S` PARAMETER IS REFUSED AT THE ARGUMENT (D97, SS-43): `nc(&q)` of another
 struct, a `*Box<i32>` where `*Box<i64>` is declared, `**Qd` into `**Pt` — "cannot pass 'y' to a parameter of a different
-struct type in a call to 'nc'" (they read the wrong layout silently). Pass a `*S` aimed at the field you mean (`var p:
-*S = &c;`). An untyped pointer, `alloc()`, `0` and a generic's own binding still pass, and a typed pointer still
-converts into a BY-VALUE struct parameter (6.7.3). ⚠ A pointer of another depth (`**Pt` into `p: *Pt`) still passes
-unchecked.
+struct type in a call to 'nc'" (they read the wrong layout silently). Pass the address of the field you mean (`&c +
+offsetof(C, f)`). An untyped pointer, `alloc()`, `0` and a generic's own binding still pass, and a pointer to the
+parameter's own struct still converts into a BY-VALUE one (6.7.3). ⟳ Since 6.7.17 a pointer to another struct is refused
+for a BY-VALUE struct parameter too (D10), and so is a pointer of another depth. Since 6.8.6 it is refused where it is
+STORED as well: a_pointer_to_one_struct_is_no_pointer_to_another_v686.
 
 A `.field` NEEDS A STRUCT (D68; FF-4, FE-5): `.field`, a field store and `.m()` on a global declared i8 .. u32, f64 or
 f32 are refused with the local's words, "no struct type in scope for 'g'" (`g.d` on an i32 read the program's 4th
@@ -3865,15 +3953,16 @@ ONE ERROR FOR A BAD `return` VALUE (RV-10, RV-10r, RV-11, RV-15, RV-16): in a st
 `return (zz, 1);` and `ret2(zz, 1);` report the value's own error; the class rule speaks only when the value parses.
 
 A `ret2(..);` RIGHT AFTER A `case` / `default` LABEL IS A STATEMENT (RV-12; 6.7.14's D42): it counts toward the fn's
-value count, so `var a, b, c = g2(1);` of a two-value fn is refused there too. Bind two names.
+value count, so `var a, b, c = g2(1);` of a two-value fn is refused there too. Bind two names. A label that holds a `:` or
+a brace of its own counts since 6.8.6 (`case kf(1, n: 0): ret2(1, 2);`); through 6.8.5 `c` was a stale register there.
 
 A STRUCT RESULT OVER 8 B NEVER LANDS IN A SCALAR OR POINTER SLOT, WHATEVER THE SPELLING (6.7.11's D24, 6.7.14's D27,
 6.7.15's D32, 6.7.16's D99 — one rule; SS-46, SS-46r). Since 6.7.16 the store THROUGH a pointer is refused too: `*p =
 mkp();` and `p[0] = mkp();` with `p: *i64` (any scalar or pointer pointee) — "cannot assign '*p: i64' from 'mkp', which
 returns the struct 'Q' - store it through a '*Q' or bind a field" (it stored Q's first word). Bind the field you want
-(`*p = mkp().a`) or store through a `*Q`; 8 B results and `Str` keep their word. ⚠ Still the first word, in silence:
-`*p = mkp();` through an UNTYPED pointer, and `w.n = mkp();` / `buf[0] = mkp();` into a scalar field or array element
-(staged for the user's decision).
+(`*p = mkp().a`) or store through a `*Q`; 8 B results and `Str` keep their word. The other three, through an UNTYPED
+pointer (`*p = mkp();`), into a scalar field (`w.n = mkp();`) and into an array element (`buf[0] = mkp();`), are refused
+too since 6.7.17.
 
 A MULTI-VALUE METHOD ON A CHAIN (SB-1 – SB-3, SB-1r – SB-1r4, SB-4r, SB-4r2; pair_callee_any_spelling_6_6_16):
   - It is a destructure, re-assignment, tuple-capture and dyn source (it was refused) and its `?` propagates (it
@@ -4586,9 +4675,19 @@ tags = ["v6.8.0", "performance", "struct", "struct local", "field", "f64", "vect
   `CYRIUS_REGALLOC_DUMP=1` lists them. The values are the same bits either way.
 - riscv64 KEEPS NO FLOAT AND NO VECTOR IN A REGISTER between statements. There an add, subtract, multiply
   or divide of float vector locals runs no loop: its lanes are loaded, worked on and stored. Integer vectors, `abs`, `sqrt` and a dot loop.
+- 6.8.7 — WHAT A LOOP NO LONGER PAYS FOR, on every processor: carrying an operator's right side over the stack, a register
+  for a constant, finishing an address in front of its load, a multiply for a pointer's step by a power of two. So
+  rewriting by hand brings little any more: `x % 8 == 0` costs what `(x & 7) == 0` does, `p[i]` what `p + (i << 3)` does,
+  a copy of a constant into a local brings nothing, and `x / 8` is `x >> 3` and three cheap instructions for a negative
+  x. On x86_64 `x / 10` divides nothing either (a multiply, less than half the time), `for i in 0..N` with a constant N
+  keeps no slot for its end, and a float is loaded by its operation and stored from its register. Eight loops: 11 to 52 %
+  fewer instructions on x86_64, 20 to 40 % on aarch64, 45 to 70 % on riscv64.
+- WHAT IT STILL PAYS FOR: `a - (b - i)` and a right side with a call go over the stack; a store into a field through a
+  pointer, `p.f = v`, takes six instructions on x86_64 where two would do (`p.f += v` is well); on aarch64 and riscv64
+  every integer local stays in its slot, and `x / 10` is a divide.
 The asm side of the same registers: platform_abi.cyml a_float_register_does_not_carry_a_value_between_asm_blocks_v6723.
 language/features.cyml inline_directive_v6563, typed_simd_value_type_abi; language/tooling.cyml (REGALLOC PEEPHOLE).
-CHANGELOG [6.8.0] IL-1 – IL-8 (the inl lane), PF-2, PF-3, PF-6 (the perf lane); [6.8.2] a12 (the neon lane).
+CHANGELOG [6.8.0] IL-1 – IL-8 (the inl lane), PF-2, PF-3, PF-6 (the perf lane); [6.8.2] a12 (the neon lane); [6.8.7].
 
 [[entries]]
 name = "struct_values_in_word_slots_and_operators_since_6_8_0"
@@ -4634,8 +4733,8 @@ generic's (`g(1, s)` with `fn g<U>(x: U, n: i64)`), a fn called above its defini
 t` where the operator fn's second parameter is a number (that one passed an address, another number on each run).
 Probed: `g(1, GL)` exits 9, `GL.a`, on 6.8.1, and is *a struct value cannot be passed to an integer parameter - 'GL'
 is the struct 'P3', passed to parameter 'n' of 'g'* on 6.8.2.
-- A PARAMETER `: U` STILL TAKES A STRUCT. One that the call makes an i64 takes the first word (`g<i64>(s)`, a8), one
-  it makes an f64 or f32 refuses it.
+- A PARAMETER `: U` STILL TAKES A STRUCT where the call makes U that struct. One it makes an f64 or f32 refuses it, and
+  since 6.8.7 one it makes an i64 (`g<i64>(s)`, `pick(1, s)`: the user's D3 of that release); it took the first word.
 - WHAT TO WRITE: the field that is meant (`s.a`), or the parameter as `: U`, as the struct or as a `*S`. An untyped
   parameter takes the first word.
 - 6.8.4 (D4 of its own round, the user's): THE SAME FOR EVERY PARAMETER OF ONE WORD, so for one declared an enum,
@@ -4740,7 +4839,9 @@ tags = ["v6.8.0", "struct", "handle", "Str", "dereference", "*q", "*t", "*S", "p
   `*Str`, `**P2`, `**P3`, `*u8`, `*i64`, an 8-byte struct's `*S1`) is refused at the `*` (a32, amended): *cannot return '\*p', which is the struct
   'P3', from 'g', which returns '\*P2' - return 'p' itself, or bind a field*; through 6.7.24 it returned p.x. So is an
   inline value over 8 bytes of another struct returned as a typed pointer. `return p;` (no dereference) reinterprets,
-  and compiles. `var h: *P2 = *p;` still warns and binds the first word; into a `*P2` element or argument it is
+  and compiles. ⟳ 6.8.6 (the user's D1): from a fn that returns a pointer to another STRUCT `return p;` is refused too, and
+  the message for `*p` ends "- return it from a fn returning '\*P3', or bind a field". From a `: *i64` or a `: *u8` fn
+  both are as before. `var h: *P2 = *p;` still warns and binds the first word; into a `*P2` element or argument it is
   refused. An untyped return of `*p` is the first word; an `i64` return of one over 8 bytes is 6.7.17's D111 refusal.
 - A STRUCT CALL RESULT IS NO POINTER TO RETURN (SR-2): `fn rq(): *Q { return mkp(); }` is refused — *a struct value cannot
   be returned as \*Q - 'mkp' returns the struct 'Q'* — the result is a temporary (6.7.13's D14 / 6.7.14's D28 (a)). Through
@@ -4754,7 +4855,8 @@ tags = ["v6.8.0", "struct", "handle", "Str", "dereference", "*q", "*t", "*S", "p
 - THE `*S` SLOTS STILL DISAGREE ON A SMALL STRUCT OF ANOTHER TYPE (pre-existing): one of 8 bytes or less — a name, a
   field, `*p` — keeps its word in a literal's `*S` element and a `*S` return; the argument refuses all three; the
   declaration refuses a name and (since 6.8.0) a field, and only warns *assigning non-pointer to typed pointer* for `*p`,
-  binding the word. A pointer of another struct (`return p;`) compiles in all but the argument.
+  binding the word. A pointer to another struct is refused in every one of them since 6.8.6; through 6.8.5 in the argument
+  alone.
 language/features.cyml struct_handle_line_and_struct_values_at_every_size_v6710, struct_copies_returns_and_operator_results_v6711,
 struct_parameter_is_a_copy_v6616; struct_handles_and_values_since_6_7_10; struct_copies_and_operator_results_since_6_7_11.
 CHANGELOG [6.8.0] TY-15, TY-16 (the typing lane: a13), TR-5 – TR-7 (the typing3 lane: a20 – a22, a27), DR-1 (the deref
@@ -4762,10 +4864,60 @@ lane: a24), SR-1 – SR-3, SR-7 (the sret lane: a32, a33), FV-1, FV-1r, FV-3, FV
 integration).
 
 [[entries]]
+name = "a_pointer_to_one_struct_is_no_pointer_to_another_v686"
+description = "Since 6.8.6 (the user's D1) a pointer to one struct is refused wherever a pointer to another is stored, as it is as an argument since 6.7.16. The name counts, not the layout. Three ways to read one struct's memory as another: a fn with an untyped parameter (`fn as_num(p): *Num { return p; }`), `&x + offsetof(S, f)` for an array field, an untyped variable."
+category = "cyrius"
+tags = ["v6.8.6", "pointers", "typed-pointer", "structs", "cast", "downcast", "offsetof", "handle", "Str", "if expression", "return", "generics", "behaviour-change", "D1", "a5", "a6", "a7", "a8"]
+---
+    struct Node { kind; }
+    struct Num { kind; val; }
+    struct Cell { a; b; }
+    struct Buf { cells: Cell[4]; }
+    fn as_num(p): *Num { return p; }              # a cast: the parameter has no type, the result has one
+    fn as_node(p): *Node { return p; }
+    fn value(n: *Node): i64 {
+        if (n.kind != 1) { return 0; }
+        var r: *Num = as_num(n);                  # `var r: *Num = n;` is refused
+        return r.val;
+    }
+    fn both(): i64 {
+        var m = Num { 1, 9 };
+        var b: Buf;
+        var c: *Cell = &b + offsetof(Buf, cells);     # `= &b;` is refused
+        c.b = 3;
+        return value(as_node(&m)) * 10 + c.b;     # 93; `value(&m)` is refused since 6.7.16
+    }
+
+- WHAT IT CAUGHT: with `struct Size { w; h; }` and `struct Pos { y; x; }`, `var at = Pos { 7, 3 }; var s: *Size = &at;`
+  compiled with no message through 6.8.5, and s.w was at.y.
+- THE CAST FN gives no message, before 6.8.6 either (tried back to 6.7.15), in a field, a `return` and an argument too. An
+  untyped variable, `var a = n; var r: *Num = a;`, warns *assigning non-pointer to typed pointer* in a declaration and an
+  assignment.
+- ⚠ `&x + offsetof(S, f)` IS FOR A STRUCT BY ITS NAME. With `b: *Buf`, `b + offsetof(..)` steps whole records (and is
+  refused), and `&b + n` lies beside the pointer. Write `var a = b; as_cell(a + offsetof(Buf, cells))`.
+- TWO STRUCTS WITH THE SAME FIELDS ARE TWO; so are `Bx<P>` and `Bx<i64>`, and a `*Bx` with no list is a `*Bx<i64>`. A union
+  and an inline enum count as structs: `&u + offsetof(U, z)` for a union's member.
+- A HANDLE COUNTS AS A POINTER TO ITS STRUCT when it is the value (`var p: *P = hz;`, a `Str`), and since 6.8.7 when it is
+  the destination too: `hp = q;` and `hp = &z;` of another struct are refused as `var hp: P = q;` is, `s = p;` into a
+  `Str` handle as well (6.8.6's a8 left it a rebind). A HANDLE of another struct is still taken there, `hp = hz;`, with no
+  message. A `**P` takes any handle, a store as an argument.
+- A POINTER OF ANOTHER DEPTH is refused at the same places: an `&` or a `*` too many.
+- AN ARRAY'S ADDRESS IS A POINTER TO ITS ELEMENT since 6.8.7: `&recs` with `var recs: Z[4];` goes into no `*P`. Through
+  6.8.6 it had no struct type and went into any. A tuple's address still has none.
+- INTO A STRUCT THAT HOLDS ITS BYTES (6.8.7, the user's D4): `o = &o2;` COPIES o2, as `o = p;` does; `o = &z;`, `o = &p;` of
+  a pointer and `var x: P = &z;` are refused. ⚠ Through 6.8.6 the ADDRESS went into o's first field, or x read z's fields
+  as its own, both with no message. For a program that has to be right on both sides of the pin write `o = o2;`, and `o.a =
+  &o2;` where the address was meant. To lay one struct over another's memory: `var w = &z; var x: P = w;`.
+- IN A GENERIC it is said at the type the generic is used at, at the line in its body.
+- `cyrius lint` reports the argument alone. The build reports all of it.
+language/features.cyml struct_argument_type_checked_v673, struct_handle_line_and_struct_values_at_every_size_v6710,
+what_one_spelling_refuses_every_spelling_refuses_v687. CHANGELOG [6.8.6] D1, a5 – a8; [6.8.7] D3, D4.
+
+[[entries]]
 name = "generics_since_6_8_0"
 description = "cycc 6.8.0 (generics; every new rule below is an agent default of the coordinator's, not the user's, except where it applies a decision of the user's): a field declared f64 / f32 / i8 / i16 / i32, a method leaf and a call declared narrow bind a generic's `x: T` as that type, while a narrow LOCAL still binds i64 (a31); `*pp` into a `p: *U` binds U to what it points at (a23); `rdb(*h)` with `h: *T`, `(h).z` and a forward through a stub's `pp: **U` make a stub instead of a refusal at the definition (a19, a29, a12, GN-2); a type parameter spelled like a builtin type (`<u8>`, `<i64>`) hides it in its whole declaration (a14, a28); and a generic returning a concrete struct through `T` has no scalar instance (the sret lane, applying 6.7.16's D1, the user's) — a struct-typed field or a struct method result through any pointer receiver too (a34 (iv), FV-4, FV-4r), while at T = S a global's value returns a copy (a35). Since 6.8.1 the body of a generic nothing calls is judged as a plain fn's is, for what is wrong at every T (D4, the user's; a16); since 6.8.5 what is wrong only at an i64 waits for a use at an integer (D1, the user's)."
 category = "cyrius"
-tags = ["v6.8.0", "v6.8.1", "v6.8.4", "v6.8.5", "if expression", "never-called", "uncalled generic", "trait default", "offsetof", "D4", "D5", "D7", "a16", "generics", "monomorphization", "type parameter", "inference", "binding", "field", "f64", "f32", "i32", "narrow", "method", "stub", "forward", "dereference", "**T", "trait bound", "builtin type", "sizeof", "#inline", "D1", "a12", "a14", "a19", "a23", "a28", "a29", "a31", "a34", "a35"]
+tags = ["v6.8.0", "v6.8.1", "v6.8.4", "v6.8.5", "v6.8.6", "first word", "if expression", "never-called", "uncalled generic", "trait default", "offsetof", "D4", "D5", "D7", "a16", "generics", "monomorphization", "type parameter", "inference", "binding", "field", "f64", "f32", "i32", "narrow", "method", "stub", "forward", "dereference", "**T", "trait bound", "builtin type", "sizeof", "#inline", "D1", "a12", "a14", "a19", "a23", "a28", "a29", "a31", "a34", "a35"]
 ---
     struct V { x: f64; y: i32; }
     fn ad<T>(a: T, b: T): T { return a + b; }
@@ -4836,10 +4988,17 @@ tags = ["v6.8.0", "v6.8.1", "v6.8.4", "v6.8.5", "if expression", "never-called",
   an error waits for a use at an integer now: an_error_in_a_generic_can_be_caused_by_a_call_elsewhere_v685. STILL SILENT
   until something uses the generic, though wrong at every `T`: an if value inside an operator or a call, in a branch of
   another, `if (n) { 2.0 * (if (n) { x } else { 1.5 }) } else { 1 }`.
-- ⚠ OPEN AT 6.8.5, a wrong value with no message (6.8.4 too): behind two generic calls a struct over 8 bytes is its
-  first word. `return idv<T>(x);` in `fn g<T>(x: T): i64` gives 7 for `TT { 7, 8 }`, and `idp(&u).a = t;` stores the 7,
-  with `idp<U>(x: *U): *U` and an i64 field `a`. Write `idv(x)` without the list, or `u.a = t.a;`: the neighbours are
-  refused or right. Cyrius's issue of 2026-12-27 waits for the user's answer.
+- 6.8.6 — TWO GENERIC CALLS IN A ROW KEEP NO FIRST WORD (the user's D3; a4). Through 6.8.5 `return idv<T>(x);` in
+  `fn g<T>(x: T): i64` gave 7 for `TT { 7, 8 }`, and `idp(&u).a = t;` stored the 7, both with no message. The parse read a
+  list by its plain names and left a generic callee in a destination to instances that a plain fn does not have. Refused
+  now, as is what had the same causes: `idv<Bx<TT>>(b)` and its field used as a number, in a plain fn too; a store in a
+  generic that something uses at an i64; `return idv(b).v;` through `: T` (*generic 'h' has no i64 (or other scalar)
+  instance*); and `match idv(5) { V(n) => .. }` of an inline enum, which ran no arm. ⚠ STILL THE FIRST WORD, in silence:
+  of any struct `1 + t`, `-t`, an untyped return and an untyped parameter. (`idv<i64>(t)` too through 6.8.6.)
+- 6.8.7 — A LIST THAT SAYS i64 REFUSES A STRUCT, AND `T` IS BOUND BY MORE (D3). `idv<i64>(t)` and `pick(1, t)` are refused for
+  a struct over 8 bytes. ⚠ With no message, another instance runs than before for `sz(callptr(&mk))` and `fncallN(&mk,
+  ..)` (what mk returns), `sum(&az, n)` with an array of structs (the struct) or of `Str`, and `width(o.m(p) + 1)`: each
+  was an i64. Write the list where the words are meant, `sum<i64>(&az, n)`.
 - A BUILTIN-SPELLED TYPE PARAMETER HIDES THE BUILTIN (a14; a28 corrects it). `fn g<i32>`, `<u8>`, `<f64>`, `<bool>`,
   `<cstring>`, `<Result>`, `<Option>`, `<Vec>`, a vector spelling: inside the generic the name means the parameter in
   the whole declaration — signature, locals, `sizeof`, fields, pointers, the return type. So `x: u8` bound to i64 is 64
@@ -4878,11 +5037,16 @@ tags = ["v6.8.0", "v6.8.1", "v6.8.4", "v6.8.5", "if expression", "never-called",
   first word; `var l: Q = *o.gm(p);` copies (6.7.24 faulted, 139). Bind a field (`gbox(GQ).v.a`) or declare the struct.
 - A FLOAT MIX ON A VALUE OF `T` WARNS WHERE THE i64 BASE IS BOUND (a30): diagnostics_caps.cyml
   a_generic_float_mix_warns_where_its_i64_base_is_bound_v680.
+- 6.8.6 — A POINTER PARAMETER TO A STRUCT OF TWO TYPES HAD ANOTHER STEP THAN A LOCAL. `fn f<T>(p: *Two<T, P>, ..)`, used at
+  an i64: `p + 1` moved 16 bytes where the struct has 24, and `take(*p)` crashed (through 6.8.5, on every target); `var l:
+  *Two<T, P> = p;` in the same body was right. On an older pin take the local.
+- 6.8.6 — `idv<Bx<Str>>(b).v` IS A `Str`. With its list written out it was a word: `println` wrote the header's bytes,
+  `strlen` gave 3. `idv(b).v` was right.
 language/features.cyml generics_monomorphization_v639_v6310, trait_bounds_v671; language/core.cyml type_names_v6616.
 generics_since_6_7_16; generic_using_t_as_a_struct_has_no_i64_instance. CHANGELOG [6.8.0] FD-1 (the fld lane: a31),
 GN-1 – GN-3 (the gen lane: a23), TR-3 (the typing3 lane: a19, a29), TY-8 – TY-11 (the typing lane: a12), TP-1 (the
 tparam lane: a14, a28), SR-4 – SR-6 (the sret lane), FV-4, FV-4r, FV-5 (the fval lane: a34 (iv), a35), DS-4,
-DS-4r1 – DS-4r3, DS-7 (the dstub lane: a36); [6.8.1] D4, a16; [6.8.4] D5, D7; [6.8.5] D1.
+DS-4r1 – DS-4r3, DS-7 (the dstub lane: a36); [6.8.1] D4, a16; [6.8.4] D5, D7; [6.8.5] D1; [6.8.6] D3, a4; [6.8.7] D3.
 
 [[entries]]
 name = "an_error_in_a_generic_can_be_caused_by_a_call_elsewhere_v685"
@@ -4902,13 +5066,17 @@ tags = ["v6.8.5", "generics", "base instance", "never called", "if expression", 
   operator's result; a `dyn` made from a `*T`; an operator's result passed as a struct; a slice's element width; in a
   closure the bare name of a captured struct that can be of 8 bytes or less at some `T` (D4; one of more at every `T`,
   with a `T` and an i64 in it, is refused where it is written).
+  6.8.6: and a struct, or a pointer to one, that is the right one at some `T` alone: `b: Bx<P>` passed as a `Bx<T>`, copied,
+  declared from a call, stored in a field, written in a literal, returned; `return x;` with `x: T` from a `: P` fn. Through
+  6.8.5 each was refused where it is written, though every use was at P. A store of a struct over 8 bytes through a generic
+  call in the destination waits too, where it is right at some `T`; before, it was silent at an i64.
 - WHAT DOES NOT: anything wrong at every `T`, and an undefined name. It is said where the generic is written, called or
   not. (One kind is still quiet: generics_since_6_8_0, its 6.8.5 line.)
 - A CLEAN BUILD OF A GENERIC THAT NOTHING CALLS PROVES LESS than before 6.8.5: call it once, at each kind of type it is
   for, in a test.
 - `object;` / `shared;`: a generic an error waits on is not exported (generic_using_t_as_a_struct_has_no_i64_instance).
 A float mix's WARNING waits in the same way: diagnostics_caps.cyml
-a_generic_float_mix_warns_where_its_i64_base_is_bound_v680. CHANGELOG [6.8.5] D1 (the decl lane).
+a_generic_float_mix_warns_where_its_i64_base_is_bound_v680. CHANGELOG [6.8.5] D1 (the decl lane), [6.8.6] D3, a4.
 
 [[entries]]
 name = "a_declaration_in_a_loop_is_a_new_variable_on_each_pass_v681"

@@ -8,6 +8,9 @@
 # For non-obvious internal traps see gotchas.cyml.
 # For full backstory + retrospective context see retros/.
 #
+# 24 entries at 6.8.7 (DERIVED; +operands_are_shortened_from_the_bytes_just_written_v687 (x86_64, aarch64, riscv64),
+# +a_division_by_a_constant_and_the_dividends_that_test_it_v687).
+# 22 entries at 6.8.6 (DERIVED; +an_ordered_index_walk_is_entered_at_the_bound_v686, from patra 1.17.8).
 # 21 entries at 6.8.5 (DERIVED; +eight_digits_from_one_word_v685; what a hand-kept lib/ meets on macOS and Windows went INTO
 # one_body_for_a_module…, and how a dependency's file is named in lib/ was corrected in dist_bundle_stdlib_dep_convention).
 # 20 entries at 6.8.4 (DERIVED; +one_body_for_a_module_and_its_platform_files_v684; the questions that only the word
@@ -718,6 +721,23 @@ choice relies on it). Measured: 1,114,112 → 278,528 B at 7,000 live / 16,384 s
 Test: tests/tcyr/stdlib/hashmap_fast_rebuild_in_place.tcyr (52 rows, four mutants killed).
 
 [[entries]]
+name = "an_ordered_index_walk_is_entered_at_the_bound_v686"
+description = "patra 1.17.8: `WHERE c < ? ORDER BY c DESC LIMIT n` walked the index from its end and turned each row down until the cursor, or gave up and sorted the table. A bound that only filters costs what the rows before it cost; enter the tree at it. And stop at an entry that is past the last row wanted, live or dead."
+category = "cyrius"
+tags = ["v6.8.6", "patra", "B-tree", "index walk", "ORDER BY", "LIMIT", "cursor", "pagination", "tombstone", "ties", "a1"]
+---
+1. TWO ENDS, TWO USES. The far bound stops the walk and does nothing for a cursor in the middle: 4,354 page reads for 200 of
+40,000 rows, 74 when the walk is entered at the near one.
+2. ONLY CONDITIONS JOINED BY AND BOUND IT. One OR, and the walk is the whole index again.
+3. A DELETED ROW'S ENTRY IS A PLACE TO STOP TOO. With its rows found, the walk went on over dead entries until it met a live
+one: 545 page reads where 289 do, and 72 for the next AUTOINCREMENT id where 10 do.
+4. A FASTER PATH THAT ANSWERS MORE QUERIES CHANGES THE ORDER OF TIES. The index gives them in its order, the scan in the
+table's. Say so in the CHANGELOG, and compare with a twin table that has no index only under an ORDER BY that ends with a
+unique column.
+5. COUNT PAGES, NOT SECONDS, in the test: it needs no quiet machine.
+User-facing: language/stdlib_modules.cyml `patra_stdlib_module`. CHANGELOG [6.8.6] a1; patra's CHANGELOG [1.17.8].
+
+[[entries]]
 name = "fold_once_report_the_fact_to_every_consumer_v6712"
 description = "Once a compile-time fold knows a site's value, everything downstream that tested that value at RUN time can be specialised — have the fold report the fact, and every consumer read it. cyrius 6.7.12's XLAT-3 (arm64 Mach-O) and its x86 twin: the syscall fold reports the number the kept chain leaves, and ESYSCALL / EEXIT emit only the fixups that number needs."
 category = "cyrius"
@@ -1117,3 +1137,63 @@ The text is in memory order, so the first digit is the lowest byte of `v` (`_f64
   that asks the helper itself.
 Rows: tests/tcyr/crossos/f64_parse_eight_digits.tcyr, f64_parse_wide_multiply.tcyr. language/stdlib_modules.cyml
 f64_atan_and_math_lib. CHANGELOG [6.8.5].
+
+[[entries]]
+name = "operands_are_shortened_from_the_bytes_just_written_v687"
+description = "How 6.8.7 took the stack out of expressions without a register allocator and without touching the parser: the parser still says left, push, right, pop, operate, and the emitter that would write the pop looks at the bytes since the push. When they are straight code in one register, the push and the pop go. One place then serves every operator, store, subscript and argument, on three processors."
+category = "cyrius"
+tags = ["v6.8.7", "codegen", "operands", "peephole", "stack", "x86", "aarch64", "riscv64", "opnd.cyr", "operand_words.cyr", "_rx_chain", "_ow_pop", "_bow_leaf", "register pressure", "lane X", "lane W"]
+---
+THE SHAPE, x86_64, `return a + b;`:
+    before 6.8.7    mov rax, [a]; push rax; mov rax, [b]; pop rcx; add rax, rcx
+    since           mov rax, [a]; add rax, [b]
+WHY THE BYTES AND NOT THE TREE. The parser does not know what a right side becomes: a field, a folded constant, an inlined
+call. The bytes do. So the front end changed hardly at all: it says where a call's first argument begins, and asks whether
+the constant end of a `for` needs a slot.
+1. THE CHAIN. What lies between the push and the pop is read instruction by instruction. It is a chain when each one works in
+the accumulator alone, the first makes its value from nothing it held, and it is at most 64 bytes long. No jump, call or
+push can be in it, so nothing lands in it either.
+2. TWO FORMS. The right side is made in the second register, or, when the operation wants the left one there, the left side is
+moved and the right one stays. Every instruction knows which of its bytes names the register, so a chain is renamed where it
+stands and moves back over the push.
+3. THEN THE OPERATOR LOOKS AGAIN. A chain that ends in a load gives its memory operand to the operation (`add rax, [b]`,
+`mulsd xmm0, [m]`). A constant becomes the instruction's own. A load behind an addition takes it for its address
+(`[rax + rcx*8 + 16]`). On x86_64 a call's last arguments are made in the registers they are passed in, from the last one
+back; aarch64 and riscv64 do so for the last one alone.
+4. A WORD MACHINE IS THE SAME WITH LESS TO KNOW. aarch64 and riscv64 share one file (src/backend/common/operand_words.cyr) and
+answer questions in their own: is this word a push, is this run a leaf, write it for the second register, is it a constant.
+5. WHAT IT IS NOT: two values that are both kept in registers across a statement. `a - (b - i)` still goes over the stack, and
+so does a right side with a call.
+WHAT IT BROUGHT: eight loops 11 to 52 % fewer instructions on x86_64, 20 to 40 % on aarch64, 45 to 70 % on riscv64; the
+compiler 13 % smaller on x86_64 and quicker by a fifth (this box) and a sixth (an older one).
+THE TRAPS are gotchas.cyml a_rewind_or_a_byte_walk_must_agree_with_every_table_v6720 (6.8.7) and
+a_register_behind_an_emitter_has_a_reader_somewhere_v687. Two that belong to the plan: do the rule on every backend in one
+release, or the gates that compare them hold two truths; and start with what the word in front of the cursor is, not with
+what should be there. src/backend/x86/opnd.cyr has the rule for every record at its top. Gates:
+tests/gates/codegen/operands_without_the_stack.sh, operands_off_the_stack.sh. CHANGELOG [6.8.7].
+
+[[entries]]
+name = "a_division_by_a_constant_and_the_dividends_that_test_it_v687"
+description = "`x / d` and `x % d` for a signed 64-bit x without a divide instruction: shifts for a power of two, the high half of a product for any other d. The recipe that cycc 6.8.7 uses on x86_64, how the multiplier is found with no wider arithmetic, and which dividends show a wrong one: small ones never do."
+category = "cyrius"
+tags = ["v6.8.7", "division", "remainder", "constant", "power of two", "multiply high", "magic number", "imul", "idiv", "rounding toward zero", "constant time", "_dv_magic", "_dv_bias", "lane X"]
+---
+A POWER OF TWO, 2^k. `/` rounds toward zero, a shift rounds down, so a negative x takes 2^k - 1 first:
+    q = (x + ((x >>> 63) >> (64 - k))) >>> k        # `>>>` keeps the sign, `>>` does not
+    r = ((x + b) & (2^k - 1)) - b                   # b is what was added, so r has the sign of x
+`x % 2^k == 0` alone needs none of it: test the low k bits. In source `x % 8` and `x & 7` differ for a negative x.
+ANY OTHER d, 3 to 2^31 - 1, with 2^L < d < 2^(L+1):
+    M = floor(2^(63 + L) / d) + 1
+    q = (high 64 bits of x * M, signed) >>> (L - 1), and 1 more when x is negative
+right for EVERY x as long as M * d is at most 2^L above 2^(63 + L). For about one d in three (15, 21, 100) it is not. Then M
+takes one more bit, which makes it negative as a signed number, so x is added to the high half, and the shift is L. The
+remainder is x - q * d. M is found bit by bit, doubling 2^i mod d, with nothing wider than 64 bits.
+⛔ WHAT TESTS IT. A multiplier that is a little too large is right for every small x. Take the last multiple of d below 2^63 and
+its neighbours, the same below zero, the lowest number, and 0, 1, d - 1, d: 40 dividends a divisor, the answers worked out
+in another language. 9,000 divisors were tried so. The first border for the short form was one too strict and gave a
+longer form for 3, 6, 12 and 24: right, and slower, which only the instruction count shows.
+WHAT ELSE CHANGES. It is more instructions and less than half the time of an `idiv`. A divide's time depends on its
+operands, a shift's and a multiply's does not, so a constant-time census that counts divides gets FEWER: sigil's table has
+to be written again at its next pin, not widened. x / 0 is no constant of these, so the trap stays as it was. aarch64 and
+riscv64 do the powers of two; another constant is a divide there still.
+Rows: tests/tcyr/crossos/divide_by_constant.tcyr, divide_by_constant_power_of_two.tcyr. CHANGELOG [6.8.7].

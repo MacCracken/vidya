@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **C, Rust, Blood and Cyrius compared**, in [BENCHMARKS.md](BENCHMARKS.md): the
+  same four programs in each language, and the size, build time, memory and start-up
+  of the 40 topics that have a Blood example. Cyrius 6.8.5 is a ninth of Rust's size
+  (37.1 KB against 341.4) and takes 2.6 to 10 times C's time in a tight loop. The
+  programs are in `tests/languages/`, and `scripts/compare_languages.py` repeats the
+  measurement.
+- **The chart for the Cyrius website**, kept with the language reference:
+  `content/cyrius/language/language_comparison.html`, in the markup of the site's
+  size chart, and `comparisons.cyml`, which says what the figures do not show.
+
 ## [3.0.3] — 2026-12-28
 
 The Cyrius examples are written in today's Cyrius, vidya builds with cyrius

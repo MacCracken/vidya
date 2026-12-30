@@ -79,6 +79,8 @@ tests/
 │                      # memory across requests and reloads, hot reload
 ├── vidya.bcyr         # 12 benchmarks — load_concept, load_all,
 │                      # reg_get, search, JSON builders, field escape
+├── languages/         # four programs in C, Rust, Blood and Cyrius, for
+│                      # scripts/compare_languages.py (BENCHMARKS.md)
 └── fixtures/          # json_golden + json_hostile concepts backing
                        # the JSON goldens. They sit outside content/
                        # on purpose: load_all and the content gate

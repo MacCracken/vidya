@@ -1,6 +1,16 @@
 # Cyrius — Core Reference
 # Overview, syntax, compiler architecture, dev loop, current limitations,
 # porting guide, stdlib catalog.
+# At v6.8.7 (read and run on the merged tree, 2026-12-30): the overview's 6.8.7 paragraph, the module count (141),
+# OPTIMIZATIONS LANDED (operands, divisions by a constant, `CYRIUS_DCE=1`'s no-ops); syntax's functions (a fn without a
+# `return` — D2); compiler_architecture (backend/x86/opnd.cyr, backend/common/operand_words.cyr, CODEGEN MODEL, which
+# still told the shape of v5); known_limitations 4 (what a register holds), 14, 28 (D3) and 29 (D3, D4: the two shapes it
+# listed as taken are settled), +30 (a Future of the other float).
+# At v6.8.6 (read and run on the merged tree, 2026-12-28): the overview's 6.8.6 paragraph,
+# the module count (139), `--strict` (what else it makes an error), DCE (every image; the CLI's default); syntax's `switch`
+# (a list of values — D2) and KERNEL MODE (4 GiB, the upper half — D4, a3, a20); type_names (a `Vec<..>` as a type
+# argument); compiler_architecture (sha256.cyr, backend/fae/, FIXUP's second layout, the note after the write);
+# known_limitations 28 (D3) and 29 (new: a pointer to another struct — D1).
 # At v6.8.5 (read and run on the merged tree, 2026-12-27; the sizes and the counts are the release's own): the overview's 6.8.5 paragraph, the module count (136), the name a dependency's module has in lib/ (wrong for
 # years), slices (D2, D3) and closures (D4, D5, no limit on captures); syntax's SLICES, INCLUDES (every host but agnos —
 # a13) and INLINE ASM (a `#naked` fn's parameter — a4); type_names (`cstring` in a parameter — D1); compiler_architecture
@@ -189,7 +199,7 @@ THE COMPILER BINARY:
 - Cross-compiles to aarch64 via `src/main_aarch64.cyr`.
 - Compiles for riscv64 Linux (RV64GC, the user's D1 of 6.8.1): `cyrius
   build --riscv64` from x86_64 Linux since 6.8.2, whose x86_64 Linux
-  release has `cycc_riscv64` (2,870,112 B at 6.8.5). Floats, vectors, `u128` and
+  release has `cycc_riscv64` (2,534,632 B at 6.8.7). Floats, vectors, `u128` and
   struct results compile there since 6.8.2, with x86_64's bits; 6.8.1
   refused each by name. `src/main_riscv64.cyr` is one driver for both
   hosts: the image x86_64 builds, the one that image builds under qemu
@@ -201,7 +211,7 @@ THE COMPILER BINARY:
 - Windows PE32+ self-hosts natively byte-identical (`cycc_win.exe`
   on Windows 11 produces output matching Linux cross-build
   byte-for-byte).
-- 136 compiler modules at 6.8.5 (frontend/lex/ (7) +
+- 141 compiler modules at 6.8.7 (frontend/lex/ (7) +
   frontend/lex/pp/ (11: the preprocessor) + frontend/parse/ (15: parse,
   state, prog, stmt, ctrl, switch, assign, match_enum, ..) +
   frontend/parse/{decl,expr,fn,types}/ (17 / 14 / 20 / 13 — decl/
@@ -209,12 +219,14 @@ THE COMPILER BINARY:
   stub_copy.cyr; at 6.8.5 expr/ nomem.cyr, fn/ held.cyr and naked.cyr,
   types/ own_cstring.cyr),
   frontend/ts/{lex,parse,driver,driver_args,driver_flags,driver_input},
-  backend/{x86,aarch64,riscv64,macho,pe,cx,js,common} (6 / 3 / 6 / 3 /
-  1 / 1 / 1 / 7; riscv64 gained float.cyr and vector.cyr at 6.8.2),
-  common/{heap_regions,util,ir,syscall_xlat,
+  backend/{x86,aarch64,riscv64,macho,pe,cx,js,fae,common} (7 / 3 / 6 /
+  3 / 1 / 1 / 1 / 2 / 8; riscv64 gained float.cyr and vector.cyr at
+  6.8.2, fae/ came at 6.8.6, x86/opnd.cyr and
+  common/operand_words.cyr at 6.8.7),
+  common/{heap_regions,util,ir,sha256,syscall_xlat,
   syscall_xlat_riscv64}) + 8 per-target main
   forks (derive: `find src -name '*.cyr' | grep -v /main | grep -v
-  version_str | wc -l`; 132 at 6.8.2 – 6.8.4; 130 at 6.8.1; 115 and 7 at 6.7.23 – 6.8.0;
+  version_str | wc -l`; 139 at 6.8.6; 136 at 6.8.5; 132 at 6.8.2 – 6.8.4; 130 at 6.8.1; 115 and 7 at 6.7.23 – 6.8.0;
   107 at 6.7.22;
   105 at 6.7.21; 100 at 6.7.18 – 6.7.19 — 6.7.18 moved the frontend into
   src/frontend/lex/ and src/frontend/parse/ and split lex_pp.cyr,
@@ -228,6 +240,75 @@ THE COMPILER BINARY:
   compiler, PL-13, 6.7.15's D38); 31 at 6.7.10 — 6.7.11 added the
   pure `frontend/lex_attr.cyr` the lexer and six tools include — and
   28 at 6.6.19).
+- As of 6.8.7 (2026-12-30 — compiled programs take fewer instructions on
+  every processor, a fn that ends without a `return` gives 0, and what one
+  spelling refuses every spelling refuses; D1 – D4 the user's decisions,
+  a1 – a10 agent defaults). WHAT CHANGES A PROGRAM, look at the first two:
+  a fn that reaches its `}` without a `return` hands back 0 on every target
+  (D2), so a test whose `main` ends in `var r = assert_summary(); }` exits 0
+  whatever fails, and `fn wrap(x) { inner(x); }` is 0; a fn that holds an
+  `asm` block keeps what the block leaves. Refused now (D3), where another
+  spelling was already: a struct over 8 bytes, a vector or a struct beside
+  an integer behind `fncallN(&f, ..)`, a receiver in parentheses, a
+  captured name or an explicit `<i64>`; the address of an array of another
+  struct; `var x: P = &z;`, `o = &z;`, `h = &z;` and `h = pz;` of another
+  struct; `*(&a)` of an array of structs as a number; a call of several
+  values through `&f` where one struct is wanted. Another answer now:
+  `o = &o2;` copies o2 (D4); `var x = (l).h;` of an f64 field is an f64; a
+  generic's `T` is bound by `callptr(&f, ..)` and by the address of an array
+  of structs; on Windows `xreadlink` reads a link and `xunlink` takes one to
+  a directory away (a5). Right now: a `defer` or `secret var` in a branch
+  behind an inlined call (it ran unreached, or was lost, since 6.7.23);
+  `await` of an `async fn` that gives a float, on x86_64.
+  THE SPEED: eight loops run 11 to 52 % fewer instructions on x86_64, 20
+  to 40 % on aarch64, 45 to 70 % on riscv64. Around `asm` that shows: rax
+  holds no call's last argument at a fn's entry and rcx no operand (a1), and
+  code that is copied elsewhere finds no global (a2: a `kernel;` image's
+  does). New: `sys_renameat2`, `sys_umask`, `programs/dev/oracle.cyr`. All
+  twelve folds refolded on pin 6.8.6. 118 lib/*.cyr and 11 in
+  lib/unicode/. No ledger id (the next stays 0065). `cycc` 2,705,496 B
+  (3,102,672 at 6.8.6); 1,053 .tcyr (693 in crossos/); 810 shell gate
+  scripts (798); 893 library mutants (841); api-surface 7,034 (7,009);
+  self_compile 294 ms (349). CHANGELOG [6.8.7] and ecosystem-migration § 6.8.7.
+- As of 6.8.6 (2026-12-28 — a program carries only what it uses, and a
+  pointer goes only where its struct is meant; D1 – D5 the user's
+  decisions, a1 – a20 agent defaults). The CLI leaves out every fn,
+  global and literal that nothing names (the user, 2026-12-27), and every
+  kind of image but `object;` and cx can lose its dead code: Windows,
+  Intel macOS, x86_64 `--pie` and `shared;` too (a14, a15). `dce =
+  false`, `CYRIUS_DCE=0` or `cyrius build --no-dce` keep it; `cycc` alone
+  takes it out only when it is asked to. WHAT CHANGES A PROGRAM. Refused now:
+  a pointer or a handle of one struct stored in a pointer to another,
+  stepped or not (D1, a5, a6), and a pointer of another depth in a
+  field, a literal's element, `*pp = ..` and a `return`; a struct over 8
+  bytes used as a number behind a generic call with its types written
+  out, or stored through a destination that calls a generic (D3, a4);
+  right behind a `case` label, a store that is refused behind any other
+  statement; what a generic method returns, where a generic fn's is
+  refused; in a closure, what a captured pointer or `&s` is refused for
+  outside it; an x86_64 ELF32 kernel that does not end by 4 GiB (D4, a2);
+  under `--strict` a `case` with no body in front of another, which
+  warns without it (D2). Taken now: `case 6, 7:` (D2), and a
+  `Two<Vec<i64>, i32>` as a parameter, a return or a call's result; a
+  method with two type arguments in parentheses; a vector, a `dyn` and
+  two values from a method on a global `*S`.
+  Another answer now, with no message: a generic that is given what a generic
+  method returns, or `&s` of a captured `s`, runs for that type and not for
+  an i64; in a closure `var v: S = p;` is a copy; a walk from one global into
+  the next, and a global that only a boot loader reads, for what nothing
+  names is not in the program; of two `case`s with one value the first runs
+  on every target (a9); `sizeof(Two<Vec<i64>, i32>)` is 12 (it was
+  16); `&g` in an aarch64 kernel linked in the upper half is the whole
+  address (a3). A kernel in the upper half calls through `&f` and its
+  closures work (a20). `cyrius build --agnos --fae` writes FAE, agnos's
+  own program format, with a table of its fns (D5); an ELF stays the
+  default. patra 1.17.8 refolded on pin 6.8.5, the other eleven as at
+  6.8.5 (a1). 118 lib/*.cyr and 11 in lib/unicode/. No ledger id (the
+  next stays 0065). `cycc` 3,102,672 B (3,044,160 at 6.8.5);
+  1,036 .tcyr (676 in crossos/); 798 shell gate scripts (791);
+  841 library mutants (832); api-surface 7,009 (7,003);
+  self_compile 349 ms (335). CHANGELOG [6.8.6] and
+  ecosystem-migration § 6.8.6.
 - As of 6.8.5 (2026-12-27 — a slice is given its length wherever it is
   known; D1 – D10 the user's decisions, a1 – a13 agent defaults). A
   slice from a slice brings its length, one from `&b` of a typed array
@@ -597,7 +678,9 @@ OPTIONAL COMPILER MODES:
   (`--strict-pin` never sets it). From 6.3.2 through 6.7.18 it was accepted and did NOTHING,
   and `[build] strict` was HELD (warned, not read) from 6.6.17. A reachable undefined fn is an
   error by default either way (`--allow-undef` downgrades it). See features.cyml
-  `visibility_public_private_v650`.
+  `visibility_public_private_v650`. Some warnings are errors under it too: a field declared
+  twice (6.7.20), a `match` over an inline enum that leaves a variant out (6.7.23), a `case`
+  with no body in front of another `case` or `default:` (6.8.6, the user's D2).
 - Regalloc: default-ON since v5.6.24, in two classes since 6.8.0.
   THE GENERAL CLASS (x86 only): every x86 fn (no inline asm in body)
   gets a Poletto-Sarkar linear-scan picker pinning up to 5 hot locals
@@ -885,7 +968,7 @@ LANGUAGE FEATURES SHIPPED (not exhaustive):
 - Reserved words are a CLASS: 85 builtin/intrinsic names
   (`TOKNAME_BUILTIN`; 79 through 6.7.21, 67 at v6.4.77) plus 34 tokens
   `IS_KEYWORD_TOK` lists itself (32 statement keywords + `f64_sqrt` /
-  `callptr`) = 119 reserved token types at 6.7.22 – 6.8.5 (107 at 6.6.20) —
+  `callptr`) = 119 reserved token types at 6.7.22 – 6.8.6 (107 at 6.6.20) —
   derive, never quote. The
   parser NAMES the one you collided with (v6.4.77) instead of
   reporting `got unknown`. Since 6.7.14 (FE-1) TOKNAME names EVERY
@@ -956,10 +1039,21 @@ OPTIMIZATIONS LANDED:
   or literal only dead code names takes no place in the image. Since 6.8.1 it
   takes the bytes the note counts, on every target, and no longer refuses a
   program whose removed fn holds a jump table. They leave the file in an
-  x86_64 ELF and, since 6.8.4, on aarch64 and riscv64 Linux and arm64 macOS;
-  elsewhere (x86_64 `--pie`, `shared;`, PE, Intel macOS) they become `nop`s.
+  x86_64 ELF, since 6.8.4 on aarch64 and riscv64 Linux and arm64 macOS, and
+  since 6.8.6 everywhere (x86_64 `--pie`, `shared;`, PE and Intel macOS had
+  `nop`s in their place) but in `object;` and cx, which have no such pass.
+  The CLI asks for it by default since 6.8.6; `cycc` alone does not.
   tooling, § DCE.
 - Jump tables (dense switches).
+- An operator's right side is made in a register, not carried over the
+  stack; a constant is the instruction's own operand where it fits, and
+  a load takes the sum before it for its address (6.8.7: x86_64,
+  aarch64, riscv64). On x86_64 a frame slot or a float in memory is an
+  operand too, a global is loaded and stored by one instruction, and a
+  call's last arguments are made where they are passed. `/` and `%` by a constant hold no divide
+  instruction: a power of two everywhere, any other constant below 2^31
+  on x86_64. On aarch64 and riscv64 `CYRIUS_DCE=1` takes the `nop`s of
+  the fns that stay, but for those of a fn with an `asm` block.
 - Dead-store elimination.
 - Return-by-value small structs (ret2/rethi).
 
@@ -1026,6 +1120,12 @@ FUNCTIONS:
     # Forward calls work (call functions defined later) — since 6.7.15
     # (ST-1) also into a fn whose signature names a struct declared below
     # it (a by-value argument / `: S` return there faulted before)
+    # A FN THAT ENDS WITHOUT A `return` GIVES 0 (6.8.7, the user's D2), on
+    # every target and in the form its result has: 0.0, `false`, every
+    # byte of a struct, each of several values. Its last statement is not
+    # its value: `fn wrap(x) { inner(x); }` is 0, write `return inner(x);`.
+    # One that holds an `asm` block keeps what the block leaves. Through
+    # 6.8.6 it was what the register held (features `ret2_rethi`)
 
 CONTROL FLOW:
     if (x == 1) { ... } elif (x == 2) { ... } else { ... }
@@ -1050,7 +1150,11 @@ CONTROL FLOW:
     # address. For a slice write `for i in 0..s.len { .. s[i] .. }` (`for x in &s` holds
     # for 8-byte elements only and is refused at any other width), to count
     # `for i in 0..n { .. }`.
-    switch (n) { case 0: { ... } case 1: { ... } default: { ... } }
+    switch (n) { case 0: { ... } case 1, 2: { ... } default: { ... } }
+    # a case takes a list of values (6.8.6, the user's D2), each a constant expression.
+    # None falls through: `case 1: case 2:` leaves the first one empty, which warns and is
+    # an error under --strict. Write `case 1, 2:` for one body, `case 1: { }` for none. A
+    # value named twice runs the first body, on every target.
     match s { PENDING => { ... } _ => { ... } }
     match e { V(x) => { ... } W() => { ... } }   # over an `enum E: union` or a `*E` an arm
     # binds the payload: one word by value, a struct as a pointer into e (6.7.23, the
@@ -1434,6 +1538,11 @@ KERNEL MODE:
     any source; riscv64 has `-bin` too, the image alone. `fn main` is not called
     in an image, and a `syscall(..)` in one takes a trap, on every target.
     riscv64: field_notes/kernel.cyml `riscv64_kernel_image_v684`.
+    WHERE IT IS LINKED (6.8.6): an x86_64 image that is an ELF32 (no `--target`, no
+    `--pie`, no `CYRIUS_ELF64_KERNEL=1`) has to end by 4 GiB and is refused past it (the
+    user's D4). An aarch64 kernel can stand in the upper half, and in either half a call
+    through `&f` and a closure work on x86_64, aarch64 and riscv64 (a3, a20).
+    field_notes/kernel.cyml `an_address_a_kernel_image_cannot_hold_v686`.
 
 OBJECT MODE:
     object;                    # emit ELF .o relocatable (PIC)
@@ -1584,7 +1693,8 @@ VC-1, VC-16; the user's D15 (a), D4 (a), D5 (a), D6 (a), D41):
     GENERIC element's own list is read as that struct's annotation reads it, minting nothing: `Vec<Box<nosuch>>` and
     `Vec<Box<(i64, i64)>>` are refused, and a struct FIELD `Vec<Box<Later>>` needs `Later` declared above the struct
     (as a field `Box<Later>` always did). A non-generic element's list (`Vec<Pt<..>>`) was still skipped (filed then;
-    REFUSED since 6.7.15, GN-3 — below).
+    REFUSED since 6.7.15, GN-3 — below). As a type argument the `Vec<..>` itself is an i64's word since 6.8.6; through
+    6.8.5 the argument beside it was read as an i64 (features.cyml nested_generic_type_arguments_v6617).
   - A parameter's or return's `G<..>` reads its type arguments at the DEFINITION, called or not (GN-11, D6 (a)): `fn
     gm(m: Mp<K, V>, b)` with K / V undeclared, `m: Box<Zork>`, `m: Box<u8>` are refused; a generic's own `fn
     gm<K, V>(m: Mp<K, V>)` and a struct declared below the fn are fine. Still unread (filed then; READ since 6.7.15,
@@ -1711,7 +1821,13 @@ MODULES (included by src/main.cyr and the 7 other per-target forks):
     common/syscall_xlat.cyr  — GENERATED syscall translation table
                                (syscall_xlat_riscv64.cyr, 6.8.1: the names
                                riscv64's report of a raw number gives)
-    backend/x86/*            — x86_64 emit, jump, fixup, decode, float/SIMD
+    common/sha256.cyr        — SHA-256, one copy for the CLI's lock and for
+                               the hashes of a FAE file (6.8.6)
+    backend/x86/*            — x86_64 emit, jump, fixup, decode, float/SIMD,
+                               opnd (6.8.7: an operator's operands, a
+                               load's address, a call's arguments and a
+                               division by a constant, from the bytes just
+                               written)
     backend/aarch64/*        — AArch64 emit, jump, fixup
     backend/riscv64/*        — RV64GC emit, jump, fixup, syscalls (6.8.1),
                                float, vector (6.8.2)
@@ -1719,6 +1835,8 @@ MODULES (included by src/main.cyr and the 7 other per-target forks):
     backend/pe/*             — Windows PE/COFF emission
     backend/cx/*             — cyrius-x bytecode backend
     backend/js/*             — TS/TSX -> JS emitter (`--emit-js`)
+    backend/fae/*            — agnos's own program format: emit (the head and
+                               the parts), dust (the table of fns) (6.8.6)
     backend/common/          — tokens.cyr, env.cyr (every fork),
                                runtime.cyr (every native one; since 6.8.4
                                also where a coroutine's slot lives) and,
@@ -1732,7 +1850,10 @@ MODULES (included by src/main.cyr and the 7 other per-target forks):
                                and riscv64 share), dce_words.cyr (the
                                dead-code pass of a backend whose every
                                instruction is one 4-byte word; since 6.8.4
-                               it moves the live code together too)
+                               it moves the live code together too, and
+                               since 6.8.7 takes the nops of the fns that
+                               stay), operand_words.cyr (6.8.7: what
+                               x86/opnd.cyr does, for the same two)
     frontend/lex/lex.cyr     — tokenizer (lex/attr.cyr: the one list of
                                `#` attribute words, which the lexer and
                                six source-scanning tools include;
@@ -1791,23 +1912,37 @@ COMPILATION FLOW:
        (IT-9); it scanned the whole fn table per site, O(sites × fns),
        on every x86 and aarch64 build. riscv64 has the walk too
        (6.8.1). CYRIUS_DCE=1 takes the dead fns out of x86_64,
-       aarch64 and riscv64 images (the last two since 6.8.4).
-    10. EMITELF: write ELF binary to stdout (or .o, or PE, or Mach-O)
+       aarch64 and riscv64 images (the last two since 6.8.4). On
+       x86 the image is then laid out once more and the whole fixup
+       table patched again (`_fx_relay`, 6.8.6).
+    10. EMITELF: write ELF binary to stdout (or .o, or PE, or Mach-O,
+       or a FAE file for agnos, 6.8.6). After the write the driver
+       says the dead-code note (`_dce_dead_note`, 6.8.6).
 
 CODEGEN MODEL:
-    - Expression evaluation: first nesting uses R12 spill, deeper
-      levels push/pop
+    - Expression evaluation: the parser asks for the left side in the
+      accumulator, a push, the right side, a pop, the operation. The
+      backend reads what was just written, and when the right side is
+      straight code the push and the pop go (6.8.7):
+          before  mov rax,[a]; push rax; mov rax,[b]; pop rcx; add rax,rcx
+          since   mov rax,[a]; add rax,[b]
+      A call, a branch or a nested operator on the right still goes over
+      the stack
     - A scalar f64 / f32 expression keeps its temporaries in xmm0 – xmm5
       (d0 – d7 on aarch64) since 6.7.23; a left operand goes to the
       stack only when the right one calls, branches or nests deeper.
       Operand order is kept and nothing is fused, so no result changes
       a bit. cx is unchanged
-    - rax = result register, rcx = scratch, r12 = first spill register
-    - Prologue: push rbx; push r12; push rbp; mov rbp, rsp
-                (stack params at +32)
-    - Epilogue: leave; pop r12; pop rbx; ret
-    - Variables at fixed addresses in data section
-      (EVLOAD/EVSTORE + fixup)
+    - rax = result register, rcx and rdx = scratch: no operator,
+      division or load leaves anything in them to rely on (6.8.7).
+      r11 can hold the address of `a[i] OP= v` meanwhile
+    - Prologue: push rbp; mov rbp, rsp; sub rsp, N. Hot locals live in
+      rbx and r12 – r15, saved at [rbp-8] on down in a fn that uses them
+    - Epilogue: those restored; leave; ret
+    - A global is one instruction, `mov rax, [rip + d]` (EVLOAD /
+      EVSTORE + a fixup), since 6.8.7; `movabs rcx, G; mov rax, [rcx]`
+      through 6.8.6, and in a `kernel;` image without `--pie` still. On
+      aarch64 an address is `adrp; add`, there three `movz` / `movk`
     - Function calls via rel32 fixup (type 2)
     - String addresses via abs64 fixup (type 1)
 
@@ -1825,7 +1960,7 @@ OPTIMIZATION PIPELINE (CYRIUS_IR=3):
       under IR=3 + DCE=1.
 
 MOST OF THE COMPILER'S MEMORY IS A FIXED brk/mmap MAP (114 regions
-at 6.7.22 – 6.8.5, 113 at 6.7.20 – 6.7.21, 115 at 6.7.14 – 6.7.19 — 121 at 6.7.12 /
+at 6.7.22 – 6.8.7, 113 at 6.7.20 – 6.7.21, 115 at 6.7.14 – 6.7.19 — 121 at 6.7.12 /
 6.7.13, before the six IR bands were retired for an alloc()'d arena —
 `sh tests/gates/memory/heapmap.sh`), BUT THE LARGE TABLES
 GROW. The file map (which file and line a token came from — diagnostics
@@ -1912,7 +2047,11 @@ CURRENT LIMITATIONS (active — work around these):
    print_num for values > 255.
 
 4. INLINE ASM REGISTER STATE: asm blocks operate on the register
-   state at that point. The compiler may have values in rax/rcx.
+   state at that point. The compiler may have values in rax/rcx, and
+   what it leaves there is no contract: since 6.8.7 rax does not hold a
+   call's last argument at a fn's entry, nor rcx an operator's right side
+   or a global's address (field_notes/language/platform_abi.cyml
+   `registers_around_compiled_code_and_code_that_is_copied_v687`).
    Use push/pop to save state if needed. CAUTION: `[rbp-N]`
    offsets depend on param count and local index — count
    carefully and match against PARSE_FN_DEF's (idx+1)*8 formula. For
@@ -2040,11 +2179,13 @@ CURRENT LIMITATIONS (active — work around these):
     by-name code-region refusal, and `src/main.cyr` through cycc_cx
     sits at 92 % of it (its advisory read 90 % before).
 
-14. CYRIUS `/` AND `%` ARE SIGNED: The `/` operator lowers to
-    `idiv`, not `div`. For u64 operations where the top bit is
+14. CYRIUS `/` AND `%` ARE SIGNED: the `/` operator divides as
+    `idiv` does, not `div` (by a constant it is shifts or a multiply
+    since 6.8.7, with the same signed answer). For u64 operations where the top bit is
     meaningful (cryptographic mulmod, hashing, high-entropy
     counters), prefer the stdlib's `u64_mulmod` / `u64_powmod`
     / `u128_divmod` — they handle unsigned semantics internally.
+    ⚠ `x % 8` of a negative x is negative; `x & 7` is not.
     A DIVISION BY ZERO IS NOT PORTABLE: x86_64 and cx stop the program,
     aarch64 and riscv64 go on with `a / 0` = 0 and `a % 0` = a (measured
     6.8.1: exit 136 on x86_64, 7 % 0 is 7 on riscv64). `syntax`,
@@ -2158,9 +2299,39 @@ CURRENT LIMITATIONS (active — work around these):
     the struct or a `*S`. Since 6.8.4 a parameter declared an enum,
     `cstring`, `Vec`, `Result`, `Option` or `Tagged` refuses it too (the
     user's D4 of that release; a program's own struct of such a name is a
-    struct, `cstring` since 6.8.5). ONE IS LEFT: an operator passes the
-    operand's ADDRESS to an untyped second parameter; write `s + t.a`.
-    features `struct_argument_type_checked_v673`.
+    struct, `cstring` since 6.8.5). Since 6.8.6 behind a generic call too
+    (the user's D3 of that release): `return idv<T>(x);` in a fn that
+    returns `i64`, `idp(&u).a = t;`. Since 6.8.7 a parameter `: U` that the
+    call makes an integer refuses it too: `idv<i64>(t)`, `pick(1, t)` (the
+    user's D3 of that release). TWO ARE LEFT: an operator passes the
+    operand's ADDRESS to an untyped second parameter (write `s + t.a`), and
+    `1 + t`, `-t`, `~t` and `!t` take the first word, as the guide has them
+    (a10). features `struct_argument_type_checked_v673`,
+    `what_one_spelling_refuses_every_spelling_refuses_v687` and
+    `generics_monomorphization_v639_v6310`.
+
+29. A POINTER TO ONE STRUCT DOES NOT GO INTO A POINTER TO ANOTHER (as an
+    argument since 6.7.16, stored since 6.8.6, the user's D1), not even
+    where the first field is of that type or the fields are the same. The
+    language has no cast. Write a fn whose parameter has no type, `fn
+    as_num(p): *Num { return p; }`; for an array field of a struct `&x +
+    offsetof(S, f)`. Since 6.8.7 `o = &o2;` COPIES o2 (the user's D4),
+    another struct's address is refused there and in a handle, and the
+    address of an array of structs is a pointer to its struct. STILL TAKEN
+    with no message: `o = if (c) { &o2 } else { &o3 };` stores an address in
+    o's first field (write `var p: *P = if ..; o = p;`), a handle takes a
+    HANDLE of another struct (`h = hz;`), and the address of an array of
+    POINTERS has no type (`**(&pa)` crashes).
+    features `struct_argument_type_checked_v673`,
+    `struct_handle_line_and_struct_values_at_every_size_v6710`;
+    field_notes/language/semantics_runtime.cyml
+    `a_pointer_to_one_struct_is_no_pointer_to_another_v686`.
+
+30. A FUTURE KEPT IN A VARIABLE OF THE OTHER FLOAT TYPE IS LOST. `var g:
+    f64 = half32(1);` with an `async fn half32(..): f32` converts the
+    Future's address as it would the number, and `await g` crashes; an f64's
+    in an `f32` gives 0.0. No message. Keep it in an untyped `var` or an
+    `i64`. features `async_await_futures_v6311`.
 
 GOTCHAS (expected behavior, not bugs):
 
@@ -2208,7 +2379,10 @@ SHARED, unchanged by a port:
                              emitters a backend does not have),
                              syscall_rows.cyr (x86_64 -> Linux generic
                              call numbers), dce_words.cyr (dead code
-                             where every instruction is 4 bytes)
+                             where every instruction is 4 bytes) and
+                             operand_words.cyr (operands in registers,
+                             for the same machines; the questions that a
+                             backend answers for it stand at its top)
 
 WRITTEN PER ARCHITECTURE:
     src/backend/<ARCH>/emit.cyr      — the instructions, and the
@@ -2266,6 +2440,8 @@ THE ORDER THAT WORKED:
 
 KEY MAPPINGS (x86_64 → aarch64 → riscv64):
     EMOVI(imm64)  → MOVZ/MOVK, up to 4    → lui / addi / slli, longer
+    an address    → ADRP + ADD (6.8.7; in a → auipc + addi
+                    `kernel;` image MOVZ, 2 MOVK)
     EPUSHR/EPOPR  → STR/LDR pre/post-index → addi sp + sd / ld (16 B)
     EADDR/ESUBR   → ADD / SUB              → add / sub
     EIMUL/EIDIV   → MUL / SDIV             → mul / div
