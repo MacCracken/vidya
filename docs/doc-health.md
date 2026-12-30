@@ -18,6 +18,15 @@ This is a **ledger**, not a one-time audit. Rewrite-in-place as docs change.
 
 ---
 
+## 2026-12-30 (v3.0.4) — cyrius 6.8.7, and Cyrius beside five languages
+
+| Doc | Change |
+|---|---|
+| `CHANGELOG.md` | 3.0.4 entry. |
+| `BENCHMARKS.md` | 3.0.3 against 3.0.4; the comparison with other languages measured again, with Zig and Go. |
+| `content/cyrius/language/comparisons.cyml`, `language_comparison.html` | The same figures, for the website. |
+| `docs/sources.md`, `docs/architecture/overview.md`, `docs/development/state.md`, `docs/development/roadmap.md` | Pin, sizes, folds. |
+
 ## 2026-12-28 (v3.0.3) — the Cyrius examples, cyrius 6.8.5
 
 | Doc | Change |

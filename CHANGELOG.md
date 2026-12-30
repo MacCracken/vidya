@@ -7,17 +7,65 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.0.4] — 2026-12-30
+
+vidya is on cyrius 6.8.7, its Cyrius examples say what that version does, and Cyrius is
+measured beside five other languages. `build/vidya` is 352 KB, where it was 2.2 MB, and
+loads the library in 25 % less time.
+
 ### Added
 
-- **C, Rust, Blood and Cyrius compared**, in [BENCHMARKS.md](BENCHMARKS.md): the
-  same four programs in each language, and the size, build time, memory and start-up
-  of the 40 topics that have a Blood example. Cyrius 6.8.5 is a ninth of Rust's size
-  (37.1 KB against 341.4) and takes 2.6 to 10 times C's time in a tight loop. The
-  programs are in `tests/languages/`, and `scripts/compare_languages.py` repeats the
-  measurement.
+- **Cyrius compared with C, Rust, Zig, Go and Blood**, in [BENCHMARKS.md](BENCHMARKS.md):
+  the same four programs in each language, and the size, build time, memory and
+  start-up of the 40 topics that have a Blood example. Cyrius 6.8.7 takes 1.4 to 4.1
+  times C's time in a tight loop, where 6.8.5 took 2.6 to 10, and its programs have
+  29.0 KB against Rust's 341.3. The programs are in `tests/languages/`, and
+  `scripts/compare_languages.py` repeats the measurement, with `--before` beside an
+  older checkout.
 - **The chart for the Cyrius website**, kept with the language reference:
   `content/cyrius/language/language_comparison.html`, in the markup of the site's
   size chart, and `comparisons.cyml`, which says what the figures do not show.
+
+### Fixed
+
+- **The pin is cyrius 6.8.7** (was 6.8.5). `languages/pattern_matching` gives a `case`
+  several values, `case 6, 7:`, which is 6.8.6's: with the old pin it did not compile,
+  and CI was red. All 80 Cyrius examples and vidya's own tests pass on 6.8.7.
+- **Two statements in the topics' notes:** a 4 kHz saw at 48 kHz has no audible aliases,
+  for they fall on its own harmonics; a 5 kHz one has, at 3 and 8 kHz (`audio/synthesis`).
+  Taking the most probable next token at every step does not always give the most probable
+  sequence (`ai/inference`).
+
+### Changed — the Cyrius examples
+
+All 80 were read against what cyrius 6.8.6 and 6.8.7 changed. 16 topics needed something:
+
+- **`fundamentals/state_machines`, `compilers/lexing_and_parsing`:** states and operators
+  that share a body are one `case` with a list. Three new checks: a wrong list passed
+  before, and a parser without division did too.
+- **`languages/ownership_and_borrowing`:** a struct that is given an address, `q = &p;`,
+  copies; only a pointer becomes a second name. A new check shows it.
+- **`compilers/code_generation`:** the check of signed division runs a real divide
+  instruction again. The compiler had turned the constant divisor into a multiply.
+- **`compilers/binary_formats`, `intermediate_representations`, `optimization_passes`,
+  `bootstrapping`:** what today's compiler does, and its sizes: values in registers,
+  variables found by their distance from the code, dead code left out by every build.
+- **`systems/kernel_topics`:** a kernel includes a library module as it is. The advice to
+  copy and strip it is gone, for a build leaves out what nothing calls.
+- **`audio/synthesis`:** an integer divide by zero stops the program on x86_64, and gives
+  0 on aarch64 and riscv64.
+- **`fundamentals/performance`, `languages/effect_systems`, `languages/functional_patterns`:**
+  figures measured again on 6.8.7.
+- **`languages/dependent_types`, `languages/macro_systems`,
+  `languages/trait_and_typeclass_systems`:** wrong words in the messages of checks.
+
+### Performance
+
+- `load_all` takes 25 % less time than 3.0.3 (2.26 ms, from 3.02), `toml_sections` 39 %,
+  and nine of the other ten benchmarks 3 to 30 % ([BENCHMARKS.md](BENCHMARKS.md)). vidya's
+  own source is the same: it is the compiler.
+- `build/vidya` is 352,112 B, from 2,235,352, and 409,440 B on aarch64, from 2,726,840.
+  Since cyrius 6.8.6 a build leaves out the code that nothing calls.
 
 ## [3.0.3] — 2026-12-28
 

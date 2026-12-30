@@ -1,8 +1,33 @@
 # Vidya Benchmarks
 
-> **Last run**: 2026-12-28 | **Version**: 3.0.3 | **Platform**: x86_64 Linux | **Cyrius**: 6.8.5
+> **Last run**: 2026-12-30 | **Version**: 3.0.4 | **Platform**: x86_64 Linux | **Cyrius**: 6.8.7
 >
-> Vidya binary: 2,235,352 B static ELF (80 topics, 920 examples in the corpus)
+> Vidya binary: 352,112 B static ELF (80 topics, 920 examples in the corpus)
+
+## 3.0.3 against 3.0.4
+
+3.0.3 at cyrius 6.8.5 and 3.0.4 at 6.8.7, over 3.0.4's content. vidya's own source is
+the same in both, so this is the compiler and its library. Each figure is the median of
+the per-run averages of 11 runs of `tests/vidya.bcyr`; the two binaries took turns on one
+core of a quiet machine.
+
+| Benchmark | 3.0.3 | 3.0.4 | Change |
+|---|---|---|---|
+| `reg_get_miss` | 40 ns | 19 ns | not stable: 19 to 130 ns between runs |
+| `reg_get_hit` | 41 ns | 30 ns | −26.8 % |
+| `field_raw_splice` | 141 ns | 102 ns | −27.7 % |
+| `field_escaped` | 666 ns | 478 ns | −28.2 % |
+| `toml_sections` | 646 ns | 394 ns | **−39.0 %** |
+| `search_text` | 2.98 μs | 2.90 μs | −2.7 % |
+| `search_text_exact` | 6.21 μs | 4.80 μs | −22.7 % |
+| `json_info_response` | 2.25 μs | 1.57 μs | −30.4 % |
+| `load_concept` | 21.6 μs | 16.8 μs | −22.1 % |
+| `json_list_response` | 30.6 μs | 23.0 μs | −24.9 % |
+| `json_search_response` | 103 μs | 98.3 μs | −4.8 % |
+| `load_all` | 3.02 ms | 2.26 ms | **−25.2 %** |
+
+3.0.3's column is faster here than in the table below, on the same machine. Read the
+change, not the absolute numbers.
 
 ## 3.0.2 against 3.0.3
 
@@ -34,57 +59,65 @@ bytes changes nothing, but a program that includes the same modules in another o
 takes 1,488 M cycles with 6.8.5's compiler and library, and 1,505 M with 6.7.24's.
 The order of the modules is the manifest's, so a later pin may well move it back.
 
-## C, Rust, Blood and Cyrius
+## Cyrius beside other languages
 
-Measured 2026-12-28 on an otherwise idle Ryzen AI 9 HX PRO 370, each program on one fast
-core. GCC 16.2 `-O2`, rustc 1.100 `opt-level=3`, Blood 0.0.25, Cyrius 6.8.5 with
-`CYRIUS_DCE=1`. "Before" is 3.0.2's Cyrius code built with 6.7.24, timed in the same
-rounds. The chart of these figures is kept with the Cyrius reference:
-[`language_comparison.html`](content/cyrius/language/language_comparison.html).
+Measured 2026-12-30 on an otherwise idle Ryzen AI 9 HX PRO 370, each program on one fast
+core. GCC 16.2 `-O2`, rustc 1.100 `opt-level=3`, Zig 0.17.1 `-OReleaseFast -mcpu=baseline`,
+Go 1.27.5, Blood 0.0.25, Cyrius 6.8.7, which leaves dead code out by itself. "Before" is
+Cyrius 6.8.5 with `CYRIUS_DCE=1`, timed in the same rounds: the same four programs in the
+first table, 3.0.3's examples in the second. The chart of these figures is kept with the
+Cyrius reference: [`language_comparison.html`](content/cyrius/language/language_comparison.html).
 
 **The same program in each language**, median of 11 alternating rounds
-(`tests/languages/`):
+(`tests/languages/`; a second run gave each figure again within 3 %):
 
-| Program | C | Rust | Blood | Cyrius | Before |
-|---|--:|--:|--:|--:|--:|
-| Prime sieve to 20 million | 31.1 ms | 32.1 ms | 30.4 ms | 81.6 ms | 91.9 ms |
-| Collatz below 1 million | 71.9 ms | 82.3 ms | 132.1 ms | 463.5 ms | 452.8 ms |
-| Recursive Fibonacci of 38 | 28.6 ms | 64.0 ms | 112.0 ms | 121.4 ms | not measured |
-| 400 × 400 `f64` matrix product | 9.3 ms | 9.3 ms | 6.4 ms | 90.8 ms | not measured |
+| Program | C | Rust | Zig | Go | Blood | Cyrius | Before |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| Prime sieve to 20 million | 31.1 ms | 32.1 ms | 31.2 ms | 36.9 ms | 29.0 ms | 44.3 ms | 81.5 ms |
+| Collatz below 1 million | 72.0 ms | 82.3 ms | 81.9 ms | 137.1 ms | 131.8 ms | 157.7 ms | 463.4 ms |
+| Recursive Fibonacci of 38 | 28.5 ms | 64.1 ms | 65.9 ms | 115.0 ms | 111.6 ms | 113.5 ms | 120.7 ms |
+| 400 × 400 `f64` matrix product | 9.3 ms | 8.9 ms | 14.1 ms | 15.6 ms | 6.0 ms | 38.1 ms | 90.2 ms |
 
 **The 40 topics that have a Blood example**, median per program:
 
-| | C | Rust | Blood | Cyrius | Before |
-|---|--:|--:|--:|--:|--:|
-| Program size, stripped | 14.2 KB | 341.4 KB | 246.3 KB | 37.1 KB | 32.9 KB |
-| Build time | 0.05 s | 0.13 s | 0.98 s | 0.46 s | 0.49 s |
-| Peak memory | 2.0 MB | 1.9 MB | 1.9 MB | ≤ 0.6 MB | ≤ 0.6 MB |
-| Start to finish | 0.22 ms | 0.28 ms | 0.25 ms | ≤ 0.1 ms | ≤ 0.1 ms |
+| | C | Rust | Zig | Go | Blood | Cyrius | Before |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| Program size, stripped | 14.2 KB | 341.3 KB | 485.3 KB | 1,508.0 KB | 246.3 KB | 29.0 KB | 37.1 KB |
+| Build time | 0.05 s | 0.11 s | 6.79 s | 0.10 s | 0.74 s | 0.36 s | 0.44 s |
+| Peak memory | 2.1 MB | 2.0 MB | ≤ 0.6 MB | 5.6 MB | 1.9 MB | ≤ 0.6 MB | ≤ 0.6 MB |
+| Start to finish | 0.16 ms | 0.22 ms | ≤ 0.1 ms | 0.29 ms | 0.20 ms | ≤ 0.1 ms | ≤ 0.1 ms |
 
-- **The rewrite of 3.0.3 is about how the code reads, not its speed.** The sieve is 11 %
-  faster (1,342 M instructions, from 1,555 M with either compiler); Collatz is 2 % slower.
-- **Cyrius takes 2.6 to 10 times as long as C in these loops.** Part of Collatz is one
-  instruction: `x / 2` and `x % 2` compile to an `idiv`. Written as shifts, the program
-  takes 164.9 ms. `CYRIUS_IR=3` moves the sieve and Collatz by about 3 %
-  and leaves the instruction counts of the other two as they are. Filed at cyrius:
-  `2026-12-28-ir3-is-correct-but-leaves-the-hot-loops-as-they-are.md`.
-- **The Cyrius programs grew by the toolchain, not the rewrite.** The old examples built
-  with 6.8.5 have a median of 36.8 KB.
-- **Blood compiles for CPUs with AVX2 unless told otherwise,** C and Rust for any x86-64.
-  Built for the same CPUs, they use about as many cycles as Blood on the matrix product.
+- **Cyrius takes 1.4 to 4.1 times as long as C in these loops.** With 6.8.5 it was 2.6 to 10
+  times. Collatz is 2.9 times as fast as it was (`x / 2` and `x % 2` are shifts by
+  themselves now), the matrix product 2.4, the sieve 1.8 and Fibonacci 1.06 times. No
+  switch and no change to a program: values stay in registers, where they went over the stack.
+- **Rust, Zig and Blood share one optimizer, LLVM's.** Go has a compiler of its own, as Cyrius
+  has. Those two are level on Fibonacci; Cyrius takes 15 % longer on Collatz, 20 % on the
+  sieve, and 2.4 times as long on the matrix product.
+- **C's lead on the matrix product is partly vector code,** which Cyrius does not write for a
+  loop by itself: without it (`-fno-tree-vectorize`) GCC's program takes 1.7 times as long.
+  The rest is work that a loop repeats and need not:
+  cyrius's `2026-12-28-ir3-is-correct-but-leaves-the-hot-loops-as-they-are.md`.
+- **Blood compiles for CPUs with AVX2 unless told otherwise,** the others here for any
+  x86-64. Zig would compile for the machine it runs on; `-mcpu=baseline` stops that.
 - **Blood checks arithmetic for overflow in optimized builds,** which costs it time on
-  Collatz. Rust and Blood check array bounds here; C and Cyrius, on plain pointers, do not.
-- Cyrius's memory and start-up are at the limit of what the launcher can see. Blood's
-  builds start with only its standard library cached.
-- An earlier card, made at 3.0.2 and never recorded here, had every language 1.4 to 1.7
-  times slower: the machine was. Compare columns, not dates.
+  Collatz. Rust, Go and Blood check array bounds here; C, Zig's fast build and Cyrius, on
+  plain pointers, do not.
+- Zig's build time is that of an optimized build on one core; a debug build takes about 0.7 s.
+- C's program size does not include its libc. Zig, Go and Cyrius carry all that they need.
+- Memory and start-up of the smallest programs are at the limit of what the launcher can
+  see. Zig, Go and Blood start their builds with only their standard library cached.
+- Compare columns, not dates: an earlier card, made at 3.0.2 and never recorded here, had
+  every language 1.4 to 1.7 times slower, for the machine was.
 
-Repeat it on a quiet machine with `blood` on `PATH`:
+Repeat it on a quiet machine with `blood`, `zig` and `go` on `PATH`:
 
 ```bash
 scripts/compare_languages.py speed     # the first table
 scripts/compare_languages.py topics    # the second
 ```
+
+`--before <another checkout of vidya>` adds the last column.
 
 ## 3.0.1 against 3.0.2
 

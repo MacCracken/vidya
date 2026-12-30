@@ -59,7 +59,7 @@ src/
                        # main.cyr and by both test entry points.
 
 lib/                   # Vendored Cyrius stdlib snapshot (85 entries at
-                       # cyrius 6.8.5). Rehydrate with `cyrius lib sync` then
+                       # cyrius 6.8.7). Rehydrate with `cyrius lib sync` then
                        # `cyrius deps`. Sandhi and sakshi are the
                        # load-bearing service-layer modules:
 ├── sandhi.cyr         # HTTP/TLS/discovery service stdlib
@@ -79,7 +79,7 @@ tests/
 │                      # memory across requests and reloads, hot reload
 ├── vidya.bcyr         # 12 benchmarks — load_concept, load_all,
 │                      # reg_get, search, JSON builders, field escape
-├── languages/         # four programs in C, Rust, Blood and Cyrius, for
+├── languages/         # four programs in six languages, for
 │                      # scripts/compare_languages.py (BENCHMARKS.md)
 └── fixtures/          # json_golden + json_hostile concepts backing
                        # the JSON goldens. They sit outside content/

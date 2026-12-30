@@ -4,7 +4,7 @@
 > The current version, pins, sizes and gate counts are in [state.md](state.md).
 > Process, toolchains and gates are in [CLAUDE.md](../../CLAUDE.md).
 >
-> **Last updated**: 2026-12-28, for 3.0.3 (cyrius 6.8.5, vyakarana 2.10.2).
+> **Last updated**: 2026-12-30, for 3.0.4 (cyrius 6.8.7, vyakarana 2.10.2).
 
 ## Sequence
 
