@@ -1,6 +1,9 @@
 # Cyrius — Core Reference
 # Overview, syntax, compiler architecture, dev loop, current limitations,
 # porting guide, stdlib catalog.
+# At v6.8.8 (read and run on the merged tree, 2027-01-01): the overview's 6.8.8 paragraph, the module count (145), OPTIONAL
+# COMPILER MODES (the optimized build in the place of the IR pipeline, which is gone); compiler_architecture (fn_nodes.cyr,
+# fn_read.cyr, fn_write.cyr, compact.cyr, wipe.cyr; what goes over the stack; 115 regions); known_limitations 4, 21 and 29.
 # At v6.8.7 (read and run on the merged tree, 2026-12-30): the overview's 6.8.7 paragraph, the module count (141),
 # OPTIMIZATIONS LANDED (operands, divisions by a constant, `CYRIUS_DCE=1`'s no-ops); syntax's functions (a fn without a
 # `return` — D2); compiler_architecture (backend/x86/opnd.cyr, backend/common/operand_words.cyr, CODEGEN MODEL, which
@@ -199,7 +202,7 @@ THE COMPILER BINARY:
 - Cross-compiles to aarch64 via `src/main_aarch64.cyr`.
 - Compiles for riscv64 Linux (RV64GC, the user's D1 of 6.8.1): `cyrius
   build --riscv64` from x86_64 Linux since 6.8.2, whose x86_64 Linux
-  release has `cycc_riscv64` (2,534,632 B at 6.8.7). Floats, vectors, `u128` and
+  release has `cycc_riscv64` (2,494,992 B at 6.8.8). Floats, vectors, `u128` and
   struct results compile there since 6.8.2, with x86_64's bits; 6.8.1
   refused each by name. `src/main_riscv64.cyr` is one driver for both
   hosts: the image x86_64 builds, the one that image builds under qemu
@@ -211,22 +214,23 @@ THE COMPILER BINARY:
 - Windows PE32+ self-hosts natively byte-identical (`cycc_win.exe`
   on Windows 11 produces output matching Linux cross-build
   byte-for-byte).
-- 141 compiler modules at 6.8.7 (frontend/lex/ (7) +
+- 145 compiler modules at 6.8.8 (frontend/lex/ (7) +
   frontend/lex/pp/ (11: the preprocessor) + frontend/parse/ (15: parse,
   state, prog, stmt, ctrl, switch, assign, match_enum, ..) +
-  frontend/parse/{decl,expr,fn,types}/ (17 / 14 / 20 / 13 — decl/
+  frontend/parse/{decl,expr,fn,types}/ (17 / 14 / 21 / 13 — decl/
   gained const_{flit,float,fold,lit}.cyr, fn/ stub_check.cyr and
   stub_copy.cyr; at 6.8.5 expr/ nomem.cyr, fn/ held.cyr and naked.cyr,
-  types/ own_cstring.cyr),
+  types/ own_cstring.cyr; at 6.8.8 fn/ wipe.cyr),
   frontend/ts/{lex,parse,driver,driver_args,driver_flags,driver_input},
-  backend/{x86,aarch64,riscv64,macho,pe,cx,js,fae,common} (7 / 3 / 6 /
+  backend/{x86,aarch64,riscv64,macho,pe,cx,js,fae,common} (10 / 3 / 6 /
   3 / 1 / 1 / 1 / 2 / 8; riscv64 gained float.cyr and vector.cyr at
   6.8.2, fae/ came at 6.8.6, x86/opnd.cyr and
-  common/operand_words.cyr at 6.8.7),
-  common/{heap_regions,util,ir,sha256,syscall_xlat,
+  common/operand_words.cyr at 6.8.7, x86/fn_read.cyr, fn_write.cyr and
+  compact.cyr at 6.8.8),
+  common/{heap_regions,util,fn_nodes,sha256,syscall_xlat,
   syscall_xlat_riscv64}) + 8 per-target main
   forks (derive: `find src -name '*.cyr' | grep -v /main | grep -v
-  version_str | wc -l`; 139 at 6.8.6; 136 at 6.8.5; 132 at 6.8.2 – 6.8.4; 130 at 6.8.1; 115 and 7 at 6.7.23 – 6.8.0;
+  version_str | wc -l`; 141 at 6.8.7; 139 at 6.8.6; 136 at 6.8.5; 132 at 6.8.2 – 6.8.4; 130 at 6.8.1; 115 and 7 at 6.7.23 – 6.8.0;
   107 at 6.7.22;
   105 at 6.7.21; 100 at 6.7.18 – 6.7.19 — 6.7.18 moved the frontend into
   src/frontend/lex/ and src/frontend/parse/ and split lex_pp.cyr,
@@ -240,6 +244,43 @@ THE COMPILER BINARY:
   compiler, PL-13, 6.7.15's D38); 31 at 6.7.10 — 6.7.11 added the
   pure `frontend/lex_attr.cyr` the lexer and six tools include — and
   28 at 6.6.19).
+- As of 6.8.8 (opened 2026-12-30 — an optimized build for the asking, and a
+  value is held to its type in every place; E1 – E8 the user's decisions,
+  the b-numbers agent defaults). `cyrius build --release` makes an
+  optimized build on x86_64 Linux, Intel macOS and agnos (E5): the
+  compiler writes each fn a second time, as a whole, with its values in
+  registers. Without the switch you get the plain build; `cycc` for those
+  three is shipped as an optimized one. WHAT CHANGES A PROGRAM, look at the first
+  two. `f(x)?` on an `Option` goes on with the `Some` and returns the
+  `None` (E8); it did the opposite. And a program built for x86_64 with
+  6.8.0 to 6.8.7 could pass a wrong struct by value inside an `#inline`
+  call, with no message: what it computed is worth another look. Refused
+  now: a handle of another struct, `h = hz;` (E2), a `Str` among them; a
+  string literal (b8) or a `: cstring` (b16) stored in a `Str`; `?` between
+  an `Option` and another enum (b14), on an `Either`, and on a call through
+  a variable in a program that has either (b5); an operator's operand that
+  its fn's call refuses (b33); the name of an array of `*S` for a pointer
+  to another struct (b31); in a closure `x - s` with a `Str` that a call
+  made (b51); `CYRIUS_IR` (E6, the passes are gone) and a line `#release`
+  out of its place. Another answer now: `o = if (c) { &o2 } else { &o3 };`
+  copies the struct (E1); `t = &u;` and `*p = &u;` copy a `Str`'s header;
+  `*pa` and `*(&pa)` of an array of pointers have their type; `println`
+  prints every value that the compiler knows is a number, a field declared
+  `i64` that holds a text among them (b50); `k = 0;` takes a key out of
+  memory (E7). A name is looked up on agnos (against a fake kernel; no
+  agnos was booted), and a TLS connection says why it failed and can be
+  tried again with an announced TLS 1.2. THE PLAIN BUILD is faster too: a
+  call's arguments and an operator's right side stay in registers on
+  aarch64 and riscv64, and a store on x86_64 takes half the instructions.
+  Around `asm` and in trap handlers that shows (known_limitations 4).
+  Refolded on pin 6.8.7: vani 1.3.6, bayan 1.11.11, sigil 3.16.4, mabda
+  4.5.8 and ⚠ niyama 1.3.0, whose answers change on purpose; the other
+  seven as at 6.8.7. 118 lib/*.cyr and 11 in lib/unicode/. No ledger id
+  (the next stays 0065). `cycc` 1,975,256 B, an optimized build of itself
+  (2,790,360 built plain; 2,705,496 at 6.8.7); 1,060 .tcyr (699 in
+  crossos/); 816 shell gate scripts (810); 951 library mutants (893);
+  api-surface 7,051 (7,034); self_compile <<FIG: the recorded run's>> ms
+  (294). CHANGELOG [6.8.8] and ecosystem-migration § 6.8.8.
 - As of 6.8.7 (2026-12-30 — compiled programs take fewer instructions on
   every processor, a fn that ends without a `return` gives 0, and what one
   spelling refuses every spelling refuses; D1 – D4 the user's decisions,
@@ -718,32 +759,21 @@ OPTIONAL COMPILER MODES:
   float class off). Since 6.8.2 the aarch64 class holds 16-byte vectors
   too, and each half of a 32-byte one, in v16 – v31 (a12), and a vector
   operation on locals is one NEON instruction. riscv64 has neither
-  class (6.8.1, a9): every local is in its slot. `CYRIUS_IR=1` builds the
-  default bytes. tooling
-  `compiler_env_vars` § REGALLOC PEEPHOLE.
-- IR pipeline: CYRIUS_IR=1 records IR + emits x86; CYRIUS_IR=3
-  also runs the optimization passes (LASE + const-fold + bitmap
-  liveness DCE + DSE + fixed-point driver). Since 6.7.14 (IN-1) the
-  IR is one `alloc()`'d arena taken when CYRIUS_IR switches
-  recording on (a default build never takes it), growing 2x from
-  262,144 nodes / 32,768 blocks; the only limits are runaway
-  ceilings (`error: IR node table exceeds 64M nodes`, `error: IR
-  block table exceeds 16M blocks`; `error: cannot allocate the IR
-  arena (CYRIUS_IR)`). `IR node buffer full` / `IR block table
-  full` are gone — an IR build of anything the default build
-  accepts succeeds. IR=3 is still opt-in (no default build runs its
-  passes), but since 6.7.15 the whole .tcyr corpus passes under it:
-  IT-1 fixed its last failure (`derive_enum_inside_ifdef.tcyr` — a
-  const fold over a dead-store-eliminated node left that node's
-  pending NOP-fill to land inside the new `mov eax, imm32`, and the
-  compaction spliced the next instruction into the immediate: a
-  fault; the fold now consumes every node inside its span), and IT-2's
-  `ir3_dce_corpus.sh` runs every .tcyr under `CYRIUS_IR=3
-  CYRIUS_DCE=1` TOGETHER — the pair is the only mode that acts on a
-  position the IR=3 compaction made stale — with an expected-failure
-  list that is EMPTY and may only shrink. The f64 field store through
-  a pointer was closed in 6.7.14 (ST-1: a float literal's `movabs`
-  recorded no IR node).
+  class (6.8.1, a9): every local is in its slot. A local that a wipe
+  clears stays in its slot on x86_64 (6.8.8, the user's E7). tooling
+  `compiler_env_vars` § REGALLOC PEEPHOLE. In an optimized build this
+  class is not what decides: the whole fn is given its registers again.
+- Optimized build (6.8.8, the user's E5): `--release` on `cyrius
+  build`, `CYRIUS_RELEASE=1` for every compile, `release = true` under
+  `[build]`, or a line `#release` in the entry file. At the end of each
+  fn x86/fn_read.cyr reads its bytes back as nodes,
+  common/fn_nodes.cyr gives the values registers, and x86/fn_write.cyr
+  writes the fn again over the old code. x86_64 Linux, Intel macOS and
+  agnos; every other target takes the switch and builds plainly.
+  src/main.cyr has the line `#release`, so cycc is such a build itself,
+  from the seed on. features `optimized_build_release_v688`. The passes
+  of `CYRIUS_IR=1` to `3` that stood here through 6.8.7 are gone: any
+  value but `0` and empty stops the compiler (E6).
 - Profiling: CYRIUS_PROF=1 (clock_gettime wall-clock; cross-platform
   via __got on Mach-O / kernel32 on PE). Since 6.8.2 each phase has the
   name of its work and three decimals, in the order they run: `prof:
@@ -1028,9 +1058,10 @@ LANGUAGE FEATURES SHIPPED (not exhaustive):
   `string_literals_joined_by_plus_v6719`.
 
 OPTIMIZATIONS LANDED:
-- Constant folding (parse-time + IR-level).
+- Constant folding (at parse time; since 6.8.8 an operator between two
+  constants of 32 bits too on x86_64, `0 - 5`, `-10 / 3`, `~7`).
 - Tail-call optimization.
-- DCE (bitmap O(T+N) for unreachable fns; bitmap-liveness in IR). Its
+- DCE (bitmap O(T+N) for unreachable fns). Its
   FIXUP seed pass asks "is this call site inside a fn?" by binary
   search over the merged fn ranges since 6.7.15 (IT-9) — a scan of
   the whole fn table per call site before, paid by EVERY build, since
@@ -1053,7 +1084,10 @@ OPTIMIZATIONS LANDED:
   call's last arguments are made where they are passed. `/` and `%` by a constant hold no divide
   instruction: a power of two everywhere, any other constant below 2^31
   on x86_64. On aarch64 and riscv64 `CYRIUS_DCE=1` takes the `nop`s of
-  the fns that stay, but for those of a fn with an `asm` block.
+  the fns that stay, but for those of a fn with an `asm` block. Since
+  6.8.8 every argument of a call is made in its register on aarch64 and
+  riscv64, a right side of any number of steps stays off the stack on all
+  three, and a store on x86_64 has its address's sum as its own.
 - Dead-store elimination.
 - Return-by-value small structs (ret2/rethi).
 
@@ -1817,7 +1851,10 @@ category = "cyrius"
 ---
 MODULES (included by src/main.cyr and the 7 other per-target forks):
     common/util.cyr          — state accessors, helpers, caps
-    common/ir.cyr            — IR opcode definitions and walker
+    common/fn_nodes.cyr      — a fn as nodes over values: how long each
+                               lives, and which register it gets (6.8.8,
+                               the optimized build; common/ir.cyr, the
+                               passes of CYRIUS_IR, went with it)
     common/syscall_xlat.cyr  — GENERATED syscall translation table
                                (syscall_xlat_riscv64.cyr, 6.8.1: the names
                                riscv64's report of a raw number gives)
@@ -1827,7 +1864,9 @@ MODULES (included by src/main.cyr and the 7 other per-target forks):
                                opnd (6.8.7: an operator's operands, a
                                load's address, a call's arguments and a
                                division by a constant, from the bytes just
-                               written)
+                               written), fn_read and fn_write (6.8.8: a
+                               whole fn into nodes and out of them again),
+                               compact (the compaction of CYRIUS_DCE=1)
     backend/aarch64/*        — AArch64 emit, jump, fixup
     backend/riscv64/*        — RV64GC emit, jump, fixup, syscalls (6.8.1),
                                float, vector (6.8.2)
@@ -1880,7 +1919,9 @@ MODULES (included by src/main.cyr and the 7 other per-target forks):
                                a `#naked` body may not hold,
                                types/own_cstring.cyr, what `cstring` is in
                                a file, expr/nomem.cyr, the stop of a closure
-                               or a Future without memory). 6.7.18 split parse.cyr,
+                               or a Future without memory; 6.8.8:
+                               fn/wipe.cyr, which assignment wipes a key).
+                               6.7.18 split parse.cyr,
                                parse_{decl,expr,fn,types}.cyr and
                                lex_pp.cyr along their seams, each piece
                                moved unchanged, every fork byte-identical
@@ -1926,15 +1967,18 @@ CODEGEN MODEL:
       straight code the push and the pop go (6.8.7):
           before  mov rax,[a]; push rax; mov rax,[b]; pop rcx; add rax,rcx
           since   mov rax,[a]; add rax,[b]
-      A call, a branch or a nested operator on the right still goes over
-      the stack
+      A nested operator on the right stays in registers too since 6.8.8,
+      as deep as there are spare ones: rcx and rdx beside rax on x86_64,
+      x10 to x15 on aarch64, t3 to t6 and a6 on riscv64. A call and a
+      branch still go over the stack
     - A scalar f64 / f32 expression keeps its temporaries in xmm0 – xmm5
       (d0 – d7 on aarch64) since 6.7.23; a left operand goes to the
       stack only when the right one calls, branches or nests deeper.
       Operand order is kept and nothing is fused, so no result changes
       a bit. cx is unchanged
     - rax = result register, rcx and rdx = scratch: no operator,
-      division or load leaves anything in them to rely on (6.8.7).
+      division or load leaves anything in them to rely on (6.8.7), no
+      store and no product (6.8.8).
       r11 can hold the address of `a[i] OP= v` meanwhile
     - Prologue: push rbp; mov rbp, rsp; sub rsp, N. Hot locals live in
       rbx and r12 – r15, saved at [rbp-8] on down in a fn that uses them
@@ -1946,21 +1990,26 @@ CODEGEN MODEL:
     - Function calls via rel32 fixup (type 2)
     - String addresses via abs64 fixup (type 1)
 
-OPTIMIZATION PIPELINE (CYRIUS_IR=3):
-    - apply_lase (load-after-store elimination)
-    - ir_const_fold (constant folding at IR level)
-    - ir_dce (dead-code elimination via bitmap liveness)
-    - DSE (dead-store elimination)
-    - Fixed-point driver (re-runs passes until no further changes)
-    - A pass that rewrites a byte span owns every IR node inside it:
-      since 6.7.15 (IT-1) a constant fold turns the dead-store-
-      eliminated nodes in its span to IR_NOP, so no pending NOP-fill
-      lands in its new immediate. x86_64 only (the forks include ir.cyr
-      but never run the fold); `ir3_dce_corpus.sh` runs the corpus
-      under IR=3 + DCE=1.
+OPTIMIZED BUILD (`--release`, 6.8.8; x86_64 Linux, Intel macOS, agnos):
+    - The hook `_fz_hook` (x86/fixup.cyr) runs at the end of each fn.
+      fn_read decodes the bytes into nodes over virtual registers, in
+      blocks with the jumps between them. What it does not know ends the
+      pass for that fn, with a reason (`CYRIUS_FZ=2` prints it), and the
+      fn keeps its code: nothing is guessed.
+    - Facts that no byte says are NOTES of the emitters: how a call's
+      arguments were shuffled, a `#naked` callee, a `secret var`, a
+      slice's index in r8, a call that never comes back.
+    - fn_nodes finds out how long each value lives and gives it a register
+      or a place in the frame. No load and no store of memory is merged or
+      dropped, and none goes past another one or a call.
+    - fn_write writes the fn: loads as operands, sums as one `lea`, a
+      loop's test at its end, no frame where none is needed, floats and
+      16-byte vectors in xmm6 to xmm15.
+    - On every other target `_fz_hook` is a stand-in that answers 0
+      (backend/common/foreign_shims.cyr).
 
-MOST OF THE COMPILER'S MEMORY IS A FIXED brk/mmap MAP (114 regions
-at 6.7.22 – 6.8.7, 113 at 6.7.20 – 6.7.21, 115 at 6.7.14 – 6.7.19 — 121 at 6.7.12 /
+MOST OF THE COMPILER'S MEMORY IS A FIXED brk/mmap MAP (115 regions
+at 6.8.8, 114 at 6.7.22 – 6.8.7, 113 at 6.7.20 – 6.7.21, 115 at 6.7.14 – 6.7.19 — 121 at 6.7.12 /
 6.7.13, before the six IR bands were retired for an alloc()'d arena —
 `sh tests/gates/memory/heapmap.sh`), BUT THE LARGE TABLES
 GROW. The file map (which file and line a token came from — diagnostics
@@ -1977,8 +2026,7 @@ was a fixed 512 KiB heap region; since 6.7.14 a cx conditional
 reaches the whole region — every patchable `jz` / `jnz` is the
 inverted short branch over a 24-bit `jmp`, LIB-1); the output image
 is a lazily-mapped off-heap 1 GiB alloc; fn side tables, the
-string-intern index and (since 6.7.14) the IR arena are alloc'd on
-first use, and the DCE registries grow past their first 4,096
+string-intern index are alloc'd on first use, and the DCE registries grow past their first 4,096
 records; since 6.7.15 the include-once table (still `S + 0x1C0000`,
 its band unchanged) holds POINTERS to alloc()'d whole spellings
 (IT-5 — its 128-byte entries kept 127 bytes, so a longer spelling
@@ -2050,7 +2098,9 @@ CURRENT LIMITATIONS (active — work around these):
    state at that point. The compiler may have values in rax/rcx, and
    what it leaves there is no contract: since 6.8.7 rax does not hold a
    call's last argument at a fn's entry, nor rcx an operator's right side
-   or a global's address (field_notes/language/platform_abi.cyml
+   or a global's address, and since 6.8.8 rcx and rdx hold nothing behind
+   a store or a product, nor rax the value that a store took, when it is a
+   constant or a float's sum (field_notes/language/platform_abi.cyml
    `registers_around_compiled_code_and_code_that_is_copied_v687`).
    Use push/pop to save state if needed. CAUTION: `[rbp-N]`
    offsets depend on param count and local index — count
@@ -2223,7 +2273,9 @@ CURRENT LIMITATIONS (active — work around these):
     garbage — a silent empty/0 result, never an error. Annotate
     `: Str` on the param, or wrap the call site in `str_from(...)`.
     Shipped undetected for ~a year across 11 `lib/fs.cyr` fns
-    (fixed v6.4.72). See field_notes/language/semantics_runtime.cyml
+    (fixed v6.4.72). Anywhere but as an argument a literal is REFUSED
+    where a `Str` is wanted since 6.8.8 (b8): `var s: Str = "abcd";`
+    compiled, and `str_len(s)` was garbage. Write `str_from("abcd")`. See field_notes/language/semantics_runtime.cyml
     `string_literal_to_str_coercion_is_annotation_only`.
 
 22. ~~A `: stack` PAIR METHOD INHERITED FROM A TRAIT'S DEFAULT BODY
@@ -2317,11 +2369,11 @@ CURRENT LIMITATIONS (active — work around these):
     as_num(p): *Num { return p; }`; for an array field of a struct `&x +
     offsetof(S, f)`. Since 6.8.7 `o = &o2;` COPIES o2 (the user's D4),
     another struct's address is refused there and in a handle, and the
-    address of an array of structs is a pointer to its struct. STILL TAKEN
-    with no message: `o = if (c) { &o2 } else { &o3 };` stores an address in
-    o's first field (write `var p: *P = if ..; o = p;`), a handle takes a
-    HANDLE of another struct (`h = hz;`), and the address of an array of
-    POINTERS has no type (`**(&pa)` crashes).
+    address of an array of structs is a pointer to its struct. Since 6.8.8
+    a handle takes no HANDLE of another struct (`h = hz;`, the user's E2),
+    `o = if (c) { &o2 } else { &o3 };` copies the struct (E1), and the
+    address and the name of an array of POINTERS have their type: `**(&pa)`
+    and `*pa` of a `*P[2]` are the struct.
     features `struct_argument_type_checked_v673`,
     `struct_handle_line_and_struct_values_at_every_size_v6710`;
     field_notes/language/semantics_runtime.cyml
@@ -2487,14 +2539,14 @@ hashmap.cyr     — map_new (cstr keys) + map_new_str (Str keys, content-hashed)
 fs.cyr          — Filesystem: is_dir, dir_list, dir_walk, find_files, sys_mkdir, sys_unlink, sys_chmod. Since 6.7.22 a walk reads each entry's type from the listing on every target (a filesystem call only where the type is not recorded), and a directory it cannot open (a path over PATH_MAX, a parent readable but not searchable) is reported unlistable, not listed as a file (stdlib_modules `dir_list_contract_v6711`)
 process.cyr     — Subprocess: run, run_capture, spawn, exec_vec, exec_env, exec_capture. Every exec-family child starts with SIGPIPE / SIGXFSZ at SIG_DFL and an EMPTY signal mask (Linux since 6.7.9, macOS since 6.7.12 — sys_sigprocmask works there now). Since 6.7.15 (LF-6) a capture or env verb started with fd 0, 1 or 2 CLOSED still gets the child's real output, and the exec'd child starts with stdout and stderr open: a redirect never closes the std fd it just made (`dup2(fd, fd)` is a no-op, so the close that followed undid the redirect — `run_capture` read 0 bytes with fds 0 and 1 closed). lib/regression.cyr's redirecting verbs and lib/pam.cyr's helper are the same, and in regression's caller-file verbs the child lifts the parent-opened output fd above 2 before any redirect (LF-9). Since 6.7.16 (TL-11r) an `exec_cmd` child gets the caller's WHOLE environment, built from `env_block` — on macOS it got none (so the compiled cyriusly's install / update / setup / cmdtools children ran with no HOME or CYRIUS_HOME), on Linux it was cut at 65,535 bytes; process.cyr includes io.cyr on Linux and macOS, so a program's own fn of one of io.cyr's names warns `duplicate fn … first defined in lib/io.cyr` On Windows since 6.7.19 each argv element is ONE argument to the child, quoted by CommandLineToArgvW's rules (a12; a pre-quoted element arrives WITH its quotes), and the command line and environment block carry well-formed UTF-8 byte for byte (a12, a13) — see stdlib_modules `file_locking` § WINDOWS CHILDREN (the receiving side, how a cyrius program's own command line is split, is the overview's CommandLineToArgvW note). `exec_feed(args, data, n, err_buf, err_cap, err_len_out, status_out)` (6.7.22) writes `data[0..n)` to the child's stdin, drops its stdout and keeps its stderr; it answers the bytes the child took, -1 when nothing ran (always on cx), and is the one exec verb that looks a bare `args[0]` up on PATH. Since 6.8.1 a command under a time limit is ended on Linux with everything still in its process group, as on macOS, and the list of what to end is no heap block, so a kill after `alloc_reset()` writes over nothing of the program's (stdlib_modules `command_time_limits_and_what_a_kill_ends_v681`)
 syscalls.cyr    — Per-arch dispatch (x86_64_linux, aarch64_linux, riscv64_linux since 6.8.1, macos, windows, x86_64_agnos). `sys_dup2(fd, fd)` on aarch64 Linux answers fd (open) or -9 (not) as dup2 does since 6.7.15 (LF-1; it answered -22 — x86's 33 routes to dup3, which refuses a self-dup; a raw `syscall(33, fd, fd)` still does, so call the wrapper). Windows `sys_dup2` fails closed: -38 on every call (LF-5, the user's wave-2 decision; it answered newfd and redirected nothing). On macOS since 6.7.16 `sys_prctl` / `sys_gettid` / `sys_sched_kicks` decline with -78, Darwin's ENOSYS, as the other 48 macOS declines do (D76, PP-5 — they answered -38, Darwin's ENOTSOCK), and `sys_mknodat` makes a FIFO (PL-7; it declined -78). `auxv_get(tag)` (6.7.21, a28): the kernel's auxv value for `tag` (AT_PAGESZ 6, AT_HWCAP 16, AT_SECURE 23, AT_HWCAP2 26, …), read off the initial stack through `_args_sp0` on Linux; 0 for a missing tag, an unreadable vector, and every tag on macOS / Windows / agnos. Since 6.7.22: `sys_clock_monotonic_ns()` on every target (a deadline needs no chrono.cyr); `sys_clock_gettime(clk, ts)` on Linux, macOS and cx, with Linux's clock ids on both Macs (-22 for an id with no Darwin clock); `sys_symlinkat`, `sys_readlinkat`, `sys_getcwd` (the length WITH the NUL, -34 when it does not fit) and `sys_fchmodat2` (-78 on macOS) — Windows and cx answer -38 for the four, agnos for all but `sys_getcwd`, whose length leaves the NUL out there. Since 6.8.1 every `sys_*` wrapper Linux and macOS have is defined on Windows (46 were missing): `sys_clock_gettime` is real there, the others answer -38 and write nothing, and `sys_readlink` alone stays undefined; a program's own fn of one of those names now warns as a duplicate (stdlib_modules `every_sys_wrapper_on_windows_v681`). On riscv64 every name is x86_64's and a `SYS_*` is 1000 + the kernel's number (features `riscv64_target_v681`, stdlib_modules `riscv64_linux_peer_v681`). Since 6.8.3 `sys_clock_monotonic_ns()` is 0 where the clock cannot be read (platform_abi `a_clock_that_reads_0_cannot_be_read_v683`), and on Windows a read or write of more than 32 bits moves at most 1 GiB and `sys_mmap` refuses a file with -38
-net.cyr         — TCP socket wrappers. Since 6.7.19 it includes chrono.cyr, `net_connect_nb` / `_nb6` / `_sa_nb` wait again after -EINTR and honour a `timeout_ms` above INT_MAX (< 0 or above 10^12: no limit), and one `sock_send` / `sock_recv` request asks for at most 1 GiB (`sock_send_all` moves any length) — see stdlib_modules `ws_net_socket_contract_v6719`. Since 6.7.21: `sock_sendto` / `sock_sendto6` (one datagram, every host target; -38 on agnos and cx) and `sock_get_recv_timeout` / `sock_get_send_timeout` (ms, 0 for none, or -errno). Since 6.7.22: a lookup with a bound, `net_resolve_ipv4_ms(host, ms)` / `net_dns_query_ipv4_ms(host, ns, port, ms)` (the address or -1; < 0 no bound of its own); the first IPv6 nameserver is asked when resolv.conf lists no IPv4 one; `net_is_localhost`, `net_parse_ipv6`, `net_hosts_ipv4` / `_ipv6`, `net_nameserver_ipv4` / `_ipv6`, `net_if_index` and the `_scoped` IPv6 verbs; and on agnos 1.57.18+ `net_connect_nb` ends at its `timeout_ms` (-2). net.cyr includes tls_hostid.cyr (stdlib_modules `net_name_lookups_and_resolver_files_v6722`)
+net.cyr         — TCP socket wrappers. Since 6.7.19 it includes chrono.cyr, `net_connect_nb` / `_nb6` / `_sa_nb` wait again after -EINTR and honour a `timeout_ms` above INT_MAX (< 0 or above 10^12: no limit), and one `sock_send` / `sock_recv` request asks for at most 1 GiB (`sock_send_all` moves any length) — see stdlib_modules `ws_net_socket_contract_v6719`. Since 6.7.21: `sock_sendto` / `sock_sendto6` (one datagram, every host target; -38 on agnos and cx) and `sock_get_recv_timeout` / `sock_get_send_timeout` (ms, 0 for none, or -errno). Since 6.7.22: a lookup with a bound, `net_resolve_ipv4_ms(host, ms)` / `net_dns_query_ipv4_ms(host, ns, port, ms)` (the address or -1; < 0 no bound of its own); the first IPv6 nameserver is asked when resolv.conf lists no IPv4 one; `net_is_localhost`, `net_parse_ipv6`, `net_hosts_ipv4` / `_ipv6`, `net_nameserver_ipv4` / `_ipv6`, `net_if_index` and the `_scoped` IPv6 verbs; and on agnos 1.57.18+ `net_connect_nb` ends at its `timeout_ms` (-2). net.cyr includes tls_hostid.cyr (stdlib_modules `net_name_lookups_and_resolver_files_v6722`). Since 6.8.8 a name is looked up on agnos too, by the kernel's nameserver (against a fake kernel; no agnos was booted)
 http.cyr        — HTTP/1.0 client (GET, URL parser, response extraction; CRLF-injection hardened). `HTTP_TIMEOUT_MS` (30 s) bounds the whole call, the name lookup included since 6.7.22. Since 6.8.3 (the user's D2) `http_get`, `http_get_r` and `http_get_a` answer a whole response or a failure: a cut one is `HTTP_ERROR` / `Err(HttpNetErr)`, one over 64 KiB `Err(HttpOther)` (stdlib_modules `http_get_whole_or_failed_v683`)
 http_server.cyr — Minimal HTTP/1.0 server (used by `vidya serve`, `cyrius doc --serve`)
 ws.cyr          — WebSocket client (RFC 6455 — handshake, framing, masking, ping/pong). Since 6.7.19 a control frame is at most 125 bytes and never fragmented, both ways: a longer one is refused on send (-22, a7) and fails the connection on receive (a11); `ws_recv_frame_timeout` bounds a wait and leaves the connection OPEN (an SO_RCVTIMEO expiry under `ws_recv_frame` still CLOSES it) — see stdlib_modules `ws_net_socket_contract_v6719`. Since 6.8.3 `ws_recv` returns whole messages (D1), `ws_frame_fin` says which frame ends one, and `ws_connect` is OPEN only for a server that proves the handshake (stdlib_modules `ws_messages_and_frames_v683`)
 ws_server.cyr   — WebSocket server (includes ws.cyr since 6.7.12, D11; the `WS_*` opcodes / states are ws.cyr's enum constants). Since 6.7.19 `ws_server_handshake` judges the headers in place and keeps only its 24-byte handle (CYRIUS-2026-0051); `ws_server_handshake_a` / `ws_server_new_a` put the handle on an Allocator; the senders refuse a control payload over 125 bytes (a close reason over 123) with -22. Since 6.8.3 `ws_server_recv` returns whole messages, `ws_server_frame_fin` is `ws_frame_fin`'s twin, and an unmasked frame or a `Connection` without `upgrade` is refused
-tls.cyr         — TLS 1.2 / 1.3 client + server: the native stack over sigil (default) or libssl.so.3 via fdlopen (opt-out). See stdlib_modules `tls_module_contract_v6614` (6.7.16: the native servers refuse a malformed ClientHello — D32, D81 – D83 — and CYRIUS-2026-0037, the 1.3 server's quadratic key_share scan, P3, recorded there — fixed in 6.7.17: a one-pass set, O(shares)). Since 6.7.21 an expired SO_RCVTIMEO / SO_SNDTIMEO ends a handshake, read or write with TLS_ERR_TIMEOUT (-22), not TLS_ERR_IO — native (a10) and libssl (a22) — and fails the ctx. Since 6.7.22: `tls_set_idle_timeout(ctx, ms)` ends a wait in which no byte moved, `tls_pending(ctx)` counts the plaintext already held, a verifying handshake whose clock cannot be read fails TLS_ERR_CLOCK (-24, a2), and a write the peer's reset refuses is TLS_ERR_ALERT when its alert had already arrived (a15). A native CLIENT offers TLS 1.3 alone by default (D6): pin 1.2 to reach a 1.2-only server. Since 6.8.3 a hello split over records is read whole, so a server without a deadline waits for the rest, and hellos whose lists do not add up are refused (native); a negative length to `tls_write` is -10
+tls.cyr         — TLS 1.2 / 1.3 client + server: the native stack over sigil (default) or libssl.so.3 via fdlopen (opt-out). See stdlib_modules `tls_module_contract_v6614` (6.7.16: the native servers refuse a malformed ClientHello — D32, D81 – D83 — and CYRIUS-2026-0037, the 1.3 server's quadratic key_share scan, P3, recorded there — fixed in 6.7.17: a one-pass set, O(shares)). Since 6.7.21 an expired SO_RCVTIMEO / SO_SNDTIMEO ends a handshake, read or write with TLS_ERR_TIMEOUT (-22), not TLS_ERR_IO — native (a10) and libssl (a22) — and fails the ctx. Since 6.7.22: `tls_set_idle_timeout(ctx, ms)` ends a wait in which no byte moved, `tls_pending(ctx)` counts the plaintext already held, a verifying handshake whose clock cannot be read fails TLS_ERR_CLOCK (-24, a2), and a write the peer's reset refuses is TLS_ERR_ALERT when its alert had already arrived (a15). A native CLIENT offers TLS 1.3 alone by default (D6): pin 1.2 to reach a 1.2-only server. Since 6.8.3 a hello split over records is read whole, so a server without a deadline waits for the rest, and hellos whose lists do not add up are refused (native); a negative length to `tls_write` is -10. Since 6.8.8 `tls_get_last_error(ctx)` and `tls_get_peer_alert(ctx)` say why a connection failed, and `tls_set_fallback(handle)` makes a second try with TLS 1.2 that says it is one
 bayan.cyr       — Data formats + big-int (carved from stdlib v6.1.25): json (bayan_json_parse/get/get_int/build/v_pointer RFC 6901 + pretty/streaming), toml, cyml (TOML header + markdown body), csv (RFC 4180), yaml, markdown, base64, bigint (256-bit u256, 4-limb), u128 (hardware fast-path, ~12× Miller-Rabin). Legacy aliases kept. include "lib/bayan.cyr". PDF IS NOT IN IT since 6.7.22 (the user's D5): every `bayan_pdf_*` fn and `PDF_*` constant is in lib/bayan-pdf.cyr — include "lib/bayan-pdf.cyr", or "bayan-pdf" in `[deps] stdlib`; the two files share no name and either stands alone. bayan 1.9.0 since cyrius 6.7.13 (1.11.6 at 6.7.22; the fold table is dependencies.cyml `existing_deps_registry`): a written csv record ends in CRLF (1.7.0), a json pair is 24 B (`JSON_PAIR_SIZE`, was 16) and `bayan_json_build` writes by kind, yaml quoted scalars come back decoded (1.8.0), and `bayan_markdown_*` (CommonMark 0.31.2, GFM by flag; 1.9.0) needs `lib/unicode/categories.cyr` + `lib/unicode/casefold.cyr` before bayan in a hand-written include list
-math.cyr        — Math primitives (F64 constants, basic ops, gcd/lcm, f64_parse, f64-builtin polyfills). Advanced/transcendental math carved to ganita.cyr at v6.1.26. Since 6.7.21 (D2): the exact float remainder `f64_fmod` / `f64_rem_euclid` / `f32_fmod` / `f32_rem_euclid`, NaN-aware `f64_min` / `f64_max` (Rust's), and Rust's f64 / f32 surface (class tests, copysign, `f64_sin_cos`, `f64_total_cmp`, `f64_fract_trunc`, `f64_round_ties_away`, `f64_from_u64`, `u64_add_sat`, the `_sat` casts, typed `F64_*` / `F32_*` constants). Since 6.7.23: `f64_fma(a, b, c)` (D22), a·b + c rounded once, the same bits on every target; `f32_parse` / `f32_parse_n` / `f32_parse_ok` read a decimal, and `f32_from_i64` / `f32_from_u64` an integer, to the nearest binary32 in ONE rounding, the pattern in the low 32 bits of an i64; `f16_from(x: f32)` / `f16_to(h): f32`, binary16; `f64_parse_ok` answers 0, `*out` unchanged, for text that starts with no number (`null` was 1 with 0.0). math.cyr includes cpuid.cyr — stdlib_modules `f64_atan_and_math_lib` On aarch64 and riscv64 (6.8.2) `f64_sin`, `f64_cos`, `f64_atan`, `f64_exp`, `f64_exp2`, `f64_ln` and `f64_log2` are its functions, and without the include the compile is refused, naming it. Since 6.8.5 `f64_parse_n(s, n)` loads up to eight digits at a time: all n bytes must be there
+math.cyr        — Math primitives (F64 constants, basic ops, gcd/lcm, f64_parse, f64-builtin polyfills). Advanced/transcendental math carved to ganita.cyr at v6.1.26. Since 6.7.21 (D2): the exact float remainder `f64_fmod` / `f64_rem_euclid` / `f32_fmod` / `f32_rem_euclid`, NaN-aware `f64_min` / `f64_max` (Rust's), and Rust's f64 / f32 surface (class tests, copysign, `f64_sin_cos`, `f64_total_cmp`, `f64_fract_trunc`, `f64_round_ties_away`, `f64_from_u64`, `u64_add_sat`, the `_sat` casts, typed `F64_*` / `F32_*` constants). Since 6.7.23: `f64_fma(a, b, c)` (D22), a·b + c rounded once, the same bits on every target; `f32_parse` / `f32_parse_n` / `f32_parse_ok` read a decimal, and `f32_from_i64` / `f32_from_u64` an integer, to the nearest binary32 in ONE rounding, the pattern in the low 32 bits of an i64; `f16_from(x: f32)` / `f16_to(h): f32`, binary16; `f64_parse_ok` answers 0, `*out` unchanged, for text that starts with no number (`null` was 1 with 0.0). math.cyr includes cpuid.cyr — stdlib_modules `f64_atan_and_math_lib` On aarch64 and riscv64 (6.8.2) `f64_sin`, `f64_cos`, `f64_atan`, `f64_exp`, `f64_exp2`, `f64_ln` and `f64_log2` are its functions, on cx too since 6.8.8, and without the include the compile is refused, naming it. Since 6.8.5 `f64_parse_n(s, n)` loads up to eight digits at a time: all n bytes must be there
 cpuid.cyr       — Which x86 instructions the CPU and the OS allow (6.7.23), behind `simd_has_fma()` and `f64_fma`; simd.cyr and math.cyr include it, and it has no public function
 ganita.cyr      — Linear algebra + advanced math (carved from stdlib v6.1.26): matrix (ganita_mat_*), linalg (LU/det/inv/Cholesky/QR/least-squares/eigen/SVD), transcendentals + fibonacci/binomial. Legacy aliases kept. include "lib/ganita.cyr". Since 6.8.4 (ganita 1.5.3) `mat_print` is 0, -2 for a null matrix, or the failed write's negative errno
 regex.cyr       — Glob helpers and a Thompson-NFA regex. Since 6.7.22: a search is one pass (`a*b` over 4 KB took 1.3 s); a compiled program is one heap block sized by its pattern that holds its own match buffers, and nothing is kept for the process; `regex_compile_a(a, pat, flags)` / `regex_search_a` / `regex_match_a` take an Allocator and share one program between threads; the flag `REGEX_UNICODE` steps by code point (offsets stay bytes); a group's number is its `(`'s position in the pattern, however often it is repeated (the user's f6: in `(a){2}(b)` the `b` is group 2). Since 6.7.23 (D8) an iteration of `*`, `+` or `{n,}` that matches nothing ends the repeat and keeps its groups, as PCRE2 does — stdlib_modules `regex_one_pass_shared_programs_and_code_points_v6722`. Since 6.8.3 `[\b]` is the backspace character (it was the letter b), and a repeat of nothing (`(?:)?`) compiles
@@ -2505,7 +2557,7 @@ bounds.cyr      — Array bounds checking
 callback.cyr    — Callback patterns: fork_with_pre_exec (since 6.8.1 it forks under `fork_safe()`, so a child no longer hangs on an allocator lock another thread held; lib/freelist.cyr's names come with it, and with async.cyr)
 thread.cyr      — Threads (clone+mmap): thread_create / thread_join, thread_create_detached + thread_is_done (v6.5.8), MPMC channels (chan_send / chan_recv / chan_try_send / chan_try_recv / chan_close / chan_free; blocking where CHAN_BLOCKING == 1, since 6.6.16). Since 6.7.19 `thread_create` takes nothing from the heap on any target, and on Linux the handle lives at the top of the thread's own stack mapping: `thread_join`'s munmap releases it (L-6). The handle is invalid after the join on EVERY target, and a macOS or Windows thread keeps nothing once it is gone (6.7.22). `chan_free(ch)` (6.7.22) is what releases a channel — `alloc_pop()` and `alloc_reset()` do not — and off cx thread.cyr includes freelist.cyr and poison.cyr, so their names come with it. Since 6.8.1 threads run at the same time on agnos where the kernel has them (1.58.0): THREADS_CONCURRENT and CHAN_BLOCKING are variables there, read at run time, and `THREAD_STACK_SIZE` is a stack's size (512 KB on agnos, with no guard page; 2 MB on Linux). On riscv64 threads and every lock are real. Since 6.8.3 `thread_create` is 0 when the stack's guard page cannot be set (Linux and x86 macOS, near `vm.max_map_count`; the thread ran without one), and Windows' `thread_join` is -1 for a handle it could not wait on, which stays open. Since 6.8.4 the channel's block, ring and blocking calls are lib/thread_chan.cyr, which thread.cyr includes; `CHAN_SIZE` (Linux, agnos, cx) is a copy to read, and a write to it changes nothing
 sync.cyr        — Portable mutex (MUTEX_SIZE=8): one three-state cell (0 free / 1 held / 2 held, waiters may be parked) on the Linux futex (v6.5.9), the macOS `__ulock` and, since 6.7.21, Windows' WaitOnAddress (an SRWLOCK before); cx records the hold and never waits, and so does agnos on a kernel older than 1.58.0 (6.8.1: from it on the mutex parks). `mutex_trylock(m)` (1 / 0) and `mutex_timedlock(m, deadline_ns)` (an ABSOLUTE `clock_now_ns` deadline) on every target since 6.7.21; sync.cyr includes chrono.cyr (stdlib_modules `waits_with_a_deadline_v6721`)
-async.cyr       — Async primitives (cooperative Future runtime; async_await_readable / async_await_readable_ms v6.5.6, async_with_timeout, combinators). Since 6.7.21 the parks take a deadline (`async_wait_fd_ms` / `_writable_ms` / `_rw_ms`, `async_timed_out`), every socket wait parks on Windows (a9), and `async_relay_once` stops at would-block on a source it can move back (D3) — stdlib_modules `waits_with_a_deadline_v6721`. Since 6.8.2 `async_resolve` asks with a random id, takes only the reply to its own query (CYRIUS-2026-0062) and ends by itself after about 4 s with -1, and `async_timed_out` is no longer 1 for a socket that was ready. Since 6.8.3 `async_new()` is 0 when no runtime can be made, and the verbs answer a failure as one (stdlib_modules `async_new_answers_0_v683`). Since 6.8.4 a park with a deadline ends beside one that parks for less where the clock cannot be read (Linux). Since 6.8.5 `async_timeout` on macOS ends all that its body started, as on Linux (the user's D6; stdlib_modules `command_time_limits_and_what_a_kill_ends_v681`)
+async.cyr       — Async primitives (cooperative Future runtime; async_await_readable / async_await_readable_ms v6.5.6, async_with_timeout, combinators). Since 6.7.21 the parks take a deadline (`async_wait_fd_ms` / `_writable_ms` / `_rw_ms`, `async_timed_out`), every socket wait parks on Windows (a9), and `async_relay_once` stops at would-block on a source it can move back (D3) — stdlib_modules `waits_with_a_deadline_v6721`. Since 6.8.2 `async_resolve` asks with a random id, takes only the reply to its own query (CYRIUS-2026-0062) and ends by itself after about 4 s with -1, and `async_timed_out` is no longer 1 for a socket that was ready. Since 6.8.3 `async_new()` is 0 when no runtime can be made, and the verbs answer a failure as one (stdlib_modules `async_new_answers_0_v683`). Since 6.8.4 a park with a deadline ends beside one that parks for less where the clock cannot be read (Linux). Since 6.8.5 `async_timeout` on macOS ends all that its body started, as on Linux (the user's D6; stdlib_modules `command_time_limits_and_what_a_kill_ends_v681`). Since 6.8.8 `async_resolve` works on agnos; its loop does nothing else while the lookup waits
 heap.cyr        — Binary heap (6.7.21, D2; opt-in include): min-first, Rust `BinaryHeap`'s sift order as the contract; word and sized heaps, refusals as return values (stdlib_modules `binary_heap_and_stable_sort_v6721`)
 sort.cyr        — Stable sorts (6.7.21; opt-in include): `vec_sort_stable_by(_a)`, `sort_stable_words` / `_sized`, `f64_sort_stable` (IEEE totalOrder), one fixed bottom-up merge order
 freelist.cyr    — Freelist allocator (O(1) alloc/free). Since 6.7.22 (a4) a freed block over 4 KB is kept and reused (up to 256 KB a block, 2 MB in all; none in poison mode), so an `fl_alloc` block of ANY size may hold old bytes — `fl_calloc` for zeroes — and poison mode closes a freed block over 4 KB and keeps a smaller one for 4,096 frees (6.8.5), so a use after free is found where it is made (stdlib_modules `memory_handed_on_after_free_v6722`). `fl_allocator()` is an Allocator whose `realloc_via` frees the block it moved away from (6.7.21); `fl_fail_after(n)` injects refusals. `fork_safe()` (6.7.19) holds every allocator lock across a fork from a threaded program (stdlib_modules `alloc_scopes_and_fork_safe_v6719`)
