@@ -25,7 +25,8 @@
 # trap is reachable again. An entry landing back in gotchas.cyml should be a
 # measured regression, not a hunch.
 #
-# 51 entries. (44 at the first v6.6.1 pass; +7 change-records on the second.)
+# 52 entries. (44 at the first v6.6.1 pass; +7 change-records on the second; +1 at cyrius 6.8.8, the
+# passes of `CYRIUS_IR=3`, which are gone.)
 [[entries]]
 name = "slice_fn_local_layout_flip"
 description = "Pre-§8 16-byte fn-local slices put the canonical slot at the higher stack address; `&slice + 8` overflowed past the local frame into saved-rbp territory. §8 layout-flip (v5.8.16) allocates the high-half slot FIRST (higher address) and the canonical slot SECOND (lower address)."
@@ -2059,4 +2060,58 @@ description = "The compiler's code buffer (generated machine code) has been GROW
 category = "cyrius"
 tags = ["codebuf", "grow", "growable", "off-heap", "alloc", "self-host-doesnt-cover", "force-grow-test", "cx-separate-region", "warning", "v6.4.49"]
 
+[[entries]]
+name = "cyrius_ir_3_is_still_opt_in_v6714"
+description = "HISTORY, for a pin through 6.8.7 (`CYRIUS_IR` is refused since 6.8.8). `CYRIUS_IR=3` (the IR optimisation pipeline) was opt-in: measure with it, ship the default pipeline. 6.7.14 removed its storage caps (an IR build of anything the default build accepts succeeds) and fixed three miscompiles (a signed narrow field read, a field read after a dead store, a float literal); 6.7.15 fixed the last known one — a const fold over a dead store NOP-filled its own immediate and faulted (IT-1) — and a gate now runs the whole `.tcyr` corpus under `CYRIUS_IR=3` + `CYRIUS_DCE=1` together (IT-2). 6.8.0 fixed three more, each older: a store read back through a pointer deleted as dead, a method on a field through a pointer local given the pointer, and a removed load's fixup patched at code offset -1. 6.8.6 fixed two that random programs found: the callee of an indirect call, and a jump between two removed runs."
+category = "cyrius"
+tags = ["v6.7.14", "v6.7.15", "v6.8.0", "v6.8.6", "CYRIUS_IR", "IR=3", "CYRIUS_DCE", "optimizer", "LASE", "DSE", "const fold", "fixup", "opt-in", "miscompile"]
+---
+⟳ GONE IN 6.8.8 (the user's E6), so the name says the opposite of what is so: `CYRIUS_IR` is refused by every compiler, and
+the passes went with it. Moved here whole from language/diagnostics_caps.cyml, for who works on an older pin and for what it
+teaches. What took its place: language/features.cyml optimized_build_release_v688; its lessons for a pass over emitted bytes:
+gotchas.cyml any_pass_that_walks_or_moves_emitted_bytes_must_know_every_site_in_the_stream.
 
+    fn f(): i64 { var r = 0; r = r + 10; r = r + 100; return r; }   # CYRIUS_IR=3: 110 (6.7.15; it faulted) — default: 110
+
+`CYRIUS_IR=3` runs the IR passes (LASE, const fold, DCE, DSE) over the emitted x86 code. It is an opt-in measuring mode,
+and no release build uses it. What 6.7.14 changed under it:
+  - THE STORAGE (IN-1): the IR is one `alloc()`'d arena that grows (live_compiler_capacity_ceilings), so "IR node buffer
+    full" / "IR block table full" are gone — an IR build of anything the default build accepts succeeds (a 3.0 MB
+    program was refused under IR=1 / IR=3 through 6.7.13).
+  - THREE MISCOMPILES FIXED: a signed narrow field read through a pointer or a capture added the field's ADDRESS, a field
+    read right after a dead store read through a stale register (IN-2), and a float literal let LASE keep a stale
+    register across it (`q.f = 2.5;` through a pointer stored through 2.5's bits; ST-1). Each came from an emitter that
+    recorded no IR node: the passes NOP-fill a node's byte range, and bytes nobody recorded belong to the node before
+    them.
+  - Left open in 6.7.14: a const fold over a dead store NOP-filled its own immediate — the fn above faulted, and one
+    corpus file (`derive_enum_inside_ifdef`) exited 139 under IR=3.
+What 6.7.15 changed under it:
+  - THE CONST FOLD OVER A DEAD STORE (IT-1). In `var r = 0; r = r + 10;` the dead-store pass had already eliminated
+    `r = 0`'s store, which sat inside the fold's span; the fold wrote `mov eax, 10` across the span, but the eliminated
+    store's old byte range was NOP-filled after it and compacted away, splicing the next instruction into the immediate
+    (`b8 0a 50 b8 64`, then a fault — reproduced back to 6.6.20). Fixed: the fn above returns 110, and
+    `derive_enum_inside_ifdef` passes. x86_64 only (the forks never run the fold).
+  - THE PAIR IS GATED (IT-2). Only `CYRIUS_IR=3` and `CYRIUS_DCE=1` TOGETHER act on parse-time positions after the IR
+    seam's compaction (a 6.7.14 defect SIGILLed one corpus file under the pair and passed every other gate); a gate now
+    runs every `tests/tcyr` file under both, and each must exit 0.
+What 6.8.0 changed under it — three more wrong values, each older than 6.8.0:
+  - A STORE READ BACK THROUGH A POINTER (IG-1). In `var p = &x; x = 20; var t = *p; x = 30;` the dead-store pass deleted
+    `x = 20` — it saw no read of x's slot, and the lea that made p names none — so t read x's earlier value, not 20
+    (probed under `CYRIUS_IR=3` with x first 1: 20 on 6.8.0, 1 on 6.7.24); also `load64(p)` and an 8-byte `p.f`. Any
+    load through an address now ends its scan. A field store is recorded as raw bytes for the same reason (IL-1).
+  - A METHOD ON A FIELD THROUGH A POINTER LOCAL (IL-7, x86). `hp.v.m()` with `hp: *H` called m with hp, not `&hp.v`
+    (123 read as 12): `add rax, imm32` recorded no node, and LASE dropped the reload of hp and the add with it.
+  - A VOIDED FIXUP PATCHED AT OFFSET -1 (IG-4). When an IR=3 pass removed a dead global load (`movabs rcx, G`), FIXUP
+    still wrote G's address at code offset -1, over the entry jump: a crash at start (139) even when the fn was never
+    called; under `CYRIUS_IR=3 CYRIUS_DCE=1` a refused image; on PE a wrong value and a base relocation below `.text`.
+    The removal first happened in 6.8.0's own new shapes (a `*S4` literal element), but the patch loop was older.
+What 6.8.5 changed under it — the time alone: a fn of many jumps no longer costs their square to compile (5,000
+`#inline` calls that branch: 1.3 s, now 53 ms). The bytes are the same.
+What 6.8.6 changed under it — two more wrong values, both in 6.8.5 too, found by random programs and by no corpus file:
+  - THE ADDRESS THAT `callptr` AND `fncallN` CALL (Linux and Intel macOS). Where the frame slot that holds it was used
+    again in the same block, its store was deleted as dead: a crash, or the wrong function called.
+  - A JUMP BETWEEN TWO REMOVED RUNS that became one was moved by the whole of it, into the middle of an instruction:
+    `if (c) { 1 } else { 0x100000000 ^ 17 }` with an addition to the result behind it died with SIGSEGV where c held.
+The default pipeline's bytes are unchanged by all of it. So use `CYRIUS_IR=3` to measure, and ship the default
+pipeline; `CYRIUS_DCE_CAP=0` / `CYRIUS_DSE_CAP=0` narrow down which pass misbehaves. CHANGELOG [6.7.14] IN-1, IN-2,
+IN-3, ST-1; [6.7.15] IT-1, IT-2; [6.8.0] IG-1, IG-4 (the integration), IL-1, IL-7 (the inl lane); [6.8.5], [6.8.6].
