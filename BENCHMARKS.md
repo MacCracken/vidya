@@ -1,8 +1,36 @@
 # Vidya Benchmarks
 
-> **Last run**: 2026-12-30 | **Version**: 3.0.4 | **Platform**: x86_64 Linux | **Cyrius**: 6.8.7
+> **Last run**: 2027-01-01 | **Version**: 3.0.5 | **Platform**: x86_64 Linux | **Cyrius**: 6.8.8
 >
-> Vidya binary: 352,112 B static ELF (80 topics, 920 examples in the corpus)
+> Vidya binary: 343,920 B static ELF (80 topics, 920 examples in the corpus)
+
+## 3.0.4 against 3.0.5
+
+3.0.4 at cyrius 6.8.7 and 3.0.5 at 6.8.8, over the content of each; the last columns are
+3.0.5 built with `cyrius build --release`. vidya's own source is the same. Each figure is
+the median of the per-run averages of 41 runs of `tests/vidya.bcyr`; the three binaries
+took turns on one core, and a second run gave the same changes within 2 points, but for
+the two registry rows.
+
+| Benchmark | 3.0.4 | 3.0.5 | Change | optimized | Change |
+|---|---|---|---|---|---|
+| `reg_get_miss` | 22 ns | 25 ns | not stable: 17 to 39 ns between runs | 14 ns | −36 % |
+| `reg_get_hit` | 29 ns | 28 ns | −3.4 % | 18 ns | −37.9 % |
+| `field_raw_splice` | 102 ns | 103 ns | +1.0 % | 78 ns | −23.5 % |
+| `field_escaped` | 476 ns | 485 ns | +1.9 % | 389 ns | −18.3 % |
+| `toml_sections` | 396 ns | 386 ns | −2.5 % | 321 ns | −18.9 % |
+| `search_text` | 2.88 μs | 3.11 μs | +8.2 % | 2.72 μs | −5.5 % |
+| `search_text_exact` | 4.86 μs | 4.79 μs | −1.3 % | 3.12 μs | **−35.8 %** |
+| `json_info_response` | 1.56 μs | 1.55 μs | −0.2 % | 1.19 μs | −23.4 % |
+| `load_concept` | 16.8 μs | 16.4 μs | −2.3 % | 14.1 μs | −16.2 % |
+| `json_list_response` | 23.0 μs | 23.1 μs | +0.4 % | 17.7 μs | −23.0 % |
+| `json_search_response` | 98.3 μs | 102 μs | +3.6 % | 91.5 μs | −6.9 % |
+| `load_all` | 2.27 ms | 2.23 ms | −1.8 % | 1.93 ms | **−14.9 %** |
+
+**The two slower search rows are where the code lies, not work.** The whole run takes 2 %
+fewer instructions than 3.0.4's. With the code moved to 16 places in turn, the median of
+`search_text` is 3.02 μs for 3.0.4 and 3.00 for 3.0.5, and that of `json_search_response`
+103 and 100.
 
 ## 3.0.3 against 3.0.4
 

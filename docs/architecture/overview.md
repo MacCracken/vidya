@@ -59,7 +59,7 @@ src/
                        # main.cyr and by both test entry points.
 
 lib/                   # Vendored Cyrius stdlib snapshot (85 entries at
-                       # cyrius 6.8.7). Rehydrate with `cyrius lib sync` then
+                       # cyrius 6.8.8). Rehydrate with `cyrius lib sync` then
                        # `cyrius deps`. Sandhi and sakshi are the
                        # load-bearing service-layer modules:
 ├── sandhi.cyr         # HTTP/TLS/discovery service stdlib

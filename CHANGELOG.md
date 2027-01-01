@@ -7,6 +7,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.0.5] — 2027-01-01
+
+The Cyrius reference is that of cyrius 6.8.8, and vidya is built with it. `build/vidya` is
+344 KB, where it was 352, and answers as 3.0.4 does. Built with the new `cyrius build --release`
+it has 266 KB and loads the library in 15 % less time; the release here is a plain build.
+
+### Changed
+
+- **cyrius 6.8.7 → 6.8.8.** No change to vidya's source was needed. The folds that come with it:
+  bayan 1.11.11 and sigil 3.16.4; sandhi 1.14.16 and sakshi 2.7.4 as before.
+- **Two examples say what today's compiler does**: `compilers/intermediate_representations` and
+  `compilers/optimization_passes` named the switch `CYRIUS_IR=3`, which cyrius 6.8.8 no longer has.
+  They name the optimized build in its place. All 80 Cyrius examples pass in both builds.
+- [BENCHMARKS.md](BENCHMARKS.md): 3.0.4 against 3.0.5, and against the optimized build.
+
+### Changed — the Cyrius reference (`content/cyrius`)
+
+- **`f(x)?` on an `Option`** goes on with the value of the `Some` and returns the `None` (cyrius 6.8.8). Through 6.8.7 it
+  did the opposite, and the reference did not say so. It is refused between an `Option` and a `Result`.
+- **The optimized build, `cyrius build --release`,** has an entry (`language/features.cyml`, `optimized_build_release_v688`):
+  the four ways to ask for it, where it acts, and what changes around `asm` and the stack. A loop at top level gains
+  nothing: put it into a function.
+- **A wrong struct by value inside an `#inline` call** on x86_64, cyrius 6.8.0 to 6.8.7: who is hit, how to ask an old
+  build, and what to write on an old pin.
+- **What a value may go into:** a handle of another struct, a string literal and a `cstring` are refused where another
+  handle or a `Str` is wanted; `o = if (c) { &o2 } else { &o3 };` copies the struct; an array of pointers and an operator's
+  operand have their type. The entries that listed these as still taken are corrected.
+- **`k = 0;` takes a key out of memory:** what counts as a wipe, and what no assignment reaches.
+- **`println` and numbers:** every value that the compiler knows is a number prints as one. An element of an `i64[N]` needs
+  `println_int`.
+- **Names on agnos, and TLS that says why it failed:** the lookup, agnos's datagram calls, `tls_get_last_error`,
+  `tls_get_peer_alert` and `tls_set_fallback`.
+- **`CYRIUS_IR` is gone** from the reference as from the compiler. The entry on `CYRIUS_IR=3` is in the retros, for who works
+  on an older pin.
+- **The compiler's field notes:** eight new gotchas and three new patterns, among them how a function is read back from its
+  own machine code, and what a test has to look at when a store wipes a key. Language field notes: four new entries.
+- **The twelve libraries' versions:** vani 1.3.6, bayan 1.11.11, sigil 3.16.4, niyama 1.3.0 and mabda 4.5.8 are new. niyama's
+  answers change on purpose, and the reference says what to write instead.
+- **`cyrius soak`, `cyrius check --with-deps`, `cyrius lib sync` and a test whose body runs twice** were described wrongly
+  before 6.8.8 too; they are corrected.
+
+### Fixed
+
+- `derive_str_fields` said that `println(s)` prints a `Str` wrongly. It prints the text of a value that is known to be a
+  `Str`.
+- `language_gaps_for_parity` said that `Option` is allocated and that `Result` is one packed word. Both have been two
+  registers since cyrius 6.6.0.
+- A gate that two entries name had moved.
+- `secret_var_compound_ops` said that `secret var k = ..;` of one word is refused. It compiles, and the word is wiped.
+- Two pages said that no cyrius caller notices an `asm` block that changes rbx or r12 to r15. One does, on every x86_64
+  target: a block gives them back.
+- `cap_raises_v51118_v51119` still had the fixup table's warning measured against its first size.
+
+<!-- To add at the pin: the 80 Cyrius examples build and run with 6.8.8 (they do with its last tree, unchanged), the size of build/vidya, load_all. -->
+
 ## [3.0.4] — 2026-12-30
 
 vidya is on cyrius 6.8.7, its Cyrius examples say what that version does, and Cyrius is
