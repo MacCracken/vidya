@@ -8,6 +8,9 @@
 # For non-obvious internal traps see gotchas.cyml.
 # For full backstory + retrospective context see retros/.
 #
+# 27 entries at 6.8.8 (DERIVED; +rename_registers_in_finished_code_with_one_decoder_v688,
+# +flags_are_a_value_where_two_ways_meet_v688, +a_fn_read_back_from_its_own_code_v688 (the optimized build). What a local in
+# memory costs in loads, and a loop's constant in a register, went INTO operands_are_shortened…).
 # 24 entries at 6.8.7 (DERIVED; +operands_are_shortened_from_the_bytes_just_written_v687 (x86_64, aarch64, riscv64),
 # +a_division_by_a_constant_and_the_dividends_that_test_it_v687).
 # 22 entries at 6.8.6 (DERIVED; +an_ordered_index_walk_is_entered_at_the_bound_v686, from patra 1.17.8).
@@ -547,8 +550,8 @@ ELF/Mach-O/PE.
    marking which fns are referenced as non-fn identifiers
    (for type-tagging) vs called. Dead fn detection drops
    floor by ~36 fns = ~22 KB at v5.6.x. Cap-bisection
-   (`CYRIUS_DCE_CAP=N`) is the standard knob for diagnosing
-   over-aggressive DCE.
+   (`CYRIUS_DCE_CAP=N`, through 6.8.7) was the standard knob for
+   diagnosing over-aggressive DCE.
 
 **What does NOT map without IR + basic-block analysis**:
 
@@ -576,7 +579,7 @@ ELF/Mach-O/PE.
 **General lesson from this research**: cyrius's single-pass
 shape supports more optimization than naive readers expect, AS
 LONG AS the post-emit peephole has clear pattern signatures
-to walk. The work the IR pipeline (CYRIUS_IR=3) does on top is
+to walk. The work the IR pipeline (CYRIUS_IR=3, through 6.8.7) did on top was
 SAFETY — IR_RAW_EMIT markers, basic-block analysis, fixed-
 point driver — for opts where pattern-matching the bytes is
 ambiguous.
@@ -940,7 +943,7 @@ tags = ["v6.7.23", "float", "f64", "f32", "xmm", "d registers", "EFSPILL", "EFAR
 - WHAT STAYS TRUE: operand order is kept and nothing is fused, so `a * b + c` rounds twice. A float LOCAL is not kept in
   a register from one statement to the next (issue 2026-12-19-inlined-struct-returns-and-float-locals-in-registers.md).
 Proving one: the fixpoint is blind to float code, so compare generated programs with the old compiler as output bytes,
-by default, under `CYRIUS_IR=3` and under `CYRIUS_DCE=1` (gotchas.cyml
+by default, under `CYRIUS_RELEASE=1` and under `CYRIUS_DCE=1` (gotchas.cyml
 a_green_gate_can_be_measuring_nothing_and_the_ways_it_happens_are_enumerable, 6.7.23 (c)). Gate:
 tests/gates/codegen/float_temporaries_in_xmm.sh. CHANGELOG [6.7.23] XM-1, XM-2.
 
@@ -1159,18 +1162,27 @@ stands and moves back over the push.
 3. THEN THE OPERATOR LOOKS AGAIN. A chain that ends in a load gives its memory operand to the operation (`add rax, [b]`,
 `mulsd xmm0, [m]`). A constant becomes the instruction's own. A load behind an addition takes it for its address
 (`[rax + rcx*8 + 16]`). On x86_64 a call's last arguments are made in the registers they are passed in, from the last one
-back; aarch64 and riscv64 do so for the last one alone.
+back; aarch64 and riscv64 did so for the last one alone, and since 6.8.8 make every argument in its register.
 4. A WORD MACHINE IS THE SAME WITH LESS TO KNOW. aarch64 and riscv64 share one file (src/backend/common/operand_words.cyr) and
 answer questions in their own: is this word a push, is this run a leaf, write it for the second register, is it a constant.
-5. WHAT IT IS NOT: two values that are both kept in registers across a statement. `a - (b - i)` still goes over the stack, and
-so does a right side with a call.
+5. WHAT IT IS NOT: two values that are both kept in registers across a statement. A right side with a call goes over the
+stack.
+6. SINCE 6.8.8 A CHAIN IS AS DEEP AS THERE ARE SPARE REGISTERS. The word backends make a right side of any number of steps beside
+the left one (x10 to x15; t3 to t6 and a6), and x86_64 has a second and a third register for a chain (rcx, rdx), so `a - (b -
+i)` stays off the stack. New is that a STORE has its address's sum (`_sa_put`): `p.f = v` is three instructions, it was seven.
+7. COUNT LOADS AND CYCLES WHEN A LOCAL MOVES TO MEMORY. A slot costs no instruction more than a register, so the instruction
+count does not see it. One flag in the lexer's inner compare: the same 4,371 M instructions, 3 % more cycles. Floats showed it
+again: a value that goes from a general register to an xmm register and back is few instructions and many cycles (556 M cycles
+against 208 M for the same polynomial).
+8. A CONSTANT THAT A LOOP NEEDS BELONGS IN A REGISTER WHEN NO INSTRUCTION CAN HOLD IT. Taking the register away made a loop over
+strings 15 % longer.
 WHAT IT BROUGHT: eight loops 11 to 52 % fewer instructions on x86_64, 20 to 40 % on aarch64, 45 to 70 % on riscv64; the
 compiler 13 % smaller on x86_64 and quicker by a fifth (this box) and a sixth (an older one).
 THE TRAPS are gotchas.cyml a_rewind_or_a_byte_walk_must_agree_with_every_table_v6720 (6.8.7) and
 a_register_behind_an_emitter_has_a_reader_somewhere_v687. Two that belong to the plan: do the rule on every backend in one
 release, or the gates that compare them hold two truths; and start with what the word in front of the cursor is, not with
 what should be there. src/backend/x86/opnd.cyr has the rule for every record at its top. Gates:
-tests/gates/codegen/operands_without_the_stack.sh, operands_off_the_stack.sh. CHANGELOG [6.8.7].
+tests/gates/codegen/operands_without_the_stack.sh, operands_off_the_stack.sh. CHANGELOG [6.8.7], [6.8.8].
 
 [[entries]]
 name = "a_division_by_a_constant_and_the_dividends_that_test_it_v687"
@@ -1197,3 +1209,58 @@ operands, a shift's and a multiply's does not, so a constant-time census that co
 to be written again at its next pin, not widened. x / 0 is no constant of these, so the trap stays as it was. aarch64 and
 riscv64 do the powers of two; another constant is a divide there still.
 Rows: tests/tcyr/crossos/divide_by_constant.tcyr, divide_by_constant_power_of_two.tcyr. CHANGELOG [6.8.7].
+
+[[entries]]
+name = "rename_registers_in_finished_code_with_one_decoder_v688"
+description = "6.8.8 keeps arguments and nested operands off the stack on aarch64 and riscv64 by giving a run of finished code other registers. That needs ONE decoder that knows every register field of every word it lets through, and refuses the word that it does not know. Nothing is reordered, and no load moves over a store."
+category = "cyrius"
+tags = ["v6.8.8", "codegen", "aarch64", "riscv64", "register renaming", "decoder", "operand_words.cyr", "arguments", "nested operands", "x10", "t3", "#inline", "x2"]
+---
+1. A RUN is straight code of at most 64 words whose every register field is known. The value was made in the accumulator; the
+run is written again with another register in its place, and the push and the pop around it go.
+2. ONE DECODER FOR EVERYBODY WHO ASKS: which registers does this word read, which does it write. A word that it does not know
+ends the run there and then. A gap costs speed and never a wrong program.
+3. READ WHAT A RUN WRITES, DO NOT ASSUME IT. A replayed `#inline` body of several results writes x2 and x3, and `%` writes a
+scratch register too.
+4. THE SPARE REGISTERS are x10 to x15, and t3 to t6 and a6. They are the caller's to save, so a handler of interrupts or traps
+in `asm` has to save them (field_notes/language/platform_abi.cyml
+registers_around_compiled_code_and_code_that_is_copied_v687).
+Src: src/backend/common/operand_words.cyr. Gate: tests/gates/codegen/operands_off_the_stack.sh. CHANGELOG [6.8.8].
+
+[[entries]]
+name = "flags_are_a_value_where_two_ways_meet_v688"
+description = "`(a && b) || c` tests the value of `a && b` without a `test`, for on both ways to that place ZF is set exactly when rax is 0. A reader of finished code has to carry that for each landing: does EVERY way there say so? Without it the optimized build left 117 fns alone for no reason."
+category = "cyrius"
+tags = ["v6.8.8", "x86", "flags", "ZF", "test", "landing", "short circuit", "&&", "||", "fn_read", "optimized build"]
+---
+1. THE EMITTER'S SHORTCUT. A comparison leaves its answer in the flags and in rax. Where the short-circuit way and the long way
+of `a && b` meet, both have set ZF by rax, so the jump that follows needs no `test rax, rax`.
+2. WHOEVER READS THE CODE BACK sees a jump on flags that the block in front of it did not set. It is right only when every way
+into the block agrees, so the fact belongs to the LANDING and is the AND over the ways that come in.
+3. COUNT WHAT A READER GIVES UP, BY REASON. 117 fns with one reason is a missing fact, not a hard shape.
+Src: src/backend/x86/fn_read.cyr. CHANGELOG [6.8.8] E5.
+
+[[entries]]
+name = "a_fn_read_back_from_its_own_code_v688"
+description = "An optimizer beside a one-pass compiler needs no second record of the program. At a fn's end read its bytes back with one decoder that knows every field, as nodes, and write the fn again. What the decoder does not know leaves the fn as it is, so a gap costs speed and never a wrong program. Two edges it cannot see: what the fn promises outside, and what was replayed into it."
+category = "cyrius"
+tags = ["v6.8.8", "optimizer", "optimized build", "--release", "one-pass", "fn_read", "fn_nodes", "fn_write", "nodes", "virtual registers", "liveness", "register allocation", "E5", "design"]
+---
+THE SHAPE, cyrius's own (`cyrius build --release`, x86_64):
+    the parser writes a fn's code, as ever
+    fn_read     its bytes into nodes over virtual registers, in blocks with the jumps between them
+    fn_nodes    how long each value lives; a register, or a place in the frame
+    fn_write    the fn again, over the old code
+WHY NOT A RECORD KEPT WHILE THE CODE IS WRITTEN. The passes before it had one, 173 calls in the emitters, and each that was
+missing was a wrong program (gotchas.cyml any_pass_that_walks_or_moves_emitted_bytes_must_know_every_site_in_the_stream). The
+finished bytes are the one record that cannot be out of date.
+1. WHAT THE DECODER DOES NOT KNOW ENDS THE PASS FOR THAT FN, with a reason that can be printed. 994 of 1,000 fns of the library
+are written again.
+2. TWO EDGES STAND IN NO INSTRUCTION, and both gave wrong programs: what the fn PROMISES outside (which registers a caller
+reads, a second result in rdx, a `#naked` callee's rax), and what was REPLAYED into it. The emitters say those in notes.
+3. MERGE NO LOAD AND NO STORE. None is dropped and none goes past another one or a call, so nothing has to be known of who
+else sees the memory.
+4. GENERATE PROGRAMS FOR THE EDGES (methodology.cyml a_program_generator_is_worth_what_a_planted_defect_says_v687).
+What else a fn's bytes are read for: gotchas.cyml a_prologue_is_part_of_more_promises_than_the_stacks_v688,
+a_pass_that_drops_dead_stores_drops_wipes_v688. For the user: language/features.cyml optimized_build_release_v688. Gates:
+tests/gates/codegen/fn_nodes.sh, fn_written.sh, fn_nodes_share.sh. CHANGELOG [6.8.8] E5.
