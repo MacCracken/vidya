@@ -8,7 +8,7 @@ References for language specifications, algorithms, and standards used across vi
 
 | Language | Spec / Reference | Version / Edition |
 |----------|-----------------|-------------------|
-| Cyrius | [Cyrius language guide](https://github.com/MacCracken/cyrius/blob/main/docs/guides/cyrius-guide.md) | Pinned at 6.8.8 (see `cyrius.cyml`) |
+| Cyrius | [Cyrius language guide](https://github.com/MacCracken/cyrius/blob/main/docs/guides/cyrius-guide.md) | Pinned at 6.8.9 (see `cyrius.cyml`) |
 | Rust | [The Rust Reference](https://doc.rust-lang.org/reference/) | Edition 2024 (toolchain: latest stable, 1.101 on 2026-12-28) |
 | Python | [Python Documentation](https://docs.python.org/3.15/) | 3.15 |
 | C | ISO/IEC 9899:2024 (C23) | C23 |

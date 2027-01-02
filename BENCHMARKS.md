@@ -1,8 +1,32 @@
 # Vidya Benchmarks
 
-> **Last run**: 2027-01-01 | **Version**: 3.0.5 | **Platform**: x86_64 Linux | **Cyrius**: 6.8.8
+> **Last run**: 2027-01-02 | **Version**: 3.0.6 | **Platform**: x86_64 Linux | **Cyrius**: 6.8.9
 >
 > Vidya binary: 343,920 B static ELF (80 topics, 920 examples in the corpus)
+
+## 3.0.5 against 3.0.6
+
+3.0.5 at cyrius 6.8.8 and 3.0.6 at 6.8.9, over the same content. vidya's own source is the same, and with the library of
+6.8.8 the new compiler writes the same file, byte for byte: what differs is the library. Loading the corpus
+(`vidya stats`) takes 81.5 million instructions in both, and 43.1 in both as optimized builds.
+
+Each figure is the median of the per-run averages of the runs of `tests/vidya.bcyr`; the three binaries took turns on one
+core. The last columns are 3.0.6 built with `cyrius build --release`. `reg_get_miss` and `reg_get_hit` are not stable.
+
+| Benchmark | 3.0.5 | 3.0.6 | Change | optimized | Change |
+|---|---|---|---|---|---|
+| `load_concept` | 16.5 μs | 16.4 μs | −0.1 % | 14.1 μs | −14.0 % |
+| `load_all` | 2.23 ms | 2.23 ms | −0.4 % | 1.93 ms | −13.8 % |
+| `reg_get_hit` | 28 ns | 28 ns | +0.0 % | 18 ns | −35.7 % |
+| `reg_get_miss` | 21 ns | 25 ns | +19.0 % | 14 ns | −33.3 % |
+| `search_text` | 3.11 μs | 3.10 μs | −0.4 % | 2.71 μs | −12.7 % |
+| `search_text_exact` | 4.79 μs | 4.80 μs | +0.2 % | 3.11 μs | −35.0 % |
+| `toml_sections` | 385 ns | 386 ns | +0.3 % | 325 ns | −15.6 % |
+| `json_info_response` | 1.55 μs | 1.55 μs | +0.2 % | 1.19 μs | −23.2 % |
+| `json_search_response` | 101.7 μs | 101.4 μs | −0.2 % | 91.4 μs | −10.1 % |
+| `json_list_response` | 23.1 μs | 23.1 μs | +0.3 % | 17.8 μs | −22.9 % |
+| `field_escaped` | 484 ns | 483 ns | −0.2 % | 388 ns | −19.8 % |
+| `field_raw_splice` | 103 ns | 103 ns | +0.0 % | 78 ns | −24.3 % |
 
 ## 3.0.4 against 3.0.5
 

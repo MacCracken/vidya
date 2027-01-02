@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.0.6] — 2027-01-02
+
 The Cyrius reference is that of cyrius 6.8.9, and vidya is built with it. `build/vidya` has the size of 3.0.5's
 and answers as it does.
 

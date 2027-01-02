@@ -18,6 +18,15 @@ This is a **ledger**, not a one-time audit. Rewrite-in-place as docs change.
 
 ---
 
+## 2027-01-02 (v3.0.6) — cyrius 6.8.9
+
+| Doc | Change |
+|---|---|
+| `CHANGELOG.md` | 3.0.6 entry. |
+| `BENCHMARKS.md` | 3.0.5 against 3.0.6. The comparison with other languages is still that of cyrius 6.8.7. |
+| `content/cyrius/` | The reference at cyrius 6.8.9 (18 files). |
+| `docs/sources.md`, `docs/architecture/overview.md`, `docs/development/state.md`, `docs/development/roadmap.md` | Pin, sizes, folds. |
+
 ## 2027-01-01 (v3.0.5) — cyrius 6.8.8
 
 | Doc | Change |
