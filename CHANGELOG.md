@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+The Cyrius reference is that of cyrius 6.8.9, and vidya is built with it. `build/vidya` has the size of 3.0.5's
+and answers as it does.
+
+### Changed
+
+- **cyrius 6.8.8 → 6.8.9.** No change to vidya's source was needed, and nothing in it means something else now: with the
+  library of 6.8.8 the new compiler writes the same file, byte for byte. The folds that come with it: bayan 1.11.12, sandhi
+  1.15.0, sigil 3.16.5 and sakshi 2.7.5.
+
+### Changed — the Cyrius reference (`content/cyrius`)
+
+- **What is refused now:** a struct over 8 bytes for an operator's parameter without a type, arithmetic with a `Str`, a
+  `cstring` as an argument for a `Str`, a float for a `cstring`, `callptr(p, x)?` in most programs. A new entry says what to
+  write for a `Str` (`a_str_is_no_number_v689`).
+- **What changes without a message:** `Item { &head, 5 }` copies `head` where the first field is a struct of its type, `f(0)`
+  calls `f_int` where there is one, and an if-expression of two `Str`s copies the one it chooses. Each has its way to write it
+  that is right on every pin.
+- **`println(42)` prints,** and in a generic `println(x)` prints at an `i8` to `i32`. A local `var a: i32` still makes T an
+  `i64` there, so `show(a)` crashes as before: write `show<i32>(a)`.
+- **`#derive(Deserialize, strict)`,** a JSON reader that refuses a document that does not fit its type, with `lib/json_why.cyr`,
+  which says why.
+- **The limits of a program,** measured again: 64 MiB of source, 2,047 structs, 4,095 enums, 8 MiB of string literals, any
+  number of files. Where a page still said 24 MB, 256 files or 1,024 structs it has the new number.
+- **Two new library modules** have entries: `json_why` and `vani-pipewire`, which plays through PipeWire or PulseAudio. And
+  `map_free_a`, `tls_get_version`, and a TLS server that warns about the name.
+- **The twelve libraries' versions,** all new: sandhi 1.15.0 has a cookie jar, bayan writes TOML and CYML, ganita has steps in
+  two and three f64s, mabda 3D textures and a stencil. vani has two files now.
+- **The compiler's field notes:** four new gotchas and two patterns, among them who may hold the address of a buffer that moves,
+  and why a model is written from the guide and not from the code.
+- **The idioms for agents** were run again, every line, and have four new ones.
+
 ## [3.0.5] — 2027-01-01
 
 The Cyrius reference is that of cyrius 6.8.8, and vidya is built with it. `build/vidya` is
