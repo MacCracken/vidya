@@ -8,6 +8,9 @@
 # For non-obvious internal traps see gotchas.cyml.
 # For full backstory + retrospective context see retros/.
 #
+# 29 entries at 6.8.9 (DERIVED; +a_buffer_that_moves_and_who_may_hold_its_address_v689 (64 MiB of source),
+# +a_model_is_written_from_the_guide_not_from_the_code_v689 (the strict JSON readers). What 6.8.9 raised, all at once, went
+# INTO heap_cap_growth_compiler_grows_to_fit_language).
 # 27 entries at 6.8.8 (DERIVED; +rename_registers_in_finished_code_with_one_decoder_v688,
 # +flags_are_a_value_where_two_ways_meet_v688, +a_fn_read_back_from_its_own_code_v688 (the optimized build). What a local in
 # memory costs in loads, and a loop's constant in a register, went INTO operands_are_shortened…).
@@ -205,25 +208,23 @@ suggest the consumer "use less."
 
 **Caps that get raised**:
 - Preprocessor expanded-source buffer `preprocess_out`
-  (currently **24 MB** @ S+0x459D000..0x5D9D000 since v6.5.40;
+  (currently **65 MiB** @ S+0x7400000 since 6.8.9, for 64 MiB of
+  source; 24 MB @ S+0x459D000..0x5D9D000 from v6.5.40;
   was 1 MB pre-v5.6.40, then 2 MB, raised to 8 MB at v5.11.33
   after sit v0.7.6 hit 2,099,593 bytes — 2,441 over the cap —
   on a stock sandhi-folded [deps].stdlib. The v5.11.68 reorg
   shifted the base 0x4EAD000 → 0x459D000, -9.06 MB).
-- output_buf — **no longer a heap region at all.** It is
-  `alloc(1073741824)`, a **1 GiB** buffer on ALL platforms
-  since v6.4.52, guarded by a hard error on true OOM. It was
+- output_buf — **no longer a heap region at all.** Since 6.8.9 it
+  is a mapping with the file's own size, at most 1 GiB
+  (`_output_open`); from v6.4.52 it was `alloc(1073741824)` in
+  every compile. It was
   16 MB at heap-top S+0x4D9D000 through v6.4.51 (2 MB at
   v5.6.43, raised at v6.1.27 when phylax hit the 2 MB
   ELF-output wall pulling bayan).
-  ⚠ 0x4D9D000 is NOT dead space: it sits INSIDE the live
-  24 MB `preprocess_out` (0x459D000..0x5D9D000), which
-  absorbed the old output_buf band when its cap grew (the
-  v6.5.73 closeout re-derived this; `heapmap.sh` → 102
-  regions, no region at that address). A stale 0x4D9D000
-  reference therefore lands in the preprocessor's live
-  expanded source. `tok_types` is at 0x8C00000 (32 MiB, since
-  v6.5.39), not at 0x2D7C000 as this note once said. This is
+  ⚠ An old address is NOT dead space: 0x4D9D000 lay INSIDE the
+  24 MB `preprocess_out` from v6.5.40 to 6.8.8, so a stale
+  reference landed in live source. `tok_types` is at 0xB510000
+  since 6.8.9 (0x8C00000 from v6.5.39). This is
   the cap-growth pattern's endpoint: past a certain size the
   answer stops being "raise the region" and becomes "stop
   reserving a region".
@@ -239,6 +240,14 @@ suggest the consumer "use less."
 - Codebuf (8 MiB off-heap initial + 8 MiB linear grow to a 64 MiB
   ceiling @ v6.4.49; growable-by-doubling since v6.2.0; was fixed
   3 MB in-heap v5.7.27→v6.4.48, 1 MB pre-v5.7.27).
+- **6.8.9, all of it at once**: 64 MiB of source, and every table
+  behind it that would have been the next limit: tokens, string
+  literals, structs, fields, enums, consts. What can be outgrown
+  left the map for a block of its own
+  (a_buffer_that_moves_and_who_may_hold_its_address_v689), and a
+  limit that stood as a number in eleven places has one name in
+  src/common/util.cyr, which the meter, the question and the
+  message read. A cap that is raised alone only names the next.
 - Distlib per-module read buffer (currently 1 MB, was 256 KB
   v5.7.36–v6.4.9, 64 KB pre-v5.7.36; raised to 1 MB at v6.4.10).
 - Aarch64 codebuf (shares the growable path — 8 MiB initial + 8 MiB
@@ -1264,3 +1273,47 @@ else sees the memory.
 What else a fn's bytes are read for: gotchas.cyml a_prologue_is_part_of_more_promises_than_the_stacks_v688,
 a_pass_that_drops_dead_stores_drops_wipes_v688. For the user: language/features.cyml optimized_build_release_v688. Gates:
 tests/gates/codegen/fn_nodes.sh, fn_written.sh, fn_nodes_share.sh. CHANGELOG [6.8.8] E5.
+
+[[entries]]
+name = "a_buffer_that_moves_and_who_may_hold_its_address_v689"
+description = "A buffer that grows by mapping a larger one and giving the old one back is right only when nobody holds an address into the old one over a call that can move it. 6.8.9's rule for the source, the tokens and the output: one fn gives the address, every reader goes through an accessor, and a pass takes the address again behind each line that can add text."
+category = "cyrius"
+tags = ["v6.8.9", "buffer", "grow", "mmap", "address", "dangling", "accessor", "_output_open", "_ppo_room", "TOKVAL", "STOKVAL", "guard page", "slack", "source limit", "design"]
+---
+WHY. Through 6.8.8 every compile asked the system for 1.8 GiB, one line of source as well, and tables for 64 MiB of source would
+have asked for more. Since 6.8.9 a buffer whose size is known late, or that can be outgrown, is a mapping of its own beside the
+arena (src/common/util.cyr, *THE SOURCE IN MEMORY* and *BLOCKS OF THEIR OWN*), and one line costs 508 MiB of address space.
+1. ONE FN GIVES THE ADDRESS. `_output_open(S, size, data)` maps the output once its writer knows the size, and there is no other
+way to it: two writers had taken it before they knew, while 1 GiB stood ready. `_ppo_room(S, op, n)` asks for room behind what a
+pass has written, and answers where the buffer is now.
+2. NO RAW OFFSET. A token is read by TOKTYP, TOKVAL, GTLINE and GTLW and written by STOKTYP, STOKVAL and STLINE, each of which
+reads the base anew. The table that is read 70 times a token, its types, stayed in the arena, a byte each.
+3. TAKE IT AGAIN. A pass keeps `out` in a local for speed, so behind each line that can add text, a file, a derive, a macro, it
+says `out = _ppo_room(..)`. A list of who holds which address, and until when, belongs into the comment above the buffer.
+4. THE LAST BYTE IS THE LAST ONE THAT WAS ASKED FOR. The prototype left 64 KiB of slack behind each buffer, and that hid two
+writers that named a size without their pad. Take the slack away, and say how far a reader looks past the end (the parser: a few
+tokens, 65,536 zeros).
+5. HOW IT WAS PROVEN. A compiler whose blocks END AT A MISSING PAGE, and in which an outgrown block is gone, gave the bytes of 6.8.8
+for 1,438 programs on 14 targets. One byte too far, or one address too old, ends such a compile at once.
+Gates: tests/gates/memory/blocks_of_their_own.sh, source_limits.sh. What a zeroed page hides: gotchas.cyml
+new_memory_is_zero_so_a_writer_that_leaves_bytes_out_looks_right_v689. CHANGELOG [6.8.9].
+
+[[entries]]
+name = "a_model_is_written_from_the_guide_not_from_the_code_v689"
+description = "To check a generated reader, write a second one in another language from the GUIDE's table alone, and compare the two over random documents. It is the one check that holds the guide and the code to each other: a model that is read off the code repeats its mistakes, and a list of cases holds what its writer thought of."
+category = "cyrius"
+tags = ["v6.8.9", "model", "oracle", "guide", "differential", "random documents", "strict", "#derive", "json", "python", "testing"]
+---
+THE CASE. `#derive(Deserialize, strict)` refuses a JSON document that does not fit its type, and the guide has a table: which value
+is read, which is refused, and with what reason. The review wrote the reader once more in Python from that table, without reading
+the generated text, and ran both over 450,000 documents of random types: the verdict, every value, the reason, its byte, the field
+and the type. No difference was left.
+1. A DIFFERENCE IS A QUESTION, NOT A BUG REPORT: the code, the guide, the model or the generator is wrong. Here the ones seen on the
+way were slips of the generator. Where the guide does not say, the answer goes into the guide.
+2. THE DOCUMENTS ARE BUILT FROM THE TYPE and then damaged: a field taken out or doubled, a number moved past its type's edge, a
+byte of a letter cut. Random bytes alone are refused at once and test one line.
+3. IT SITS BESIDE A DIFFERENTIAL WITH ANOTHER PROGRAM, not in its place. Against serde, 6,000,000 damaged documents differed in
+2,650, and each class of those is a line of the guide's last column.
+4. KEEP IT WITH A SEED, so that the next release can ask it again. It did: 694 more programs, 398,355 documents.
+What a generator of PROGRAMS is worth: methodology.cyml a_program_generator_is_worth_what_a_planted_defect_says_v687. For the user:
+language/features.cyml derive_str_fields. CHANGELOG [6.8.9] Q3.
